@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="Pixel Suite — ANDROID CONTINUITY ENGINE" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # Pixel — Cross-Platform Android & Pixel Companion Suite (v1.4.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/pixel?style=flat-square)](https://github.com/mischa-thisness/pixel/releases)
@@ -12,6 +18,16 @@ Zero-cloud desktop companion, `scrcpy` mirroring / Flex Virtual Display / webcam
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configpixelconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="Pixel Suite Visual Showcase" width="100%" />
+</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -116,6 +132,16 @@ curl -N http://127.0.0.1:18434/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth, and self-test instructions (`python3 mcp/pixel_mcp.py --self-test`).
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="Pixel Suite Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
