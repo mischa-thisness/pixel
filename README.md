@@ -1,6 +1,7 @@
 # Pixel — Cross-Platform Android & Pixel Companion Suite (v1.4.0)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/mischa-thisness/pixel/ci.yml?style=flat-square&label=CI)](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/pixel?style=flat-square)](https://github.com/mischa-thisness/pixel/releases)
+[![CI](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20%7C%20Android-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
@@ -86,6 +87,14 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http
 
 - **4 Live Resources (`resources/read`):** `pixel://status`, `pixel://sessions`, `pixel://devices`, `pixel://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `start-flex-workspace`, `diagnose-adb-and-scrcpy`, `capture-and-triage-phone`.
+
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Diagnose live phone telemetry & ADB transport (Read):** *"Check my Pixel's battery, thermal state, foreground app, active `scrcpy` sessions, and reconnect over Wireless Debugging if USB is unplugged."* → calls `pixel_status` and `pixel_adb_connection(action="reconnect")`.
+- **Launch a Flex Virtual Display + Beam audio bridge (Write):** *"Start a 1280×960 Flex Display virtual workspace using H.264, launch my messaging app inside it, and route phone audio through Sonos Beam."* → calls `pixel_sessions(action="start", session="flex_display", ...)`, `pixel_apps(action="launch", ...)`, and `pixel_sessions(action="start", session="audio_bridge")`.
+- **Triage notifications, clipboard & screen state (Read + Write):** *"List my unread notifications, capture a screenshot and UI XML tree of the current screen, and push this link to my Android clipboard."* → calls `pixel_notifications(action="list")`, `pixel_capture`, and `pixel_clipboard(action="set", ...)`.
+- **Transfer files safely inside `/sdcard/` (Write + Guardrail):** *"Pull my latest voice memo from `/sdcard/Recordings/` or push a PDF into `/sdcard/Download/`."* → calls `pixel_files` (strict path sandbox rejects any access outside `/sdcard/` or `/storage/emulated/0/`).
+- **Adjust device settings with strict execution guardrails (Write + Guardrail):** *"Enable Do Not Disturb and lower screen brightness to 30%."* → calls `pixel_system`, while raw shell access stays off by default (`agent_allow_shell: false`) and touch/key automation respects `agent_allow_input`.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -242,8 +251,10 @@ See [SECURITY.md](SECURITY.md) for full details.
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, 12 tools, 4 resources, 3 prompts, REST/SSE API, and guardrails.
-- [skills/pixel/SKILL.md](skills/pixel/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Workspace context and cross-OS parity rules.
+- [skills/pixel/SKILL.md](skills/pixel/SKILL.md) — Drop-in portable AI agent skill.
+- [config/config.example.json](config/config.example.json) & [config/pixel-mesh.env.example](config/pixel-mesh.env.example) — Shared desktop and Termux mesh configuration templates.
 - [SECURITY.md](SECURITY.md) — Security architecture and reporting policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow and PR verification checklist.
+- [LICENSE](LICENSE) — MIT License.
