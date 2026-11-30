@@ -1,0 +1,43 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+
+# macOS build outputs
+dist/
+macos/**/dist/
+*.dSYM/
+*.app/
+*.icns
+
+# .NET / Windows build outputs
+windows/PixelWin/bin/
+windows/PixelWin/obj/
+windows/PixelWin/publish/
+windows/PixelWin/publish_stage/
+*.exe
+*.dll
+*.pdb
+*.user
+*.suo
+*.cache
+
+# Android / binary installers
+*.apk
+*.aab
+*.pkg
+
+# Local runtime state and credentials
+config.json
+secrets.json
+pixelwin-prefs.json
+pixelwin-status.json
+*.log
+*.env
+*.key
+*.pem

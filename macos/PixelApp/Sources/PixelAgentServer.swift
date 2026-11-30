@@ -1,0 +1,1600 @@
+import AppKit
+import Darwin
+import Foundation
+
+// MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for macOS Pixel.app (127.0.0.1:18434)
+// Exact 1:1 parity with Windows PixelWin PixelAgentServer.cs & mcp/pixel_mcp.py:
+//   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 12 tools, 4 resources, 3 prompts)
+//   - GET  /.well-known/agent.json (agent discovery manifest)
+//   - GET  /openapi.json (OpenAPI 3.1.0 schema)
+//   - GET  /api/v1/{status|sessions|devices|config|events} (REST + live SSE stream)
+//   - POST /api/v1/{tool/<name>|sessions|adb|notifications|clipboard|apps|input|capture|files|system|mesh|config}
+//   - Native stdio MCP runner (`pixel mcp`) + client config generator (`pixel mcp-config`)
+
+final class PixelAgentServer: @unchecked Sendable {
+    static let serverName = "pixel"
+    static let serverTitle = "Pixel Companion Suite (ADB, scrcpy, Notifications & Mesh Control)"
+    static let serverVersion = "1.4.0"
+    static let defaultPort: UInt16 = 18434
+
+    static let supportedProtocols: Set<String> = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    ]
+
+    private static let secretMarkers = ["token", "secret", "password", "passwd", "api_key", "apikey", "private_key"]
+    private static let allowedConfigKeys: Set<String> = [
+        "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns",
+        "adb_port", "tasker_port", "portal_http_port", "portal_ws_port",
+        "termux_ssh_port", "termux_user", "airpods_mac", "airpods_name", "studio_mic_name",
+        "default_scrcpy_codec", "unredacted_notifications", "warpkm_peers",
+        "agent_mcp_enabled", "agent_mcp_port", "agent_allow_input",
+        "agent_allow_shell", "agent_allow_file_transfer", "mesh_hosts"
+    ]
+
+    private weak var model: PixelModel?
+    private let listenQueue = DispatchQueue(label: "us.thisness.pixelapp.mcp", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var listenFd: Int32 = -1
+    private var stopped = false
+    private let sessionId = "pixelapp-" + UUID().uuidString.prefix(12).lowercased()
+
+    private(set) var port: UInt16
+
+    init(model: PixelModel) {
+        self.model = model
+        self.port = Self.resolvePort(model: model)
+        signal(SIGPIPE, SIG_IGN)
+    }
+
+    deinit {
+        stop()
+    }
+
+    private static func resolvePort(model: PixelModel) -> UInt16 {
+        if let env = ProcessInfo.processInfo.environment["PIXEL_MCP_PORT"],
+           let p = UInt16(env), p >= 1024 {
+            return p
+        }
+        let cfgPort = model.currentConfig().agentMcpPort
+        if cfgPort >= 1024 && cfgPort <= 65535 {
+            return UInt16(cfgPort)
+        }
+        return defaultPort
+    }
+
+    private static func configuredToken(model: PixelModel?) -> String {
+        if let envTok = ProcessInfo.processInfo.environment["PIXEL_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTok.isEmpty {
+            return envTok
+        }
+        return model?.currentConfig().agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    // MARK: - POSIX Loopback HTTP/1.1 + SSE Listener
+
+    func start() {
+        stateLock.lock()
+        if listenFd >= 0 {
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
+        let hostEnv = ProcessInfo.processInfo.environment["PIXEL_MCP_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bindAny = (hostEnv == "0.0.0.0") && !Self.configuredToken(model: model).isEmpty
+        let bindIP: in_addr_t = bindAny ? INADDR_ANY : inet_addr("127.0.0.1")
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            PixelModel.log("[mcp] socket() failed: errno=\(errno)")
+            return
+        }
+
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        func bindPort(_ p: UInt16) -> Bool {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = p.bigEndian
+            addr.sin_addr = in_addr(s_addr: bindIP)
+            return withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+        }
+
+        if !bindPort(port) {
+            if !bindPort(0) {
+                PixelModel.log("[mcp] bind failed: errno=\(errno)")
+                Darwin.close(fd)
+                return
+            }
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gnRc = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &boundLen)
+            }
+        }
+        if gnRc == 0 {
+            port = UInt16(bigEndian: boundAddr.sin_port)
+        }
+
+        guard Darwin.listen(fd, 32) == 0 else {
+            PixelModel.log("[mcp] listen() failed: errno=\(errno)")
+            Darwin.close(fd)
+            return
+        }
+
+        stateLock.lock()
+        listenFd = fd
+        stopped = false
+        stateLock.unlock()
+
+        listenQueue.async { [weak self] in
+            self?.acceptLoop(serverFd: fd)
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        let fd = listenFd
+        listenFd = -1
+        stopped = true
+        stateLock.unlock()
+
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+
+    private func acceptLoop(serverFd: Int32) {
+        while true {
+            stateLock.lock()
+            let isStopped = stopped
+            stateLock.unlock()
+            if isStopped { break }
+
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(serverFd, saPtr, &clientLen)
+                }
+            }
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                stateLock.lock()
+                let nowStopped = stopped
+                stateLock.unlock()
+                if nowStopped { break }
+                usleep(50_000)
+                continue
+            }
+
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var addrCopy = clientAddr.sin_addr
+            let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? "127.0.0.1"
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(fd: clientFd, remoteIP: remoteIP)
+            }
+        }
+    }
+
+    private func handleClient(fd: Int32, remoteIP: String) {
+        defer { Darwin.close(fd) }
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var rtv = timeval(tv_sec: 10, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+        var stv = timeval(tv_sec: 15, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
+
+        guard let req = readHttpRequest(fd: fd) else { return }
+        let method = req.method
+        let rawPath = req.path
+        let headers = req.headers
+        let body = req.body
+
+        let parts = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        var path = String(parts[0])
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        let query = parts.count > 1 ? String(parts[1]) : ""
+
+        // 1. Browser Origin CSRF defense (403)
+        if headers["origin"] != nil {
+            writeJsonResponse(fd: fd, status: 403, obj: ["ok": false, "error": "browser_origin_forbidden"])
+            return
+        }
+
+        model?.loadConfig()
+        let expectedTok = Self.configuredToken(model: model)
+        let authHdr = headers["authorization"] ?? ""
+        let providedTok = authHdr.lowercased().hasPrefix("bearer ") ? String(authHdr.dropFirst(7)).trimmingCharacters(in: .whitespaces) : ""
+
+        let isLoopback = (remoteIP == "127.0.0.1" || remoteIP == "::1")
+        if !isLoopback {
+            if expectedTok.isEmpty || !Self.constantTimeEquals(providedTok, expectedTok) {
+                writeJsonResponse(fd: fd, status: 401, obj: ["ok": false, "error": "unauthorized"])
+                return
+            }
+        } else if !expectedTok.isEmpty,
+                  let envTok = ProcessInfo.processInfo.environment["PIXEL_MCP_TOKEN"],
+                  !envTok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  path != "/.well-known/agent.json" && path != "/openapi.json" {
+            if !Self.constantTimeEquals(providedTok, expectedTok) {
+                writeJsonResponse(fd: fd, status: 401, obj: ["ok": false, "error": "unauthorized"])
+                return
+            }
+        }
+
+        // Discovery routes stay readable even if kill switch is toggled off
+        if path == "/.well-known/agent.json" {
+            guard method == "GET" || method == "HEAD" else {
+                writeJsonResponse(fd: fd, status: 405, obj: ["ok": false, "error": "method_not_allowed"])
+                return
+            }
+            writeJsonResponse(fd: fd, status: 200, obj: buildAgentManifest(), headOnly: method == "HEAD")
+            return
+        }
+
+        if path == "/openapi.json" {
+            guard method == "GET" || method == "HEAD" else {
+                writeJsonResponse(fd: fd, status: 405, obj: ["ok": false, "error": "method_not_allowed"])
+                return
+            }
+            writeJsonResponse(fd: fd, status: 200, obj: buildOpenApiSchema(), headOnly: method == "HEAD")
+            return
+        }
+
+        if let m = model, !m.currentConfig().agentMcpEnabled {
+            writeJsonResponse(fd: fd, status: 503, obj: [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "Set agent_mcp_enabled=true in ~/.config/pixel/config.json to re-enable MCP/REST control."
+            ])
+            return
+        }
+
+        if path == "/api/v1/events" && method == "GET" {
+            serveSseStream(fd: fd)
+            return
+        }
+
+        if path == "/mcp" {
+            let extra = ["Mcp-Session-Id": sessionId]
+            if method == "DELETE" {
+                writeRawHttp(fd: fd, status: 204, contentType: "", body: Data(), extraHeaders: extra)
+                return
+            }
+            if method == "GET" || method == "HEAD" {
+                writeJsonResponse(fd: fd, status: 200, obj: [
+                    "name": Self.serverName,
+                    "version": Self.serverVersion,
+                    "transport": "streamable-http",
+                    "endpoint": "http://127.0.0.1:\(port)/mcp",
+                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                    "openapi": "http://127.0.0.1:\(port)/openapi.json"
+                ], extraHeaders: extra, headOnly: method == "HEAD")
+                return
+            }
+            guard method == "POST" else {
+                writeJsonResponse(fd: fd, status: 405, obj: ["ok": false, "error": "method_not_allowed"], extraHeaders: extra)
+                return
+            }
+            guard !body.isEmpty,
+                  let reqObj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                writeJsonResponse(fd: fd, status: 400, obj: jsonRpcError(id: NSNull(), code: -32700, message: "Invalid JSON-RPC payload"), extraHeaders: extra)
+                return
+            }
+            if let respObj = processJsonRpc(reqObj) {
+                writeJsonResponse(fd: fd, status: 200, obj: respObj, extraHeaders: extra)
+            } else {
+                writeRawHttp(fd: fd, status: 202, contentType: "", body: Data(), extraHeaders: extra)
+            }
+            return
+        }
+
+        if method == "GET" || method == "HEAD" {
+            let headOnly = (method == "HEAD")
+            switch path {
+            case "/api/v1/status":
+                let refresh = !query.lowercased().contains("refresh=false")
+                writeJsonResponse(fd: fd, status: 200, obj: buildStatusSnapshot(refresh: refresh, includeNotifications: false), headOnly: headOnly)
+                return
+            case "/api/v1/sessions":
+                writeJsonResponse(fd: fd, status: 200, obj: buildSessionsSnapshot(), headOnly: headOnly)
+                return
+            case "/api/v1/devices":
+                writeJsonResponse(fd: fd, status: 200, obj: buildDevicesSnapshot(), headOnly: headOnly)
+                return
+            case "/api/v1/config":
+                writeJsonResponse(fd: fd, status: 200, obj: [
+                    "ok": true,
+                    "path": PixelModel.resolvePrimaryConfigPath(),
+                    "config": buildRedactedConfig()
+                ], headOnly: headOnly)
+                return
+            default:
+                break
+            }
+        }
+
+        if method == "POST" {
+            let restMap: [String: String] = [
+                "/api/v1/sessions": "pixel_sessions",
+                "/api/v1/adb": "pixel_adb_connection",
+                "/api/v1/notifications": "pixel_notifications",
+                "/api/v1/clipboard": "pixel_clipboard",
+                "/api/v1/apps": "pixel_apps",
+                "/api/v1/input": "pixel_input",
+                "/api/v1/capture": "pixel_capture",
+                "/api/v1/files": "pixel_files",
+                "/api/v1/system": "pixel_system",
+                "/api/v1/mesh": "pixel_mesh_command",
+                "/api/v1/config": "pixel_config"
+            ]
+            var mappedTool = restMap[path]
+            if mappedTool == nil && path.hasPrefix("/api/v1/tool/") {
+                mappedTool = String(path.dropFirst("/api/v1/tool/".count))
+            }
+            if let tool = mappedTool {
+                var args: [String: Any] = [:]
+                if !body.isEmpty {
+                    guard let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                        writeJsonResponse(fd: fd, status: 400, obj: ["ok": false, "error": "invalid_json"])
+                        return
+                    }
+                    args = parsed
+                }
+                let (ok, payload) = executeTool(name: tool, args: args)
+                writeJsonResponse(fd: fd, status: ok ? 200 : 400, obj: payload)
+                return
+            }
+        }
+
+        writeJsonResponse(fd: fd, status: 404, obj: ["ok": false, "error": "not_found", "path": path])
+    }
+
+    private func serveSseStream(fd: Int32) {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n"
+        guard let hdrData = hdr.data(using: .utf8), Self.writeAll(fd: fd, data: hdrData) else { return }
+
+        for i in 0..<60 {
+            stateLock.lock()
+            let isStopped = stopped
+            stateLock.unlock()
+            if isStopped { break }
+
+            let snap = buildStatusSnapshot(refresh: i == 0, includeNotifications: false)
+            if let jsonData = try? JSONSerialization.data(withJSONObject: snap, options: []),
+               let jsonStr = String(data: jsonData, encoding: .utf8),
+               let frame = "event: status\ndata: \(jsonStr)\n\n".data(using: .utf8) {
+                if !Self.writeAll(fd: fd, data: frame) { break }
+            }
+            sleep(5)
+        }
+    }
+
+    // MARK: - MCP JSON-RPC 2.0 Dispatcher
+
+    func processJsonRpc(_ req: [String: Any]) -> [String: Any]? {
+        let method = (req["method"] as? String) ?? ""
+        guard let idVal = req["id"], !method.hasPrefix("notifications/") else { return nil }
+        let params = (req["params"] as? [String: Any]) ?? [:]
+
+        switch method {
+        case "initialize":
+            let reqVer = (params["protocolVersion"] as? String) ?? "2025-11-25"
+            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : "2025-11-25"
+            return jsonRpcResult(id: idVal, result: [
+                "protocolVersion": negotiated,
+                "capabilities": [
+                    "tools": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                    "prompts": ["listChanged": false]
+                ],
+                "serverInfo": [
+                    "name": Self.serverName,
+                    "title": Self.serverTitle,
+                    "version": Self.serverVersion
+                ],
+                "instructions": "Controls local Android/Pixel devices over USB/LAN/Tailscale ADB, scrcpy mirroring/Flex/Webcam, Beam audio bridge (:18420), notifications, clipboard, apps, safe /sdcard/ files, and mesh hosts. Call pixel_status first when state is unknown."
+            ])
+        case "ping":
+            return jsonRpcResult(id: idVal, result: [:])
+        case "tools/list":
+            return jsonRpcResult(id: idVal, result: ["tools": Self.buildToolsList()])
+        case "resources/list":
+            return jsonRpcResult(id: idVal, result: ["resources": Self.buildResourcesList()])
+        case "resources/read":
+            let uri = (params["uri"] as? String) ?? ""
+            guard let res = readResource(uri: uri) else {
+                return jsonRpcError(id: idVal, code: -32602, message: "Unknown resource URI: \(uri)")
+            }
+            return jsonRpcResult(id: idVal, result: res)
+        case "prompts/list":
+            return jsonRpcResult(id: idVal, result: ["prompts": Self.buildPromptsList()])
+        case "prompts/get":
+            let pname = (params["name"] as? String) ?? ""
+            let pargs = (params["arguments"] as? [String: Any]) ?? [:]
+            guard let pr = Self.getPrompt(name: pname, args: pargs) else {
+                return jsonRpcError(id: idVal, code: -32602, message: "Unknown prompt: \(pname)")
+            }
+            return jsonRpcResult(id: idVal, result: pr)
+        case "tools/call":
+            let tname = (params["name"] as? String) ?? ""
+            let targs = (params["arguments"] as? [String: Any]) ?? [:]
+            let (ok, payload) = executeTool(name: tname, args: targs)
+            let prettyText: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let s = String(data: data, encoding: .utf8) {
+                prettyText = s
+            } else {
+                prettyText = "{}"
+            }
+            return jsonRpcResult(id: idVal, result: [
+                "content": [["type": "text", "text": prettyText]],
+                "structuredContent": payload,
+                "isError": !ok
+            ])
+        default:
+            return jsonRpcError(id: idVal, code: -32601, message: "Method not found: \(method)")
+        }
+    }
+
+    // MARK: - 12 Full Read/Write Tools
+
+    private func buildStatusSnapshot(refresh: Bool, includeNotifications: Bool) -> [String: Any] {
+        guard let m = model else { return ["ok": false, "error": "model_unavailable"] }
+        let t = refresh ? m.probeTelemetrySync(allowMDNS: true) : m.telemetry
+        let beam = m.probeBeamAudioSync()
+        let desk = m.probeDeskPresenceSync()
+        let cfg = m.currentConfig()
+
+        var fgApp = ""
+        var devIP = ""
+        if t.connected && !t.serial.isEmpty {
+            let (_, fgOut, _) = m.runAdb([
+                "-s", t.serial, "shell",
+                "echo ===FG===; dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 2; echo ===IP===; ip -4 addr show wlan0 2>/dev/null | grep -oE 'inet [0-9.]+' | head -n 1"
+            ], timeoutSec: 4.0)
+            fgApp = Self.parseForegroundApp(fgOut)
+            if let r = fgOut.range(of: #"inet\s+([0-9.]+)"#, options: .regularExpression) {
+                let parts = fgOut[r].split(whereSeparator: { $0.isWhitespace })
+                if parts.count >= 2 { devIP = String(parts[1]) }
+            }
+        }
+
+        let activeMirrorVal: Any = m.currentMirrorMode()?.rawValue ?? NSNull()
+        let df = ISO8601DateFormatter()
+        var out: [String: Any] = [
+            "ok": true,
+            "mode": "embedded_pixelapp",
+            "version": Self.serverVersion,
+            "platform": "macos",
+            "ts_utc": df.string(from: Date()),
+            "connected": t.connected,
+            "serial": t.serial,
+            "transport": t.transportLabel,
+            "battery_percent": t.batteryLevel,
+            "charging": t.chargingLabel,
+            "temp_c": (t.tempC * 10.0).rounded() / 10.0,
+            "screen_on": t.screenOn,
+            "locked": t.locked,
+            "foreground_app": fgApp,
+            "device_ip": devIP,
+            "lan_ip": cfg.lanIP,
+            "tailscale_ip": cfg.tailscaleIP,
+            "warp_peer_running": t.warpPeerRunning,
+            "notification_count": t.notifications.count,
+            "sessions": [
+                "active_mirror": activeMirrorVal,
+                "video_codec": m.currentVideoCodec(),
+                "mirror_includes_audio": m.currentMirrorIncludesAudio(),
+                "beam_audio": [
+                    "reachable": beam.reachable,
+                    "streaming": beam.streaming,
+                    "connecting": beam.connecting,
+                    "route": beam.route,
+                    "status": beam.status
+                ]
+            ],
+            "desk_presence": [
+                "running": desk.running,
+                "enabled": desk.enabled,
+                "pixel_seen": desk.pixelSeen,
+                "pixel_rssi": (desk.pixelRssi * 10.0).rounded() / 10.0,
+                "pixel_docked": desk.pixelDocked
+            ],
+            "agent_guardrails": [
+                "agent_mcp_enabled": cfg.agentMcpEnabled,
+                "agent_mcp_port": Int(port),
+                "agent_allow_input": cfg.agentAllowInput,
+                "agent_allow_shell": cfg.agentAllowShell,
+                "agent_allow_file_transfer": cfg.agentAllowFileTransfer
+            ]
+        ]
+        if includeNotifications {
+            out["notifications"] = t.notifications.map { n in
+                ["id": n.id, "key": n.key, "package": n.package, "app": n.app, "title": n.title, "text": n.text]
+            }
+        }
+        return out
+    }
+
+    private func buildSessionsSnapshot() -> [String: Any] {
+        guard let m = model else { return ["ok": false] }
+        let beam = m.probeBeamAudioSync()
+        let activeMirrorVal: Any = m.currentMirrorMode()?.rawValue ?? NSNull()
+        return [
+            "ok": true,
+            "active_mirror": activeMirrorVal,
+            "video_codec": m.currentVideoCodec(),
+            "mirror_includes_audio": m.currentMirrorIncludesAudio(),
+            "beam_audio": [
+                "reachable": beam.reachable,
+                "streaming": beam.streaming,
+                "connecting": beam.connecting,
+                "route": beam.route,
+                "status": beam.status
+            ]
+        ]
+    }
+
+    private func buildDevicesSnapshot() -> [String: Any] {
+        guard let m = model else { return ["ok": false] }
+        let (devs, stale, pref) = m.listAdbDevicesDetailed()
+        let prefVal: Any = pref ?? NSNull()
+        return [
+            "ok": true,
+            "devices": devs,
+            "stale_offline": stale,
+            "preferred": prefVal
+        ]
+    }
+
+    func executeTool(name: String, args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let m = model else { return (false, ["ok": false, "error": "model_unavailable"]) }
+        m.loadConfig()
+        let cfg = m.currentConfig()
+
+        switch name {
+        case "pixel_status":
+            let refresh = (args["refresh"] as? Bool) ?? true
+            let incNotif = (args["include_notifications"] as? Bool) ?? false
+            return (true, buildStatusSnapshot(refresh: refresh, includeNotifications: incNotif))
+
+        case "pixel_sessions":
+            let action = ((args["action"] as? String) ?? "status").lowercased()
+            let session = ((args["session"] as? String) ?? "screen_off_mirror").lowercased()
+            if action == "status" {
+                return (true, buildSessionsSnapshot())
+            }
+            if session == "audio_bridge" {
+                let (st, msg) = m.controlBeamAudioSync(action)
+                return (st.reachable, [
+                    "ok": st.reachable,
+                    "message": msg,
+                    "beam_audio": ["reachable": st.reachable, "streaming": st.streaming, "route": st.route, "status": st.status]
+                ])
+            }
+            if action == "stop" {
+                let (stopped, msg) = m.stopMirrorSync(killExternal: true)
+                return (true, ["ok": true, "stopped": stopped, "message": msg])
+            }
+            let mode: MirrorMode
+            switch session {
+            case "mirror": mode = .screenOn
+            case "flex_display": mode = .flexDisplay
+            case "webcam": mode = .webcam
+            default: mode = .screenOff
+            }
+            if action == "toggle" && m.currentMirrorMode() == mode {
+                let (stopped, msg) = m.stopMirrorSync(killExternal: true)
+                return (true, ["ok": true, "stopped": stopped, "message": msg])
+            }
+            let codec = (args["codec"] as? String)?.lowercased()
+            let bitrate = args["bitrate"] as? String
+            if let b = bitrate, !b.isEmpty, b.range(of: #"^[0-9]{1,3}[MKmk]?$"#, options: .regularExpression) == nil {
+                return (false, ["ok": false, "error": "invalid_bitrate"])
+            }
+            let res = args["resolution"] as? String
+            if let r = res, !r.isEmpty, r.range(of: #"^[0-9]{3,4}x[0-9]{3,4}(?:/[0-9]{2,3})?$"#, options: .regularExpression) == nil {
+                return (false, ["ok": false, "error": "invalid_resolution"])
+            }
+            let maxFps = args["max_fps"] as? Int
+            let incAudio = args["include_audio"] as? Bool
+            let (ok, msg) = m.startMirrorSync(
+                mode: mode,
+                codecOverride: codec,
+                bitrateOverride: bitrate,
+                resolutionOverride: res,
+                maxFpsOverride: maxFps,
+                includeAudioOverride: incAudio
+            )
+            let activeVal: Any = m.currentMirrorMode()?.rawValue ?? NSNull()
+            return (ok, ["ok": ok, "session": session, "message": msg, "active_mirror": activeVal])
+
+        case "pixel_adb_connection":
+            let action = ((args["action"] as? String) ?? "list_devices").lowercased()
+            switch action {
+            case "list_devices":
+                return (true, buildDevicesSnapshot())
+            case "reconnect":
+                if let s = m.resolveOrReconnectADB(allowMDNS: true) {
+                    return (true, ["ok": true, "connected": true, "serial": s, "transport": m.classifyTransport(s)])
+                }
+                return (false, ["ok": false, "connected": false, "error": "no_device_found"])
+            case "connect_wireless":
+                let defaultHost = !cfg.lanIP.isEmpty ? cfg.lanIP : cfg.tailscaleIP
+                let host = ((args["host"] as? String) ?? defaultHost).trimmingCharacters(in: .whitespacesAndNewlines)
+                let p = (args["port"] as? Int) ?? cfg.adbPort
+                guard !host.isEmpty, host.range(of: #"^[a-zA-Z0-9._:-]{1,253}$"#, options: .regularExpression) != nil else {
+                    return (false, ["ok": false, "error": "invalid_or_missing_host"])
+                }
+                let target = host.contains(":") ? host : "\(host):\(p)"
+                let (rc, out, err) = m.runAdb(["connect", target], timeoutSec: 5.0)
+                let ok = rc == 0 && out.localizedCaseInsensitiveContains("connected")
+                return (ok, ["ok": ok, "target": target, "stdout": out, "stderr": err])
+            case "switch_usb":
+                let serial = ((args["serial"] as? String) ?? m.resolveOrReconnectADB(allowMDNS: false)) ?? ""
+                guard !serial.isEmpty else { return (false, ["ok": false, "error": "device_offline"]) }
+                let (rc, out, err) = m.runAdb(["-s", serial, "usb"], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "serial": serial, "stdout": out, "stderr": err])
+            case "pin_serial":
+                let serial = ((args["serial"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !serial.isEmpty, serial.range(of: #"^[a-zA-Z0-9._:-]{1,253}$"#, options: .regularExpression) == nil {
+                    return (false, ["ok": false, "error": "invalid_serial"])
+                }
+                _ = updateConfigOnDisk(["device_serial": serial, "usb_serial": serial])
+                return (true, ["ok": true, "device_serial": serial])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_notifications":
+            let action = ((args["action"] as? String) ?? "list").lowercased()
+            guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
+                return (false, ["ok": false, "error": "device_offline"])
+            }
+            switch action {
+            case "list":
+                let limit = max(1, min(100, (args["limit"] as? Int) ?? 25))
+                let pkgFilter = ((args["package"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let flag = cfg.unredactedNotifications ? " --noredact" : ""
+                let (rc, out, err) = m.runAdb([
+                    "-s", serial, "shell",
+                    "dumpsys notification\(flag) | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"
+                ], timeoutSec: 7.0)
+                if rc != 0 && out.isEmpty {
+                    return (false, ["ok": false, "error": "dumpsys_failed: \(err)"])
+                }
+                var items = PixelModel.parseNotifications(out.components(separatedBy: "\n"), maxItems: limit)
+                if !pkgFilter.isEmpty {
+                    items = items.filter {
+                        $0.package.lowercased().contains(pkgFilter) || $0.app.lowercased().contains(pkgFilter)
+                    }
+                }
+                let arr = items.map { ["id": $0.id, "key": $0.key, "package": $0.package, "app": $0.app, "title": $0.title, "text": $0.text] }
+                return (true, ["ok": true, "count": arr.count, "unredacted": cfg.unredactedNotifications, "notifications": arr])
+            case "post":
+                let title = ((args["title"] as? String) ?? "Pixel Agent").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = ((args["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let tag = ((args["tag"] as? String) ?? "pixel-agent").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return (false, ["ok": false, "error": "text is required"]) }
+                guard tag.range(of: #"^[a-zA-Z0-9._-]{1,64}$"#, options: .regularExpression) != nil else {
+                    return (false, ["ok": false, "error": "invalid_tag"])
+                }
+                let tEsc = title.replacingOccurrences(of: "'", with: "'\"'\"'")
+                let bEsc = text.replacingOccurrences(of: "'", with: "'\"'\"'")
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "cmd notification post -t '\(tEsc)' '\(tag)' '\(bEsc)'"], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "tag": tag, "title": title, "stdout": out, "stderr": err])
+            case "dismiss":
+                let key = ((args["key"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, !key.contains("\n"), !key.contains("\r") else {
+                    return (false, ["ok": false, "error": "valid notification key is required"])
+                }
+                let kEsc = key.replacingOccurrences(of: "'", with: "'\"'\"'")
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "cmd notification snooze --for 86400000 '\(kEsc)'"], timeoutSec: 5.0)
+                let ok = rc == 0 && !out.localizedCaseInsensitiveContains("Exception") && !err.localizedCaseInsensitiveContains("Exception")
+                return (ok, ["ok": ok, "key": key, "stdout": out, "stderr": err])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_clipboard":
+            let action = ((args["action"] as? String) ?? "get").lowercased()
+            if action == "get" {
+                let (ok, text, status) = m.pullClipboardTextSync()
+                return (ok, ["ok": ok, "text": text, "chars": text.count, "message": status])
+            }
+            if action == "set" {
+                guard let txt = args["text"] as? String else {
+                    return (false, ["ok": false, "error": "text string is required"])
+                }
+                let (ok, msg) = m.pushClipboardTextSync(txt)
+                return (ok, ["ok": ok, "chars": txt.count, "message": msg])
+            }
+            return (false, ["ok": false, "error": "invalid_action: \(action)"])
+
+        case "pixel_apps":
+            let action = ((args["action"] as? String) ?? "foreground").lowercased()
+            guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
+                return (false, ["ok": false, "error": "device_offline"])
+            }
+            switch action {
+            case "list_installed":
+                var cmd = ["-s", serial, "shell", "pm", "list", "packages"]
+                if (args["third_party_only"] as? Bool) == true { cmd.append("-3") }
+                let (rc, out, err) = m.runAdb(cmd, timeoutSec: 8.0)
+                if rc != 0 { return (false, ["ok": false, "error": err]) }
+                let flt = ((args["filter"] as? String) ?? "").lowercased()
+                var pkgs = out.components(separatedBy: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("package:") }
+                    .map { String($0.dropFirst(8)) }
+                if !flt.isEmpty { pkgs = pkgs.filter { $0.lowercased().contains(flt) } }
+                pkgs.sort()
+                let capped = Array(pkgs.prefix(300))
+                return (true, ["ok": true, "count": capped.count, "packages": capped])
+            case "foreground":
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 4"], timeoutSec: 5.0)
+                let fg = Self.parseForegroundApp(out)
+                let pkg = fg.split(separator: "/").first.map(String.init) ?? fg
+                return (rc == 0, ["ok": rc == 0, "foreground_activity": fg, "package": pkg, "stderr": err])
+            case "launch":
+                let pkg = ((args["package"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard pkg.range(of: #"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+$"#, options: .regularExpression) != nil else {
+                    return (false, ["ok": false, "error": "invalid_package_name"])
+                }
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeoutSec: 6.0)
+                return (rc == 0, ["ok": rc == 0, "package": pkg, "stdout": out, "stderr": err])
+            case "force_stop":
+                let pkg = ((args["package"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard pkg.range(of: #"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+$"#, options: .regularExpression) != nil else {
+                    return (false, ["ok": false, "error": "invalid_package_name"])
+                }
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "am", "force-stop", pkg], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "package": pkg, "stdout": out, "stderr": err])
+            case "open_url":
+                let urlStr = ((args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let u = URL(string: urlStr), let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https"), u.host != nil else {
+                    return (false, ["ok": false, "error": "url must use http:// or https://"])
+                }
+                let esc = urlStr.replacingOccurrences(of: "'", with: "'\"'\"'")
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "am start -a android.intent.action.VIEW -d '\(esc)'"], timeoutSec: 6.0)
+                return (rc == 0, ["ok": rc == 0, "url": urlStr, "stdout": out, "stderr": err])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_input":
+            if !cfg.agentAllowInput {
+                return (false, ["ok": false, "error": "agent_input_disabled", "hint": "Set agent_allow_input=true in ~/.config/pixel/config.json."])
+            }
+            let action = ((args["action"] as? String) ?? "").lowercased()
+            guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
+                return (false, ["ok": false, "error": "device_offline"])
+            }
+            switch action {
+            case "tap":
+                guard let x = args["x"] as? Int, let y = args["y"] as? Int else {
+                    return (false, ["ok": false, "error": "x and y are required"])
+                }
+                let (rc, _, err) = m.runAdb(["-s", serial, "shell", "input", "tap", String(x), String(y)], timeoutSec: 4.0)
+                return (rc == 0, ["ok": rc == 0, "action": "tap", "x": x, "y": y, "stderr": err])
+            case "swipe":
+                guard let x = args["x"] as? Int, let y = args["y"] as? Int,
+                      let x2 = args["x2"] as? Int, let y2 = args["y2"] as? Int else {
+                    return (false, ["ok": false, "error": "x, y, x2, y2 are required"])
+                }
+                let dur = max(10, min(5000, (args["duration_ms"] as? Int) ?? 300))
+                let (rc, _, err) = m.runAdb(["-s", serial, "shell", "input", "swipe", String(x), String(y), String(x2), String(y2), String(dur)], timeoutSec: 6.0)
+                return (rc == 0, ["ok": rc == 0, "action": "swipe", "duration_ms": dur, "stderr": err])
+            case "text":
+                let txt = (args["text"] as? String) ?? ""
+                guard !txt.isEmpty && txt.count <= 500 else {
+                    return (false, ["ok": false, "error": "text must be 1..500 chars"])
+                }
+                let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:@/+- ")
+                let filtered = String(txt.unicodeScalars.filter { allowed.contains($0) }).replacingOccurrences(of: " ", with: "%s")
+                guard !filtered.isEmpty else {
+                    return (false, ["ok": false, "error": "unsupported chars for ADB input text; use pixel_clipboard"])
+                }
+                let (rc, _, err) = m.runAdb(["-s", serial, "shell", "input", "text", filtered], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "action": "text", "chars": txt.count, "stderr": err])
+            case "keyevent":
+                let kc: String
+                if let s = args["keycode"] as? String { kc = s.trimmingCharacters(in: .whitespacesAndNewlines) }
+                else if let n = args["keycode"] as? Int { kc = String(n) }
+                else { kc = "" }
+                guard kc.range(of: #"^(?:[0-9]{1,3}|KEYCODE_[A-Z0-9_]+)$"#, options: .regularExpression) != nil else {
+                    return (false, ["ok": false, "error": "invalid_keycode"])
+                }
+                var cmd = ["-s", serial, "shell", "input", "keyevent"]
+                if (args["long_press"] as? Bool) == true { cmd.append("--longpress") }
+                cmd.append(kc)
+                let (rc, _, err) = m.runAdb(cmd, timeoutSec: 4.0)
+                return (rc == 0, ["ok": rc == 0, "action": "keyevent", "keycode": kc, "stderr": err])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_capture":
+            let mode = ((args["mode"] as? String) ?? "screenshot").lowercased()
+            guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
+                return (false, ["ok": false, "error": "device_offline"])
+            }
+            let outDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("pixel-captures")
+            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            let stamp = String(Int(Date().timeIntervalSince1970))
+            if mode == "screenshot" {
+                let dest = (args["output_path"] as? String) ?? (outDir as NSString).appendingPathComponent("pixel-\(stamp).png")
+                let remote = "/data/local/tmp/pixel_mcp_cap.png"
+                let (rc1, _, err1) = m.runAdb(["-s", serial, "shell", "screencap", "-p", remote], timeoutSec: 8.0)
+                if rc1 != 0 { return (false, ["ok": false, "error": "screencap_failed: \(err1)"]) }
+                let (rc2, _, err2) = m.runAdb(["-s", serial, "pull", remote, dest], timeoutSec: 10.0)
+                _ = m.runAdb(["-s", serial, "shell", "rm", "-f", remote], timeoutSec: 3.0)
+                guard rc2 == 0, let raw = FileManager.default.contents(atPath: dest) else {
+                    return (false, ["ok": false, "error": "pull_failed: \(err2)"])
+                }
+                var w = 0, h = 0
+                if raw.count >= 24 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47 {
+                    w = (Int(raw[16]) << 24) | (Int(raw[17]) << 16) | (Int(raw[18]) << 8) | Int(raw[19])
+                    h = (Int(raw[20]) << 24) | (Int(raw[21]) << 16) | (Int(raw[22]) << 8) | Int(raw[23])
+                }
+                return (true, ["ok": true, "mode": "screenshot", "path": dest, "bytes": raw.count, "width": w, "height": h])
+            }
+            if mode == "ui_xml" {
+                let dest = (args["output_path"] as? String) ?? (outDir as NSString).appendingPathComponent("pixel-ui-\(stamp).xml")
+                let remote = "/data/local/tmp/pixel_mcp_ui.xml"
+                let (rc1, _, err1) = m.runAdb(["-s", serial, "shell", "uiautomator", "dump", remote], timeoutSec: 12.0)
+                if rc1 != 0 { return (false, ["ok": false, "error": "uiautomator_dump_failed: \(err1)"]) }
+                let (rc2, _, err2) = m.runAdb(["-s", serial, "pull", remote, dest], timeoutSec: 8.0)
+                _ = m.runAdb(["-s", serial, "shell", "rm", "-f", remote], timeoutSec: 3.0)
+                guard rc2 == 0, let xml = try? String(contentsOfFile: dest, encoding: .utf8) else {
+                    return (false, ["ok": false, "error": "pull_failed: \(err2)"])
+                }
+                let nodeCount = xml.components(separatedBy: "<node ").count - 1
+                let incXml = (args["include_xml"] as? Bool) ?? true
+                var payload: [String: Any] = ["ok": true, "mode": "ui_xml", "path": dest, "bytes": xml.utf8.count, "node_count": max(0, nodeCount)]
+                if incXml {
+                    payload["xml"] = String(xml.prefix(32768))
+                    payload["truncated"] = xml.count > 32768
+                }
+                return (true, payload)
+            }
+            return (false, ["ok": false, "error": "invalid_mode: \(mode)"])
+
+        case "pixel_files":
+            if !cfg.agentAllowFileTransfer {
+                return (false, ["ok": false, "error": "agent_file_transfer_disabled"])
+            }
+            let action = ((args["action"] as? String) ?? "list").lowercased()
+            let remote = ((args["remote_path"] as? String) ?? "/sdcard/Download").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.isValidSdcardPath(remote) else {
+                return (false, ["ok": false, "error": "invalid_remote_path", "detail": "remote_path must stay strictly under /sdcard/ or /storage/emulated/0/ without traversal"])
+            }
+            guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
+                return (false, ["ok": false, "error": "device_offline"])
+            }
+            switch action {
+            case "list":
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "ls", "-la", remote], timeoutSec: 6.0)
+                let entries = Array(out.components(separatedBy: "\n").filter { !$0.isEmpty }.prefix(200))
+                return (rc == 0, ["ok": rc == 0, "remote_path": remote, "entries": entries, "stderr": err])
+            case "push":
+                let local = ((args["local_path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !local.isEmpty, FileManager.default.fileExists(atPath: local) else {
+                    return (false, ["ok": false, "error": "local_path does not exist"])
+                }
+                let (rc, out, err) = m.runAdb(["-s", serial, "push", local, remote], timeoutSec: 30.0)
+                return (rc == 0, ["ok": rc == 0, "local_path": local, "remote_path": remote, "stdout": out, "stderr": err])
+            case "pull":
+                let fallback = (NSTemporaryDirectory() as NSString).appendingPathComponent((remote as NSString).lastPathComponent)
+                let local = ((args["local_path"] as? String) ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
+                let (rc, out, err) = m.runAdb(["-s", serial, "pull", remote, local], timeoutSec: 30.0)
+                return (rc == 0, ["ok": rc == 0, "remote_path": remote, "local_path": local, "stdout": out, "stderr": err])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_system":
+            let action = ((args["action"] as? String) ?? "").lowercased()
+            guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
+                return (false, ["ok": false, "error": "device_offline"])
+            }
+            switch action {
+            case "wifi":
+                let on = (args["enabled"] as? Bool) ?? true
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "svc", "wifi", on ? "enable" : "disable"], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "wifi": on, "stdout": out, "stderr": err])
+            case "bluetooth":
+                let on = (args["enabled"] as? Bool) ?? true
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "svc", "bluetooth", on ? "enable" : "disable"], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "bluetooth": on, "stdout": out, "stderr": err])
+            case "dnd":
+                let mode = ((args["mode"] as? String) ?? (((args["enabled"] as? Bool) ?? true) ? "priority" : "off")).lowercased()
+                let map = ["off": "off", "false": "off", "priority": "priority", "on": "on", "total": "on", "alarms": "alarms"]
+                guard let mapped = map[mode] else { return (false, ["ok": false, "error": "invalid_dnd_mode"]) }
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "cmd", "notification", "set_dnd", mapped], timeoutSec: 5.0)
+                return (rc == 0, ["ok": rc == 0, "dnd": mapped, "stdout": out, "stderr": err])
+            case "brightness":
+                if ((args["mode"] as? String) ?? "").lowercased() == "auto" {
+                    let (rc, _, err) = m.runAdb(["-s", serial, "shell", "settings", "put", "system", "screen_brightness_mode", "1"], timeoutSec: 4.0)
+                    return (rc == 0, ["ok": rc == 0, "brightness_mode": "auto", "stderr": err])
+                }
+                guard let v = args["value"] as? Int else { return (false, ["ok": false, "error": "value (0..255) or mode='auto' required"]) }
+                let clamped = max(0, min(255, v))
+                _ = m.runAdb(["-s", serial, "shell", "settings", "put", "system", "screen_brightness_mode", "0"], timeoutSec: 4.0)
+                let (rc, _, err) = m.runAdb(["-s", serial, "shell", "settings", "put", "system", "screen_brightness", String(clamped)], timeoutSec: 4.0)
+                return (rc == 0, ["ok": rc == 0, "brightness": clamped, "stderr": err])
+            case "stay_awake":
+                let mode = ((args["mode"] as? String) ?? (((args["enabled"] as? Bool) ?? true) ? "usb" : "false")).lowercased()
+                guard ["true", "false", "usb", "ac", "wireless"].contains(mode) else {
+                    return (false, ["ok": false, "error": "invalid_stay_awake_mode"])
+                }
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "svc", "power", "stayon", mode], timeoutSec: 4.0)
+                return (rc == 0, ["ok": rc == 0, "stay_awake": mode, "stdout": out, "stderr": err])
+            case "wake":
+                let (rc, _, err) = m.runAdb(["-s", serial, "shell", "input", "keyevent", "224"], timeoutSec: 4.0)
+                return (rc == 0, ["ok": rc == 0, "action": "wake", "stderr": err])
+            case "sleep":
+                let (rc, _, err) = m.runAdb(["-s", serial, "shell", "input", "keyevent", "223"], timeoutSec: 4.0)
+                return (rc == 0, ["ok": rc == 0, "action": "sleep", "stderr": err])
+            case "volume":
+                let mode = ((args["mode"] as? String) ?? (args["value"] != nil ? "set" : "up")).lowercased()
+                if ["up", "down", "mute"].contains(mode) {
+                    let kc = mode == "up" ? "24" : (mode == "down" ? "25" : "164")
+                    let (rc, _, err) = m.runAdb(["-s", serial, "shell", "input", "keyevent", kc], timeoutSec: 4.0)
+                    return (rc == 0, ["ok": rc == 0, "volume": mode, "stderr": err])
+                }
+                if mode == "set", let v = args["value"] as? Int {
+                    let stream = ["ring": "2", "alarm": "4", "notification": "5"][((args["stream"] as? String) ?? "media").lowercased()] ?? "3"
+                    let clamped = max(0, min(25, v))
+                    let (rc, out, err) = m.runAdb(["-s", serial, "shell", "cmd", "media_session", "volume", "--stream", stream, "--set", String(clamped)], timeoutSec: 4.0)
+                    return (rc == 0, ["ok": rc == 0, "stream": stream, "volume": clamped, "stdout": out, "stderr": err])
+                }
+                return (false, ["ok": false, "error": "invalid_volume_params"])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_mesh_command":
+            let action = ((args["action"] as? String) ?? "list_hosts").lowercased()
+            var hosts = cfg.meshHosts
+            switch action {
+            case "list_hosts":
+                return (true, ["ok": true, "hosts": hosts, "config_file": PixelModel.resolvePrimaryConfigPath()])
+            case "set_host":
+                let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let urlStr = ((args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard alias.range(of: #"^[a-z0-9_-]{1,32}$"#, options: .regularExpression) != nil else {
+                    return (false, ["ok": false, "error": "invalid_alias"])
+                }
+                guard let u = URL(string: urlStr), let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https"), u.host != nil else {
+                    return (false, ["ok": false, "error": "url must use http:// or https://"])
+                }
+                let trimmed = urlStr.hasSuffix("/") ? String(urlStr.dropLast()) : urlStr
+                hosts[alias] = trimmed
+                _ = updateConfigOnDisk(["mesh_hosts": hosts])
+                return (true, ["ok": true, "alias": alias, "url": trimmed, "hosts": hosts])
+            case "remove_host":
+                let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let removed = hosts.removeValue(forKey: alias) != nil
+                _ = updateConfigOnDisk(["mesh_hosts": hosts])
+                return (true, ["ok": true, "alias": alias, "removed": removed, "hosts": hosts])
+            case "probe_status":
+                let flt = ((args["alias"] as? String) ?? "").lowercased()
+                let tokPath = NSHomeDirectory() + "/.config/antigravity-mesh/token"
+                let meshTok = (try? String(contentsOfFile: tokPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var results: [String: Any] = [:]
+                let sessionCfg = URLSessionConfiguration.ephemeral
+                sessionCfg.timeoutIntervalForRequest = 3.5
+                let sess = URLSession(configuration: sessionCfg)
+                for (alias, base) in hosts {
+                    if !flt.isEmpty && alias != flt { continue }
+                    let ep = base + (alias == "bookcast" ? "/api/status" : "/v1/status")
+                    guard let u = URL(string: ep) else { continue }
+                    var req = URLRequest(url: u)
+                    if !meshTok.isEmpty { req.setValue("Bearer \(meshTok)", forHTTPHeaderField: "Authorization") }
+                    let sem = DispatchSemaphore(value: 0)
+                    var entry: [String: Any] = ["ok": false, "error": "timeout"]
+                    sess.dataTask(with: req) { data, resp, err in
+                        if let err { entry = ["ok": false, "error": err.localizedDescription] }
+                        else if let http = resp as? HTTPURLResponse {
+                            var summary: Any = NSNull()
+                            if let d = data, let j = try? JSONSerialization.jsonObject(with: d) {
+                                summary = Self.redactSecrets(j)
+                            }
+                            entry = ["ok": (200..<300).contains(http.statusCode), "status_code": http.statusCode, "summary": summary]
+                        }
+                        sem.signal()
+                    }.resume()
+                    _ = sem.wait(timeout: .now() + 4.0)
+                    results[alias] = entry
+                }
+                sess.invalidateAndCancel()
+                return (true, ["ok": true, "results": results])
+            default:
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+
+        case "pixel_config":
+            let action = ((args["action"] as? String) ?? "get").lowercased()
+            if action == "get" {
+                return (true, ["ok": true, "path": PixelModel.resolvePrimaryConfigPath(), "config": buildRedactedConfig()])
+            }
+            if action == "set" {
+                guard let updates = args["updates"] as? [String: Any], !updates.isEmpty else {
+                    return (false, ["ok": false, "error": "updates object is required"])
+                }
+                let (applied, rejected) = updateConfigOnDisk(updates)
+                return (true, [
+                    "ok": true,
+                    "path": PixelModel.resolvePrimaryConfigPath(),
+                    "applied": Self.redactSecrets(applied),
+                    "rejected": rejected,
+                    "config": buildRedactedConfig()
+                ])
+            }
+            return (false, ["ok": false, "error": "invalid_action: \(action)"])
+
+        default:
+            return (false, ["ok": false, "error": "unknown_tool: \(name)"])
+        }
+    }
+
+    // MARK: - Config Persistence & Redaction
+
+    private func loadRawConfigDict() -> [String: Any] {
+        let path = PixelModel.resolvePrimaryConfigPath()
+        if let data = FileManager.default.contents(atPath: path),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            return obj
+        }
+        return [:]
+    }
+
+    private func buildRedactedConfig() -> Any {
+        Self.redactSecrets(loadRawConfigDict())
+    }
+
+    private func updateConfigOnDisk(_ updates: [String: Any]) -> ([String: Any], [String]) {
+        let path = PixelModel.resolvePrimaryConfigPath()
+        var root = loadRawConfigDict()
+        var applied: [String: Any] = [:]
+        var rejected: [String] = []
+        for (k, v) in updates {
+            guard Self.allowedConfigKeys.contains(k) else {
+                rejected.append(k)
+                continue
+            }
+            root[k] = v
+            applied[k] = v
+            if k == "device_serial" { root["usb_serial"] = v }
+            else if k == "usb_serial" { root["device_serial"] = v }
+        }
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+        model?.loadConfig()
+        return (applied, rejected)
+    }
+
+    static func redactSecrets(_ obj: Any) -> Any {
+        if let dict = obj as? [String: Any] {
+            var copy: [String: Any] = [:]
+            for (k, v) in dict {
+                let kl = k.lowercased()
+                if secretMarkers.contains(where: { kl.contains($0) }) {
+                    let s = "\(v)"
+                    copy[k] = s.isEmpty ? "" : "***REDACTED***"
+                } else {
+                    copy[k] = redactSecrets(v)
+                }
+            }
+            return copy
+        }
+        if let arr = obj as? [Any] {
+            return arr.map { redactSecrets($0) }
+        }
+        return obj
+    }
+
+    // MARK: - Resources, Prompts, Manifest, OpenAPI 3.1
+
+    private func readResource(uri: String) -> [String: Any]? {
+        let data: [String: Any]
+        switch uri {
+        case "pixel://status": data = buildStatusSnapshot(refresh: false, includeNotifications: false)
+        case "pixel://sessions": data = buildSessionsSnapshot()
+        case "pixel://devices": data = buildDevicesSnapshot()
+        case "pixel://config": data = ["ok": true, "path": PixelModel.resolvePrimaryConfigPath(), "config": buildRedactedConfig()]
+        default: return nil
+        }
+        let txt: String
+        if let bytes = try? JSONSerialization.data(withJSONObject: data, options: [.prettyPrinted, .sortedKeys]),
+           let s = String(data: bytes, encoding: .utf8) {
+            txt = s
+        } else {
+            txt = "{}"
+        }
+        return ["contents": [["uri": uri, "mimeType": "application/json", "text": txt]]]
+    }
+
+    private static func toolSpec(
+        _ name: String, _ title: String, _ desc: String,
+        _ props: [String: Any], required: [String] = [],
+        readOnly: Bool = false, idempotent: Bool = true, openWorld: Bool = false
+    ) -> [String: Any] {
+        var schema: [String: Any] = ["type": "object", "properties": props]
+        if !required.isEmpty { schema["required"] = required }
+        return [
+            "name": name,
+            "title": title,
+            "description": desc,
+            "inputSchema": schema,
+            "annotations": [
+                "title": title,
+                "readOnlyHint": readOnly,
+                "destructiveHint": false,
+                "idempotentHint": idempotent,
+                "openWorldHint": openWorld
+            ]
+        ]
+    }
+
+    private static func buildToolsList() -> [[String: Any]] {
+        [
+            toolSpec("pixel_status", "Get Live Pixel Device & Session Status",
+                     "Read unified Android/Pixel ADB state, battery, charging, thermal, screen/lock, foreground app, IP/Tailscale IP, sessions, and guardrails.",
+                     ["refresh": ["type": "boolean"], "include_notifications": ["type": "boolean"]], readOnly: true, idempotent: true),
+            toolSpec("pixel_sessions", "Manage Mirror, Flex Display, Webcam & Audio Bridge Sessions",
+                     "Start, stop, toggle, or inspect scrcpy mirror/screen_off_mirror/flex_display/webcam and Beam audio_bridge sessions.",
+                     [
+                        "action": ["type": "string", "enum": ["status", "start", "stop", "toggle"]],
+                        "session": ["type": "string", "enum": ["mirror", "screen_off_mirror", "flex_display", "webcam", "audio_bridge"]],
+                        "codec": ["type": "string", "enum": ["av1", "h265", "h264"]],
+                        "bitrate": ["type": "string"],
+                        "resolution": ["type": "string"],
+                        "max_fps": ["type": "integer"],
+                        "include_audio": ["type": "boolean"]
+                     ], required: ["action"], idempotent: false),
+            toolSpec("pixel_adb_connection", "Manage ADB USB & Wireless Connections",
+                     "List ADB devices, connect wireless, switch USB, run auto-reconnect discovery, or pin device_serial.",
+                     [
+                        "action": ["type": "string", "enum": ["list_devices", "connect_wireless", "switch_usb", "reconnect", "pin_serial"]],
+                        "host": ["type": "string"],
+                        "port": ["type": "integer"],
+                        "serial": ["type": "string"]
+                     ], required: ["action"]),
+            toolSpec("pixel_notifications", "Read, Post & Dismiss Android Notifications",
+                     "List active notifications, post a local notification, or dismiss/snooze by key.",
+                     [
+                        "action": ["type": "string", "enum": ["list", "post", "dismiss"]],
+                        "limit": ["type": "integer"],
+                        "package": ["type": "string"],
+                        "title": ["type": "string"],
+                        "text": ["type": "string"],
+                        "tag": ["type": "string"],
+                        "key": ["type": "string"]
+                     ], required: ["action"], idempotent: false),
+            toolSpec("pixel_clipboard", "Read or Write Android Clipboard",
+                     "Get or set Android clipboard via 3-tier bridge (Tasker -> Termux SSH -> Portal).",
+                     ["action": ["type": "string", "enum": ["get", "set"]], "text": ["type": "string"]], required: ["action"]),
+            toolSpec("pixel_apps", "Inspect, Launch, Stop Apps & Open URLs",
+                     "List installed packages, check foreground app, launch package, force-stop package, or open http/https URL.",
+                     [
+                        "action": ["type": "string", "enum": ["list_installed", "foreground", "launch", "force_stop", "open_url"]],
+                        "package": ["type": "string"],
+                        "url": ["type": "string"],
+                        "filter": ["type": "string"],
+                        "third_party_only": ["type": "boolean"]
+                     ], required: ["action"], idempotent: false),
+            toolSpec("pixel_input", "Inject Touch, Swipe, Text & Keyevent Input",
+                     "Inject tap, swipe, text, or keyevent via ADB (gated by agent_allow_input in config).",
+                     [
+                        "action": ["type": "string", "enum": ["tap", "swipe", "text", "keyevent"]],
+                        "x": ["type": "integer"], "y": ["type": "integer"],
+                        "x2": ["type": "integer"], "y2": ["type": "integer"],
+                        "duration_ms": ["type": "integer"],
+                        "text": ["type": "string"],
+                        "keycode": ["type": "string"],
+                        "long_press": ["type": "boolean"]
+                     ], required: ["action"], idempotent: false),
+            toolSpec("pixel_capture", "Capture Device Screenshot or UI XML Hierarchy",
+                     "Capture PNG screenshot via screencap or dump UI XML tree via uiautomator.",
+                     [
+                        "mode": ["type": "string", "enum": ["screenshot", "ui_xml"]],
+                        "output_path": ["type": "string"],
+                        "include_xml": ["type": "boolean"]
+                     ], required: ["mode"], readOnly: true),
+            toolSpec("pixel_files", "List, Push & Pull Files on /sdcard/",
+                     "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/.",
+                     [
+                        "action": ["type": "string", "enum": ["list", "push", "pull"]],
+                        "remote_path": ["type": "string"],
+                        "local_path": ["type": "string"]
+                     ], required: ["action"], idempotent: false),
+            toolSpec("pixel_system", "Control Device System Toggles, Brightness, Power & Volume",
+                     "Control Wi-Fi, Bluetooth, DND, brightness, stay_awake, wake, sleep, and volume streams.",
+                     [
+                        "action": ["type": "string", "enum": ["wifi", "bluetooth", "dnd", "brightness", "stay_awake", "wake", "sleep", "volume"]],
+                        "enabled": ["type": "boolean"],
+                        "value": ["type": "integer"],
+                        "mode": ["type": "string"],
+                        "stream": ["type": "string", "enum": ["media", "ring", "alarm", "notification"]]
+                     ], required: ["action"]),
+            toolSpec("pixel_mesh_command", "Inspect & Configure Termux Mesh Hosts and Probe Status",
+                     "List, set, or remove configured peer mesh endpoints and run non-destructive /v1/status health checks.",
+                     [
+                        "action": ["type": "string", "enum": ["list_hosts", "set_host", "remove_host", "probe_status"]],
+                        "alias": ["type": "string"],
+                        "url": ["type": "string"]
+                     ], required: ["action"], openWorld: true),
+            toolSpec("pixel_config", "Read or Update ~/.config/pixel/config.json Settings & Guardrails",
+                     "Get configuration (tokens redacted) or update non-secret device endpoints and agent guardrails.",
+                     [
+                        "action": ["type": "string", "enum": ["get", "set"]],
+                        "updates": ["type": "object"]
+                     ], required: ["action"])
+        ]
+    }
+
+    private static func buildResourcesList() -> [[String: Any]] {
+        [
+            ["uri": "pixel://status", "name": "Live Device Status", "mimeType": "application/json"],
+            ["uri": "pixel://sessions", "name": "Active Sessions", "mimeType": "application/json"],
+            ["uri": "pixel://devices", "name": "ADB Devices", "mimeType": "application/json"],
+            ["uri": "pixel://config", "name": "Pixel Configuration (Redacted)", "mimeType": "application/json"]
+        ]
+    }
+
+    private static func buildPromptsList() -> [[String: Any]] {
+        [
+            [
+                "name": "start-flex-workspace",
+                "description": "Verify ADB, start scrcpy Flex Display, and optionally enable Beam audio.",
+                "arguments": [
+                    ["name": "codec", "required": false],
+                    ["name": "resolution", "required": false],
+                    ["name": "enable_audio", "required": false]
+                ]
+            ],
+            [
+                "name": "diagnose-adb-and-scrcpy",
+                "description": "Diagnose offline or flaky ADB/scrcpy across USB, LAN mDNS, and Tailscale.",
+                "arguments": []
+            ],
+            [
+                "name": "capture-and-triage-phone",
+                "description": "Read notifications, foreground app, and optional screenshot/UI tree to triage items.",
+                "arguments": [["name": "include_screenshot", "required": false]]
+            ]
+        ]
+    }
+
+    private static func getPrompt(name: String, args: [String: Any]) -> [String: Any]? {
+        let text: String
+        switch name {
+        case "start-flex-workspace":
+            let codec = (args["codec"] as? String) ?? "h264"
+            let res = (args["resolution"] as? String) ?? "1280x960/240"
+            text = "1. Call pixel_status(refresh=true); if offline, call pixel_adb_connection(action='reconnect').\n2. Call pixel_sessions(action='start', session='flex_display', codec='\(codec)', resolution='\(res)').\n3. Optionally start audio via pixel_sessions(action='start', session='audio_bridge')."
+        case "diagnose-adb-and-scrcpy":
+            text = "1. Call pixel_adb_connection(action='list_devices') and read pixel://config.\n2. If offline, call pixel_adb_connection(action='reconnect').\n3. Call pixel_status(refresh=true) and summarize remediation steps."
+        case "capture-and-triage-phone":
+            text = "1. Call pixel_status(refresh=true, include_notifications=true) and pixel_apps(action='foreground').\n2. Optionally call pixel_capture(mode='screenshot') or pixel_capture(mode='ui_xml').\n3. Summarize active notifications and propose next steps."
+        default:
+            return nil
+        }
+        return [
+            "description": "Pixel workflow: \(name)",
+            "messages": [["role": "user", "content": ["type": "text", "text": text]]]
+        ]
+    }
+
+    private func buildAgentManifest() -> [String: Any] {
+        let cfg = model?.currentConfig() ?? PixelBridgeConfig()
+        let base = "http://127.0.0.1:\(port)"
+        return [
+            "schema_version": "1.0",
+            "name": Self.serverName,
+            "title": Self.serverTitle,
+            "version": Self.serverVersion,
+            "mcp": [
+                "transport": "streamable-http",
+                "endpoint": "\(base)/mcp",
+                "protocol_versions": Array(Self.supportedProtocols).sorted(),
+                "tools_count": 12,
+                "resources_count": 4,
+                "prompts_count": 3
+            ],
+            "rest": [
+                "base_url": "\(base)/api/v1",
+                "openapi": "\(base)/openapi.json",
+                "events_sse": "\(base)/api/v1/events"
+            ],
+            "security": [
+                "loopback_only_default": true,
+                "browser_origin_blocked": true,
+                "bearer_auth_configured": !Self.configuredToken(model: model).isEmpty,
+                "agent_mcp_enabled": cfg.agentMcpEnabled,
+                "agent_allow_input": cfg.agentAllowInput,
+                "agent_allow_shell": cfg.agentAllowShell,
+                "agent_allow_file_transfer": cfg.agentAllowFileTransfer
+            ]
+        ]
+    }
+
+    private func buildOpenApiSchema() -> [String: Any] {
+        let base = "http://127.0.0.1:\(port)"
+        return [
+            "openapi": "3.1.0",
+            "info": ["title": Self.serverTitle, "version": Self.serverVersion],
+            "servers": [["url": base]],
+            "paths": [
+                "/.well-known/agent.json": ["get": ["summary": "Agent discovery manifest"]],
+                "/openapi.json": ["get": ["summary": "OpenAPI 3.1 schema"]],
+                "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0"]],
+                "/api/v1/status": ["get": ["summary": "Unified live status"]],
+                "/api/v1/sessions": ["get": ["summary": "Active sessions"], "post": ["summary": "Control mirror/Flex/Webcam/audio sessions"]],
+                "/api/v1/devices": ["get": ["summary": "ADB devices"]],
+                "/api/v1/config": ["get": ["summary": "Redacted config"], "post": ["summary": "Update config & guardrails"]],
+                "/api/v1/events": ["get": ["summary": "Live SSE status stream"]],
+                "/api/v1/adb": ["post": ["summary": "Manage ADB connection"]],
+                "/api/v1/notifications": ["post": ["summary": "List/post/dismiss notifications"]],
+                "/api/v1/clipboard": ["post": ["summary": "Get/set clipboard"]],
+                "/api/v1/apps": ["post": ["summary": "List/launch/stop apps & open URLs"]],
+                "/api/v1/input": ["post": ["summary": "Inject tap/swipe/text/keyevent (guarded)"]],
+                "/api/v1/capture": ["post": ["summary": "Capture screenshot or UI XML"]],
+                "/api/v1/files": ["post": ["summary": "Safe /sdcard/ file operations"]],
+                "/api/v1/system": ["post": ["summary": "Device toggles, brightness, power, volume"]],
+                "/api/v1/mesh": ["post": ["summary": "Mesh host config & status probe"]]
+            ]
+        ]
+    }
+
+    // MARK: - Stdio MCP Runner & Client Config Generator
+
+    static func formatMcpClientConfig(_ client: String = "http") -> String {
+        let p = ProcessInfo.processInfo.environment["PIXEL_MCP_PORT"] ?? "\(defaultPort)"
+        let url = "http://127.0.0.1:\(p)/mcp"
+        let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let obj: [String: Any]
+        switch c {
+        case "vscode":
+            obj = ["servers": ["pixel": ["type": "http", "url": url]]]
+        case "stdio", "claude":
+            obj = ["mcpServers": ["pixel": ["command": "/Applications/Pixel.app/Contents/MacOS/Pixel", "args": ["mcp"]]]]
+        default:
+            obj = ["mcpServers": ["pixel": ["url": url]]]
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let s = String(data: data, encoding: .utf8) {
+            return s
+        }
+        return "{\"mcpServers\":{\"pixel\":{\"url\":\"\(url)\"}}}"
+    }
+
+    static func runStdioMcp() -> Int32 {
+        let model = PixelModel(startBackgroundProbes: false)
+        defer { model.shutdown() }
+        let standalone = PixelAgentServer(model: model)
+        let baseUrl = (ProcessInfo.processInfo.environment["PIXEL_MCP_URL"] ?? "http://127.0.0.1:\(standalone.port)")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let tok = configuredToken(model: model)
+
+        while let rawLine = readLine(strippingNewline: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            // 1. Proxy to running Pixel.app HTTP MCP if reachable
+            if let url = URL(string: baseUrl + "/mcp"),
+               let body = line.data(using: .utf8) {
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 12.0)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+                req.httpBody = body
+
+                var proxied = false
+                let sem = DispatchSemaphore(value: 0)
+                URLSession.shared.dataTask(with: req) { data, resp, _ in
+                    if let http = resp as? HTTPURLResponse {
+                        if http.statusCode == 202 {
+                            proxied = true
+                        } else if (200..<300).contains(http.statusCode) || [400, 401, 403, 503].contains(http.statusCode) {
+                            if let d = data, let txt = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty {
+                                if let out = (txt + "\n").data(using: .utf8) {
+                                    FileHandle.standardOutput.write(out)
+                                }
+                            }
+                            proxied = true
+                        }
+                    }
+                    sem.signal()
+                }.resume()
+                _ = sem.wait(timeout: .now() + 12.5)
+                if proxied { continue }
+            }
+
+            // 2. Standalone fallback
+            guard let reqData = line.data(using: .utf8),
+                  let reqObj = (try? JSONSerialization.jsonObject(with: reqData)) as? [String: Any] else {
+                let err = standalone.jsonRpcError(id: NSNull(), code: -32700, message: "Parse error")
+                if let d = try? JSONSerialization.data(withJSONObject: err), let nl = "\n".data(using: .utf8) {
+                    FileHandle.standardOutput.write(d)
+                    FileHandle.standardOutput.write(nl)
+                }
+                continue
+            }
+            if let respObj = standalone.processJsonRpc(reqObj),
+               let d = try? JSONSerialization.data(withJSONObject: respObj),
+               let nl = "\n".data(using: .utf8) {
+                FileHandle.standardOutput.write(d)
+                FileHandle.standardOutput.write(nl)
+            }
+        }
+        return 0
+    }
+
+    // MARK: - Low-Level HTTP & Parsing Helpers
+
+    private struct HttpReq {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private func readHttpRequest(fd: Int32) -> HttpReq? {
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let sep = Data([13, 10, 13, 10])
+        var hdrRange: Range<Data.Index>? = nil
+
+        while raw.count < 65536 {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { return nil }
+            raw.append(buf, count: n)
+            if let r = raw.range(of: sep) {
+                hdrRange = r
+                break
+            }
+        }
+        guard let hdrEnd = hdrRange else { return nil }
+        guard let hdrStr = String(data: raw[..<hdrEnd.lowerBound], encoding: .utf8) else { return nil }
+        let lines = hdrStr.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return nil }
+        let reqParts = first.split(separator: " ", maxSplits: 2).map(String.init)
+        guard reqParts.count >= 2 else { return nil }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let col = line.firstIndex(of: ":") {
+                let k = String(line[..<col]).trimmingCharacters(in: .whitespaces).lowercased()
+                let v = String(line[line.index(after: col)...]).trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+        guard contentLen >= 0 && contentLen <= 2_097_152 else { return nil }
+
+        var body = Data(raw[hdrEnd.upperBound...])
+        while body.count < contentLen {
+            let need = min(buf.count, contentLen - body.count)
+            let n = Darwin.read(fd, &buf, need)
+            if n <= 0 { break }
+            body.append(buf, count: n)
+        }
+        if body.count > contentLen {
+            body = body.prefix(contentLen)
+        }
+        return HttpReq(method: reqParts[0].uppercased(), path: reqParts[1], headers: headers, body: body)
+    }
+
+    private func writeJsonResponse(fd: Int32, status: Int, obj: Any, extraHeaders: [String: String] = [:], headOnly: Bool = false) {
+        let body = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{}".utf8)
+        writeRawHttp(fd: fd, status: status, contentType: "application/json; charset=utf-8", body: headOnly ? Data() : body, extraHeaders: extraHeaders, contentLengthOverride: body.count)
+    }
+
+    private func writeRawHttp(fd: Int32, status: Int, contentType: String, body: Data, extraHeaders: [String: String] = [:], contentLengthOverride: Int? = nil) {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 202: reason = "Accepted"
+        case 204: reason = "No Content"
+        case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        case 405: reason = "Method Not Allowed"
+        case 503: reason = "Service Unavailable"
+        default: reason = "OK"
+        }
+        var hdr = "HTTP/1.1 \(status) \(reason)\r\n"
+        if !contentType.isEmpty { hdr += "Content-Type: \(contentType)\r\n" }
+        hdr += "Content-Length: \(contentLengthOverride ?? body.count)\r\n"
+        hdr += "Cache-Control: no-store\r\n"
+        hdr += "Connection: close\r\n"
+        for (k, v) in extraHeaders { hdr += "\(k): \(v)\r\n" }
+        hdr += "\r\n"
+        if let hData = hdr.data(using: .utf8) {
+            _ = Self.writeAll(fd: fd, data: hData)
+        }
+        if !body.isEmpty {
+            _ = Self.writeAll(fd: fd, data: body)
+        }
+    }
+
+    @discardableResult
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if n > 0 { offset += n }
+                else if n < 0 && errno == EINTR { continue }
+                else { return false }
+            }
+            return true
+        }
+    }
+
+    private static func isValidSdcardPath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let okRoot = path == "/sdcard" || path.hasPrefix("/sdcard/") || path == "/storage/emulated/0" || path.hasPrefix("/storage/emulated/0/")
+        guard okRoot else { return false }
+        if path.split(separator: "/").contains("..") { return false }
+        let bad = CharacterSet(charactersIn: ";|`$\n\r\0")
+        return path.rangeOfCharacter(from: bad) == nil
+    }
+
+    private static func parseForegroundApp(_ raw: String) -> String {
+        for pat in [
+            #"mResumedActivity:.*?\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$-]+)"#,
+            #"topResumedActivity=.*?\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$-]+)"#,
+            #"mCurrentFocus=Window\{[^\}]*\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$-]+)"#
+        ] {
+            if let rx = try? NSRegularExpression(pattern: pat) {
+                let ns = raw as NSString
+                if let m = rx.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+                    return ns.substring(with: m.range(at: 1))
+                }
+            }
+        }
+        return ""
+    }
+
+    private func jsonRpcResult(id: Any, result: [String: Any]) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "result": result]
+    }
+
+    private func jsonRpcError(id: Any, code: Int, message: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    }
+}

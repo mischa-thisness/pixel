@@ -1,0 +1,74 @@
+#!/usr/bin/env pwsh
+<#
+.SYNOPSIS
+    Build and publish PixelWin (.NET 8 WPF single-file) into windows/PixelWin/publish.
+    Stages and verifies before touching the live binary, supports rollback, -StageOnly, and -RestartTray.
+#>
+param(
+    [switch]$RestartTray,
+    [switch]$StageOnly
+)
+
+$ErrorActionPreference = 'Stop'
+$projectDir = Join-Path $PSScriptRoot 'PixelWin'
+$publishDir = Join-Path $projectDir 'publish'
+$stageDir   = Join-Path $projectDir 'publish_stage'
+$stagedExe  = Join-Path $stageDir 'PixelWin.exe'
+$liveExe    = Join-Path $publishDir 'PixelWin.exe'
+$backupExe  = Join-Path $publishDir 'PixelWin.exe.bak'
+
+Write-Host "==> Publishing PixelWin to $stageDir ..."
+if (Test-Path $stageDir) {
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+}
+
+& dotnet publish (Join-Path $projectDir 'PixelWin.csproj') `
+    -c Release -r win-x64 --self-contained false `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+    -o $stageDir
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+if (-not (Test-Path $stagedExe)) { throw "Staged executable missing: $stagedExe" }
+
+if ($StageOnly) {
+    Write-Host "==> Staged verified build at $stagedExe (-StageOnly)"
+    exit 0
+}
+
+if ($RestartTray) {
+    Write-Host "==> Stopping \PixelWin-Tray ..."
+    schtasks /End /TN "\PixelWin-Tray" 2>$null | Out-Null
+    Get-Process PixelWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 450
+}
+
+New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
+if (Test-Path $liveExe) {
+    Copy-Item -Path $liveExe -Destination $backupExe -Force -ErrorAction SilentlyContinue
+}
+
+try {
+    Copy-Item -Path (Join-Path $stageDir '*') -Destination $publishDir -Recurse -Force
+    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    if (Test-Path $backupExe) {
+        Remove-Item -Force $backupExe -ErrorAction SilentlyContinue
+    }
+}
+catch {
+    Write-Warning "Swap failed ($($_.Exception.Message)) — rolling back PixelWin.exe"
+    if (Test-Path $backupExe) {
+        Copy-Item -Path $backupExe -Destination $liveExe -Force -ErrorAction SilentlyContinue
+    }
+    throw
+}
+
+Write-Host "==> Published: $liveExe"
+
+if ($RestartTray) {
+    Write-Host "==> Restarting \PixelWin-Tray ..."
+    schtasks /Run /TN "\PixelWin-Tray" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Start-Process -FilePath $liveExe -ArgumentList '--tray' -WindowStyle Hidden
+    }
+    Start-Sleep -Milliseconds 900
+    Get-Process PixelWin -ErrorAction SilentlyContinue | Select-Object Name, Id, Path
+}

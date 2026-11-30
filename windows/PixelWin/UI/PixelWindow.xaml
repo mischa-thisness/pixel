@@ -1,0 +1,673 @@
+<Window x:Class="PixelWin.UI.PixelWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:PixelWin.UI"
+        Title="Pixel"
+        Width="420"
+        Height="728"
+        ResizeMode="NoResize"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        ShowInTaskbar="False"
+        Topmost="True"
+        Background="Transparent"
+        Foreground="#F5F7FA"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Ideal"
+        PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Window.Resources>
+        <!-- Shared Dark Glass Design Tokens — 1:1 matched with macOS Pixel.app (PixelTheme) -->
+        <SolidColorBrush x:Key="SurfaceBgBrush" Color="#F512161E"/>
+        <SolidColorBrush x:Key="CardBgBrush" Color="#0EFFFFFF"/>
+        <SolidColorBrush x:Key="CardBorderBrush" Color="#18FFFFFF"/>
+        <SolidColorBrush x:Key="PillBgBrush" Color="#18FFFFFF"/>
+        <SolidColorBrush x:Key="PillBorderBrush" Color="#14FFFFFF"/>
+        <SolidColorBrush x:Key="TabTrackBgBrush" Color="#13FFFFFF"/>
+        <SolidColorBrush x:Key="DividerBrush" Color="#1CFFFFFF"/>
+
+        <SolidColorBrush x:Key="TextPrimary" Color="#F5F7FA"/>
+        <SolidColorBrush x:Key="TextSecondary" Color="#A6B0BE"/>
+        <SolidColorBrush x:Key="WhiteBrush" Color="#FFFFFF"/>
+
+        <SolidColorBrush x:Key="AccentBlueBrush" Color="#0A84FF"/>
+        <SolidColorBrush x:Key="CyanBrush" Color="#64D2FF"/>
+        <SolidColorBrush x:Key="CyanSoftBrush" Color="#2B64D2FF"/>
+        <SolidColorBrush x:Key="GreenBrush" Color="#30D158"/>
+        <SolidColorBrush x:Key="GreenSoftBrush" Color="#2B30D158"/>
+        <SolidColorBrush x:Key="AmberBrush" Color="#FF9F0A"/>
+        <SolidColorBrush x:Key="AmberSoftBrush" Color="#2EFF9F0A"/>
+        <SolidColorBrush x:Key="DangerBrush" Color="#FF453A"/>
+        <SolidColorBrush x:Key="DangerSoftBrush" Color="#30FF453A"/>
+
+        <ui:IntEqualsToVisConverter x:Key="TabVis"/>
+        <ui:BoolToVisConverter x:Key="BoolVis"/>
+        <ui:BoolToVisConverter x:Key="InvBoolVis" Invert="True"/>
+        <ui:StringNonEmptyToVisConverter x:Key="StrVis"/>
+
+        <ui:IntEqualsToBrushConverter x:Key="TabBg" MatchBrush="#29FFFFFF" NormalBrush="Transparent"/>
+        <ui:IntEqualsToBrushConverter x:Key="TabFg" MatchBrush="#F5F7FA" NormalBrush="#A6B0BE"/>
+
+        <ui:BoolToBrushConverter x:Key="MirrorPrimaryBg" TrueBrush="{StaticResource DangerBrush}" FalseBrush="{StaticResource AccentBlueBrush}"/>
+        <ui:BoolToBrushConverter x:Key="MirrorSecondaryBg" TrueBrush="{StaticResource DangerSoftBrush}" FalseBrush="{StaticResource PillBgBrush}"/>
+        <ui:BoolToBrushConverter x:Key="MirrorSecondaryFg" TrueBrush="{StaticResource DangerBrush}" FalseBrush="{StaticResource TextPrimary}"/>
+
+        <ui:StringEqualsToBrushConverter x:Key="CodecBg" MatchBrush="{StaticResource CyanSoftBrush}" NormalBrush="#10FFFFFF"/>
+        <ui:StringEqualsToBrushConverter x:Key="CodecFg" MatchBrush="{StaticResource CyanBrush}" NormalBrush="{StaticResource TextSecondary}"/>
+
+        <!-- Slim Dark Fluent ScrollBar -->
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="5"/>
+            <Setter Property="MinWidth" Value="5"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent" Margin="1,2">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="ThumbBd" Background="#30FFFFFF" CornerRadius="2.5" Margin="0.5,0"/>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#58FFFFFF"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#8864D2FF"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Flat Rounded Button -->
+        <Style x:Key="FlatBtn" TargetType="Button">
+            <Setter Property="Background" Value="{StaticResource PillBgBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource PillBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="0.75"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ui:CornerProps.Radius" Value="8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{Binding Path=(ui:CornerProps.Radius), RelativeSource={RelativeSource TemplatedParent}}"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.68"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.42"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Shared Card Container -->
+        <Style x:Key="SectionCard" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource CardBgBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource CardBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="10"/>
+            <Setter Property="Padding" Value="11"/>
+            <Setter Property="Margin" Value="0,0,0,8"/>
+        </Style>
+
+        <!-- Compact Toggle Switch (matches macOS mini switch) -->
+        <Style x:Key="CompactSwitch" TargetType="CheckBox">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Border x:Name="Track" Width="30" Height="16" CornerRadius="8" Background="#26FFFFFF" BorderBrush="#38FFFFFF" BorderThickness="0.8">
+                            <Ellipse x:Name="Knob" Width="11" Height="11" Fill="#F0F4F8" HorizontalAlignment="Left" Margin="2.2,0,0,0"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Track" Property="Background" Value="{StaticResource AccentBlueBrush}"/>
+                                <Setter TargetName="Track" Property="BorderBrush" Value="{StaticResource AccentBlueBrush}"/>
+                                <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+                                <Setter TargetName="Knob" Property="Margin" Value="0,0,2.2,0"/>
+                                <Setter TargetName="Knob" Property="Fill" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Track" Property="Opacity" Value="0.42"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <!-- Outer Shell (exact 400x708 inner content dimensions matching macOS Pixel.app) -->
+    <Border Margin="10"
+            CornerRadius="14"
+            Background="{StaticResource SurfaceBgBrush}"
+            BorderBrush="#26FFFFFF"
+            BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="22" ShadowDepth="5" Opacity="0.58" Color="#000000"/>
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="1"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="1"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- ==================== HEADER ==================== -->
+            <Grid Grid.Row="0" Margin="14,11,14,11">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <Border Width="34" Height="34" CornerRadius="9" Background="{Binding StatusSoftBrush}" Margin="0,0,10,0">
+                    <ui:SfIcon Symbol="{Binding HeaderIconName}" Size="17" Foreground="{Binding StatusAccentBrush}"/>
+                </Border>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,6,0">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="Pixel 10 Pro XL" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                        <Border CornerRadius="9" Padding="7,1.5" Margin="6,0,0,0" Background="{Binding StatusSoftBrush}" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding TransportBadge}" FontSize="9.2" FontWeight="Bold" Foreground="{Binding StatusAccentBrush}"/>
+                        </Border>
+                    </StackPanel>
+                    <TextBlock Text="{Binding HeaderStatusLine}" FontSize="10.2" FontFamily="Consolas, Segoe UI" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                </StackPanel>
+
+                <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Width="30" Height="28"
+                        IsEnabled="{Binding CanReconnect}"
+                        ToolTip="Reconnect ADB (USB → LAN mDNS → Tailscale) · Ctrl+R"
+                        Click="Reconnect_Click" VerticalAlignment="Center">
+                    <ui:SfIcon Symbol="arrow.clockwise" Size="12.5" Foreground="{StaticResource TextPrimary}" RenderTransformOrigin="0.5,0.5">
+                        <ui:SfIcon.RenderTransform>
+                            <RotateTransform Angle="0"/>
+                        </ui:SfIcon.RenderTransform>
+                        <ui:SfIcon.Style>
+                            <Style TargetType="ui:SfIcon">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                                        <Setter Property="Foreground" Value="{StaticResource CyanBrush}"/>
+                                        <DataTrigger.EnterActions>
+                                            <BeginStoryboard x:Name="SpinBusyStoryboard">
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                                     From="0" To="360" Duration="0:0:0.9" RepeatBehavior="Forever"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </DataTrigger.EnterActions>
+                                        <DataTrigger.ExitActions>
+                                            <StopStoryboard BeginStoryboardName="SpinBusyStoryboard"/>
+                                        </DataTrigger.ExitActions>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ui:SfIcon.Style>
+                    </ui:SfIcon>
+                </Button>
+            </Grid>
+
+            <Rectangle Grid.Row="1" Fill="{StaticResource DividerBrush}"/>
+
+            <!-- ==================== SEGMENTED TABS ==================== -->
+            <Border Grid.Row="2" CornerRadius="9" Background="{StaticResource TabTrackBgBrush}" Padding="3" Margin="14,10,14,8">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Style="{StaticResource FlatBtn}" BorderThickness="0" ui:CornerProps.Radius="7"
+                            Content="Control" Height="26" FontSize="11.8" FontWeight="SemiBold"
+                            Background="{Binding ActiveTab, Converter={StaticResource TabBg}, ConverterParameter=0}"
+                            Foreground="{Binding ActiveTab, Converter={StaticResource TabFg}, ConverterParameter=0}"
+                            Click="TabControl_Click"/>
+                    <Button Grid.Column="1" Style="{StaticResource FlatBtn}" BorderThickness="0" ui:CornerProps.Radius="7"
+                            Content="{Binding NotificationsTabLabel}" Height="26" FontSize="11.8" FontWeight="SemiBold"
+                            Background="{Binding ActiveTab, Converter={StaticResource TabBg}, ConverterParameter=1}"
+                            Foreground="{Binding ActiveTab, Converter={StaticResource TabFg}, ConverterParameter=1}"
+                            Click="TabNotifications_Click"/>
+                </Grid>
+            </Border>
+
+            <!-- ==================== DISMISSIBLE BANNER ==================== -->
+            <Border Grid.Row="3"
+                    Visibility="{Binding BannerText, Converter={StaticResource StrVis}}"
+                    CornerRadius="8" Background="{StaticResource CyanSoftBrush}" Padding="10,7" Margin="14,0,14,8">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <ui:SfIcon Symbol="info.circle.fill" Size="12" Foreground="{StaticResource CyanBrush}" Margin="0,1,7,0" VerticalAlignment="Top"/>
+                    <TextBlock Grid.Column="1" Text="{Binding BannerText}" FontSize="10.6" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" BorderThickness="0" Background="Transparent"
+                            Width="18" Height="18" Margin="6,0,0,0" Click="ClearBanner_Click" VerticalAlignment="Top">
+                        <ui:SfIcon Symbol="xmark" Size="9.5" Foreground="{StaticResource TextSecondary}"/>
+                    </Button>
+                </Grid>
+            </Border>
+
+            <!-- ==================== SCROLL CONTENT ==================== -->
+            <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly" Padding="14,1,14,8">
+                <StackPanel>
+
+                    <!-- ==================== TAB 0: CONTROL ==================== -->
+                    <StackPanel Visibility="{Binding ActiveTab, Converter={StaticResource TabVis}, ConverterParameter=0}">
+
+                        <!-- CARD 1: HARDWARE MIRRORING -->
+                        <Border Style="{StaticResource SectionCard}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0">
+                                        <ui:SfIcon Symbol="display" Size="12" Foreground="{StaticResource CyanBrush}" Margin="0,0,6,0"/>
+                                        <TextBlock Text="Hardware Mirroring" FontSize="11.4" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="AV1" Padding="7,2" Margin="0,0,3,0" FontSize="9.2" FontWeight="Bold"
+                                                ToolTip="Hardware D3D11/NVDEC · AV1"
+                                                ui:CornerProps.Radius="5"
+                                                Background="{Binding SelectedCodec, Converter={StaticResource CodecBg}, ConverterParameter=av1}"
+                                                Foreground="{Binding SelectedCodec, Converter={StaticResource CodecFg}, ConverterParameter=av1}"
+                                                Tag="av1" Click="Codec_Click"/>
+                                        <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="H.265" Padding="7,2" Margin="0,0,3,0" FontSize="9.2" FontWeight="Bold"
+                                                ToolTip="Hardware D3D11/NVDEC · H.265"
+                                                ui:CornerProps.Radius="5"
+                                                Background="{Binding SelectedCodec, Converter={StaticResource CodecBg}, ConverterParameter=h265}"
+                                                Foreground="{Binding SelectedCodec, Converter={StaticResource CodecFg}, ConverterParameter=h265}"
+                                                Tag="h265" Click="Codec_Click"/>
+                                        <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="H.264" Padding="7,2" FontSize="9.2" FontWeight="Bold"
+                                                ToolTip="Hardware D3D11/NVDEC · H.264"
+                                                ui:CornerProps.Radius="5"
+                                                Background="{Binding SelectedCodec, Converter={StaticResource CodecBg}, ConverterParameter=h264}"
+                                                Foreground="{Binding SelectedCodec, Converter={StaticResource CodecFg}, ConverterParameter=h264}"
+                                                Tag="h264" Click="Codec_Click"/>
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- Row 1: Mirror Screen Off + Screen On -->
+                                <Grid Margin="0,0,0,7">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="7"/>
+                                        <ColumnDefinition Width="118"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Style="{StaticResource FlatBtn}" Height="31" FontSize="11.4" FontWeight="SemiBold"
+                                            Background="{Binding IsMirrorScreenOff, Converter={StaticResource MirrorPrimaryBg}}"
+                                            Foreground="{StaticResource WhiteBrush}"
+                                            Click="MirrorScreenOff_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="{Binding MirrorScreenOffIcon}" Size="12" Margin="0,0,5,0"/>
+                                            <TextBlock Text="{Binding MirrorScreenOffLabel}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Height="31" FontSize="11.4" FontWeight="SemiBold"
+                                            Background="{Binding IsMirrorScreenOn, Converter={StaticResource MirrorSecondaryBg}}"
+                                            Foreground="{Binding IsMirrorScreenOn, Converter={StaticResource MirrorSecondaryFg}}"
+                                            Click="MirrorScreenOn_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="{Binding MirrorScreenOnIcon}" Size="12" Margin="0,0,5,0"/>
+                                            <TextBlock Text="{Binding MirrorScreenOnLabel}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <!-- Row 2: Flex Display + 1080p60 Cam -->
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="7"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Style="{StaticResource FlatBtn}" Height="29" FontSize="11.4" FontWeight="SemiBold"
+                                            Background="{Binding IsMirrorFlex, Converter={StaticResource MirrorSecondaryBg}}"
+                                            Foreground="{Binding IsMirrorFlex, Converter={StaticResource MirrorSecondaryFg}}"
+                                            Click="MirrorFlex_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="{Binding MirrorFlexIcon}" Size="12" Margin="0,0,5,0"/>
+                                            <TextBlock Text="{Binding MirrorFlexLabel}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Height="29" FontSize="11.4" FontWeight="SemiBold"
+                                            Background="{Binding IsMirrorWebcam, Converter={StaticResource MirrorSecondaryBg}}"
+                                            Foreground="{Binding IsMirrorWebcam, Converter={StaticResource MirrorSecondaryFg}}"
+                                            Click="MirrorWebcam_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="{Binding MirrorWebcamIcon}" Size="11.5" Margin="0,0,5,0"/>
+                                            <TextBlock Text="{Binding MirrorWebcamLabel}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <!-- Forward Mirror Audio Switch -->
+                                <Grid Margin="0,1,0,5">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Forward Pixel audio inside mirror window" FontSize="10.8" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                                    <CheckBox Grid.Column="1" Style="{StaticResource CompactSwitch}" HorizontalAlignment="Right"
+                                              IsChecked="{Binding MirrorIncludesAudio, Mode=TwoWay}"
+                                              IsEnabled="{Binding CanToggleMirrorAudio}"/>
+                                </Grid>
+
+                                <TextBlock Text="{Binding MirrorHelperText}" FontSize="9.8" Foreground="{Binding MirrorHelperBrush}" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- CARD 2: WARPKM DIRECT CURSOR -->
+                        <Border Style="{StaticResource SectionCard}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,7">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0">
+                                        <ui:SfIcon Symbol="cursorarrow.motionlines" Size="12" Foreground="{StaticResource CyanBrush}" Margin="0,0,6,0"/>
+                                        <TextBlock Text="WarpKM Direct Cursor" FontSize="11.4" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="1" Text="No Mirror Needed" FontSize="9.2" FontWeight="Medium" Foreground="#88A6B0BE" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                    <Ellipse Width="7" Height="7" Fill="{Binding WarpDotBrush}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding WarpPeerStatusText}" FontSize="10.6" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                </StackPanel>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="7"/>
+                                        <ColumnDefinition Width="118"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Style="{StaticResource FlatBtn}" Height="29" FontSize="11.4" FontWeight="SemiBold"
+                                            Background="{StaticResource CyanSoftBrush}" Foreground="{StaticResource CyanBrush}"
+                                            Click="WarpCursor_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="cursorarrow.click.2" Size="12" Margin="0,0,5,0"/>
+                                            <TextBlock Text="Warp Cursor to Pixel" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Height="29" FontSize="11.4" FontWeight="SemiBold"
+                                            Click="RestartWarpPeer_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="bolt.fill" Size="11.5" Margin="0,0,5,0"/>
+                                            <TextBlock Text="Restart Peer" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- CARD 3: DESKPRESENCE BLE PROXIMITY -->
+                        <Border Style="{StaticResource SectionCard}">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,7">
+                                    <ui:SfIcon Symbol="wave.3.right.circle.fill" Size="12" Foreground="{StaticResource CyanBrush}" Margin="0,0,6,0"/>
+                                    <TextBlock Text="DeskPresence BLE Proximity" FontSize="11.4" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
+                                </StackPanel>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Ellipse Width="7" Height="7" Fill="{Binding DeskPresenceDotBrush}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding DeskPresenceText}" FontSize="10.6" FontFamily="Consolas, Segoe UI"
+                                               Foreground="{Binding DeskPresenceTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Padding="10,4" FontSize="10.2" FontWeight="SemiBold"
+                                            ui:CornerProps.Radius="6" Content="{Binding DeskPresenceToggleLabel}"
+                                            Click="ToggleDeskPresence_Click"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- CARD 4: QUICK ACTIONS -->
+                        <Border Style="{StaticResource SectionCard}" Margin="0,0,0,2">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                    <ui:SfIcon Symbol="wand.and.stars" Size="12" Foreground="{StaticResource CyanBrush}" Margin="0,0,6,0"/>
+                                    <TextBlock Text="Quick Actions" FontSize="11.4" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
+                                </StackPanel>
+
+                                <!-- Row 1: Stream -> Beam + Sleep/Wake -->
+                                <Grid Margin="0,0,0,5">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="7"/>
+                                        <ColumnDefinition Width="96"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Style="{StaticResource FlatBtn}" Height="29" FontSize="11.4" FontWeight="SemiBold"
+                                            Background="{Binding BeamAudioButtonBg}" Foreground="{Binding BeamAudioButtonFg}"
+                                            Click="ToggleBeamAudio_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="{Binding BeamAudioButtonIcon}" Size="12" Margin="0,0,5,0"/>
+                                            <TextBlock Text="{Binding BeamAudioButtonLabel}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Height="29" FontSize="11.4" FontWeight="SemiBold"
+                                            Click="WakeSleep_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="{Binding WakeSleepIcon}" Size="11.5" Margin="0,0,5,0"/>
+                                            <TextBlock Text="{Binding WakeSleepLabel}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <TextBlock Text="{Binding BeamAudioCaption}" FontSize="9.6" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+
+                                <!-- Row 2: Lock / Vol- / Vol+ / Termux (exact equal widths) -->
+                                <Grid Margin="0,0,0,7">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Style="{StaticResource FlatBtn}" Height="27" FontSize="10.6" FontWeight="SemiBold" Click="Lock_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="lock.fill" Size="10.5" Margin="0,0,4,0"/>
+                                            <TextBlock Text="Lock" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Height="27" FontSize="10.6" FontWeight="SemiBold" Click="VolDown_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="speaker.wave.1.fill" Size="10.5" Margin="0,0,4,0"/>
+                                            <TextBlock Text="Vol −" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="4" Style="{StaticResource FlatBtn}" Height="27" FontSize="10.6" FontWeight="SemiBold" Click="VolUp_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="speaker.wave.3.fill" Size="10.5" Margin="0,0,4,0"/>
+                                            <TextBlock Text="Vol +" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="6" Style="{StaticResource FlatBtn}" Height="27" FontSize="10.6" FontWeight="SemiBold"
+                                            ToolTip="Open Termux SSH session in Windows Terminal (:8022)" Click="OpenTermuxSsh_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="terminal.fill" Size="10.5" Margin="0,0,4,0"/>
+                                            <TextBlock Text="Termux" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <!-- Row 3: Clipboard Sync (exact equal widths) -->
+                                <Grid Margin="0,0,0,9">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="7"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Style="{StaticResource FlatBtn}" Height="28" FontSize="11" FontWeight="SemiBold" Click="PushClip_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="doc.on.clipboard" Size="11.5" Margin="0,0,5,0"/>
+                                            <TextBlock Text="Win → Pixel Clip" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Height="28" FontSize="11" FontWeight="SemiBold" Click="PullClip_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="arrow.down.doc" Size="11.5" Margin="0,0,5,0"/>
+                                            <TextBlock Text="Pixel → Win Clip" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <Rectangle Fill="{StaticResource DividerBrush}" Height="1" Margin="0,0,0,8"/>
+
+                                <!-- Start at Login -->
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Start Pixel at Login" FontSize="10.8" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <CheckBox Grid.Column="1" Style="{StaticResource CompactSwitch}" HorizontalAlignment="Right"
+                                              IsChecked="{Binding StartAtLogin, Mode=TwoWay}"/>
+                                </Grid>
+
+                                <!-- Auto-Update from GitHub -->
+                                <Grid Margin="0,7,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Auto-Update from GitHub" FontSize="10.8" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <CheckBox Grid.Column="1" Style="{StaticResource CompactSwitch}" HorizontalAlignment="Right"
+                                              IsChecked="{Binding AutoUpdateEnabled, Mode=TwoWay}"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ==================== TAB 1: NOTIFICATIONS ==================== -->
+                    <StackPanel Visibility="{Binding ActiveTab, Converter={StaticResource TabVis}, ConverterParameter=1}">
+                        <Border Style="{StaticResource SectionCard}" Margin="0,0,0,2">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0">
+                                        <ui:SfIcon Symbol="bell.badge.fill" Size="12" Foreground="{StaticResource CyanBrush}" Margin="0,0,6,0"/>
+                                        <TextBlock Text="{Binding NotificationsCardTitle}" FontSize="11.4" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Style="{StaticResource FlatBtn}" Padding="8,3" FontSize="10" FontWeight="SemiBold"
+                                            HorizontalAlignment="Right" ui:CornerProps.Radius="6"
+                                            Click="RefreshNotifications_Click">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:SfIcon Symbol="arrow.clockwise" Size="9.5" Margin="0,0,4,0"/>
+                                            <TextBlock Text="Refresh" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <TextBlock Text="{Binding EmptyNotificationsText}"
+                                           Visibility="{Binding HasNotifications, Converter={StaticResource InvBoolVis}}"
+                                           FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="2,8"/>
+
+                                <ItemsControl ItemsSource="{Binding Notifications}"
+                                              Visibility="{Binding HasNotifications, Converter={StaticResource BoolVis}}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border CornerRadius="8" Background="#0DFFFFFF" Padding="9" Margin="0,0,0,7">
+                                                <StackPanel>
+                                                    <Grid Margin="0,0,0,3">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Text="{Binding AppUpper}" FontSize="9.2" FontWeight="Bold" FontFamily="Consolas, Segoe UI"
+                                                                   Foreground="{StaticResource CyanBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
+                                                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                                                            <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="Copy" Padding="6,2" Margin="0,0,4,0" FontSize="9.5" FontWeight="SemiBold"
+                                                                    ui:CornerProps.Radius="5" Tag="{Binding}" Click="CopyNotif_Click"/>
+                                                            <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="Open" Padding="6,2" Margin="0,0,4,0" FontSize="9.5" FontWeight="SemiBold"
+                                                                    Visibility="{Binding HasPackage, Converter={StaticResource BoolVis}}"
+                                                                    ui:CornerProps.Radius="5" Tag="{Binding}" Click="OpenNotifApp_Click"/>
+                                                            <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="Dismiss" Padding="6,2" FontSize="9.5" FontWeight="SemiBold"
+                                                                    ui:CornerProps.Radius="5"
+                                                                    Background="{StaticResource DangerSoftBrush}" Foreground="{StaticResource DangerBrush}"
+                                                                    Visibility="{Binding CanDismiss, Converter={StaticResource BoolVis}}"
+                                                                    Tag="{Binding}" Click="DismissNotif_Click"/>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding Title}" FontSize="11.6" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap" MaxHeight="36" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding Text}" Visibility="{Binding HasText, Converter={StaticResource BoolVis}}"
+                                                               FontSize="10.6" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" MaxHeight="52" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+
+            <Rectangle Grid.Row="5" Fill="{StaticResource DividerBrush}"/>
+
+            <!-- ==================== FOOTER ==================== -->
+            <Grid Grid.Row="6" Margin="14,9,14,9">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding FooterLeftText}" FontSize="10" FontFamily="Consolas, Segoe UI"
+                           Foreground="{Binding FooterLeftBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Style="{StaticResource FlatBtn}" Padding="8,4" Margin="0,0,6,0"
+                            ToolTip="Play / Pause Pixel Media" ui:CornerProps.Radius="6" Click="MediaPlayPause_Click">
+                        <ui:SfIcon Symbol="playpause.fill" Size="10.5" Foreground="{StaticResource TextPrimary}"/>
+                    </Button>
+                    <Button Style="{StaticResource FlatBtn}" BorderThickness="0" Content="Quit" Padding="6,3" FontSize="11" FontWeight="Medium"
+                            Background="Transparent" Foreground="{StaticResource TextSecondary}" Click="Quit_Click"/>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

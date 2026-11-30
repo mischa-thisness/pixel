@@ -1,0 +1,32 @@
+# Contributing to Pixel
+
+Contributions, bug fixes, and platform improvements are welcome!
+
+## Development Prerequisites
+
+- **Windows 11:** [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), Android Platform-Tools (`adb`), `scrcpy`, Python 3.9+.
+- **macOS 14+:** Xcode Command Line Tools (`swiftc`), `adb`, `scrcpy`, Python 3.9+.
+- **Linux / Headless MCP:** Python 3.9+ (stdlib only — zero pip packages required), `adb`, optional `scrcpy`.
+
+## Verification Checklist Before Opening a PR
+
+1. **Windows WPF Build:**
+   ```bash
+   dotnet build windows/PixelWin/PixelWin.csproj -c Release -p:EnableWindowsTargeting=true
+   ```
+2. **macOS Swift Build (on macOS):**
+   ```bash
+   ./macos/PixelApp/build.sh --stage-only
+   ```
+3. **Python MCP Isolated Self-Test (never mutates user config or touches live devices):**
+   ```bash
+   python3 mcp/pixel_mcp.py --self-test
+   ```
+4. **1:1 Cross-OS Parity:** Any CLI command token added to `PixelIpcServer.cs` must also be added to `PixelIpcServer.swift`, and `status --json` / `notifications --json` schemas must remain 1:1 identical (enforced by CI).
+5. **Zero-PII Hygiene:** Never commit personal hostnames, real LAN/Tailscale IPs, USB device serials, emails, tokens, or hardcoded user home directories. Use RFC 5737 / RFC 6598 example addresses (`192.168.1.20`, `100.64.0.20`) and generic host labels (`studio-mac`, `desk-pc`, `my-phone`).
+
+## Pull Request Process
+
+1. Fork the repository and create a focused feature branch.
+2. Run the verification checklist above.
+3. Submit a pull request describing the motivation, behavior changes, and tests run.

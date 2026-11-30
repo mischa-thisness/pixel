@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Zero-exposure, rollback-safe auto-updater for macOS Pixel.app.
+# Fast-paths via `git ls-remote` (~120ms, <1 KB) and only rebuilds when `macos/` changes.
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+FORCE=0
+CHECK_ONLY=0
+FORCE_RESTART=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    --check|--check-only) CHECK_ONLY=1 ;;
+    --force-restart) FORCE_RESTART=1 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+STATE_DIR="${HOME}/.local/state/pixel-updater"
+STATE_FILE="${STATE_DIR}/state.json"
+LOG_FILE="${STATE_DIR}/update.log"
+LOCK_DIR="/tmp/pixel-updater-$(id -u).lock"
+APP_PLIST="${HOME}/Library/LaunchAgents/us.thisness.pixelapp.plist"
+UPDATER_PLIST="${HOME}/Library/LaunchAgents/us.thisness.pixel-updater.plist"
+BRANCH="main"
+
+mkdir -p "$STATE_DIR"
+
+# Rotate log at 512 KB
+if [[ -f "$LOG_FILE" ]]; then
+  LOG_SIZE=$(stat -f%z "$LOG_FILE" 2>/dev/null || stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)
+  if [[ "$LOG_SIZE" -gt 524288 ]]; then
+    mv -f "$LOG_FILE" "${LOG_FILE}.1"
+  fi
+fi
+
+log() {
+  local ts
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf '[%s] %s\n' "$ts" "$*" | tee -a "$LOG_FILE"
+}
+
+write_state() {
+  local status="$1" cur_sha="$2" rem_sha="$3" deployed_sha="$4" pending="$5" failed_sha="$6" err_msg="$7" updated_at="$8"
+  python3 - "$STATE_FILE" "$status" "$cur_sha" "$rem_sha" "$deployed_sha" "$pending" "$failed_sha" "$err_msg" "$updated_at" <<'PY'
+import json, sys, datetime, os
+path, status, cur_sha, rem_sha, deployed_sha, pending, failed_sha, err_msg, updated_at = sys.argv[1:]
+prev = {}
+if os.path.exists(path):
+    try:
+        prev = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        prev = {}
+data = {
+    "status": status,
+    "current_sha": cur_sha,
+    "remote_sha": rem_sha,
+    "deployed_sha": deployed_sha if deployed_sha else prev.get("deployed_sha", ""),
+    "pending_restart": pending == "1",
+    "last_failed_sha": failed_sha,
+    "last_error": err_msg,
+    "last_checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "last_updated_utc": updated_at if updated_at else prev.get("last_updated_utc", ""),
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+read_state_field() {
+  local field="$1"
+  python3 - "$STATE_FILE" "$field" <<'PY' 2>/dev/null || true
+import json, sys, os
+path, field = sys.argv[1], sys.argv[2]
+if os.path.exists(path):
+    d = json.load(open(path, encoding="utf-8"))
+    v = d.get(field, "")
+    if isinstance(v, bool):
+        print("1" if v else "0")
+    else:
+        print(v or "")
+PY
+}
+
+# Atomic single-instance lock with stale-PID recovery
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo $$ > "${LOCK_DIR}/pid"
+    return 0
+  fi
+  if [[ -f "${LOCK_DIR}/pid" ]]; then
+    local old_pid
+    old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"
+      if mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo $$ > "${LOCK_DIR}/pid"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  exit 0
+fi
+trap 'rm -rf "$LOCK_DIR"' EXIT
+
+cd "$REPO_DIR"
+LOCAL_SHA="$(git rev-parse HEAD)"
+PENDING_RESTART="$(read_state_field pending_restart)"
+LAST_FAILED_SHA="$(read_state_field last_failed_sha)"
+DEPLOYED_SHA="$(read_state_field deployed_sha)"
+[[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
+
+# Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
+REMOTE_SHA="$(git ls-remote origin "refs/heads/${BRANCH}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+if [[ -z "$REMOTE_SHA" ]]; then
+  log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
+  write_state "offline" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "git ls-remote unreachable" ""
+  exit 1
+fi
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+    echo "UPDATE_AVAILABLE ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7}"
+    exit 0
+  elif [[ "$PENDING_RESTART" == "1" ]]; then
+    echo "PENDING_RESTART ${LOCAL_SHA:0:7}"
+    exit 0
+  elif [[ -n "$LAST_FAILED_SHA" && "$LAST_FAILED_SHA" == "$LOCAL_SHA" && "$DEPLOYED_SHA" != "$LOCAL_SHA" ]]; then
+    echo "BUILD_FAILED ${LOCAL_SHA:0:7}"
+    exit 0
+  else
+    echo "UP_TO_DATE ${LOCAL_SHA:0:7}"
+    exit 0
+  fi
+fi
+
+# Backoff on repeated broken commit unless --force
+if [[ "$REMOTE_SHA" == "$LAST_FAILED_SHA" && "$FORCE" -eq 0 && "$PENDING_RESTART" != "1" ]]; then
+  log "skipping previously failed commit ${REMOTE_SHA:0:7} (pass --force to retry)"
+  exit 0
+fi
+
+# Nothing new, deployed matches HEAD, and no deferred restart waiting -> fast exit
+if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$DEPLOYED_SHA" == "$LOCAL_SHA" && "$PENDING_RESTART" != "1" && "$FORCE" -eq 0 ]]; then
+  write_state "up_to_date" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "" "" ""
+  echo "Pixel is up to date (${LOCAL_SHA:0:7})."
+  exit 0
+fi
+
+NEEDS_MAC_BUILD=0
+BASE_SHA="$DEPLOYED_SHA"
+
+if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+  # Protect local uncommitted work
+  if [[ -n "$(git status --porcelain)" ]]; then
+    log "dirty working tree in ${REPO_DIR} — skipping auto-update"
+    write_state "dirty_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "Local uncommitted changes present" ""
+    echo "Skipped auto-update: local working tree has uncommitted changes."
+    exit 1
+  fi
+
+  log "pulling origin/${BRANCH} (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
+  if ! git fetch --quiet origin "$BRANCH" || ! git pull --ff-only --quiet origin "$BRANCH"; then
+    log "git pull --ff-only failed for ${REMOTE_SHA:0:7}"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$REMOTE_SHA" "git pull --ff-only failed" ""
+    exit 1
+  fi
+
+  LOCAL_SHA="$(git rev-parse HEAD)"
+fi
+
+if [[ "$BASE_SHA" != "$LOCAL_SHA" ]]; then
+  if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+    CHANGED="$(git diff --name-only "$BASE_SHA" "$LOCAL_SHA" || true)"
+    if echo "$CHANGED" | grep -qE '^macos/'; then
+      NEEDS_MAC_BUILD=1
+    fi
+  else
+    NEEDS_MAC_BUILD=1
+  fi
+fi
+
+if [[ "$PENDING_RESTART" == "1" || "$FORCE" -eq 1 ]]; then
+  NEEDS_MAC_BUILD=1
+fi
+
+if [[ "$NEEDS_MAC_BUILD" -eq 0 ]]; then
+  NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  log "pulled ${LOCAL_SHA:0:7} (no macOS changes — skipped rebuild)"
+  write_state "up_to_date" "$LOCAL_SHA" "$REMOTE_SHA" "$LOCAL_SHA" "0" "" "" "$NOW_UTC"
+  echo "Updated repo to ${LOCAL_SHA:0:7} (no macOS rebuild needed)."
+  exit 0
+fi
+
+# Never interrupt an active scrcpy mirror window unless --force-restart is specified
+if [[ "$FORCE_RESTART" -eq 0 ]] && pgrep -x scrcpy >/dev/null 2>&1; then
+  log "scrcpy is active — staging build for ${LOCAL_SHA:0:7} and deferring restart"
+  if "${REPO_DIR}/macos/PixelApp/build.sh" --stage-only >>"$LOG_FILE" 2>&1; then
+    write_state "deferred_mirror_active" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "1" "" "Staged ${LOCAL_SHA:0:7}; waiting for mirror window to close" ""
+    echo "Update ${LOCAL_SHA:0:7} staged (deferred while scrcpy is active)."
+    exit 0
+  else
+    log "staged build failed for ${LOCAL_SHA:0:7}"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "$LOCAL_SHA" "swiftc staged build failed (see update.log)" ""
+    exit 1
+  fi
+fi
+
+log "building & deploying Pixel.app for ${LOCAL_SHA:0:7}..."
+if ! "${REPO_DIR}/macos/PixelApp/build.sh" >>"$LOG_FILE" 2>&1; then
+  log "build.sh failed for ${LOCAL_SHA:0:7}"
+  write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "$LOCAL_SHA" "Pixel.app build failed (see update.log)" ""
+  exit 1
+fi
+
+# Reload Pixel.app cleanly (build.sh already replaced the bundle and stopped the prior instance)
+if [[ -f "$APP_PLIST" ]]; then
+  launchctl kickstart -k "gui/$(id -u)/us.thisness.pixelapp" 2>/dev/null \
+    || launchctl bootstrap "gui/$(id -u)" "$APP_PLIST" 2>/dev/null \
+    || open -gj -a /Applications/Pixel.app
+else
+  open -gj -a /Applications/Pixel.app
+fi
+
+NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+write_state "updated" "$LOCAL_SHA" "$REMOTE_SHA" "$LOCAL_SHA" "0" "" "" "$NOW_UTC"
+log "deployed Pixel.app @ ${LOCAL_SHA:0:7}"
+echo "Updated Pixel.app to ${LOCAL_SHA:0:7}."

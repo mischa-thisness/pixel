@@ -1,0 +1,194 @@
+using System.Text.Json.Serialization;
+
+namespace PixelWin.Models;
+
+public enum MirrorMode
+{
+    ScreenOff,
+    ScreenOn,
+    FlexDisplay,
+    Webcam
+}
+
+public static class MirrorModeExtensions
+{
+    public static string DisplayLabel(this MirrorMode mode) => mode switch
+    {
+        MirrorMode.ScreenOff => "Mirror (Screen Off)",
+        MirrorMode.ScreenOn => "Mirror (Screen On)",
+        MirrorMode.FlexDisplay => "Flex Display",
+        MirrorMode.Webcam => "1080p60 Cam",
+        _ => mode.ToString()
+    };
+
+    public static string ShortLabel(this MirrorMode mode) => mode switch
+    {
+        MirrorMode.ScreenOff => "Screen Off",
+        MirrorMode.ScreenOn => "Screen On",
+        MirrorMode.FlexDisplay => "Flex",
+        MirrorMode.Webcam => "Camera",
+        _ => mode.ToString()
+    };
+
+    public static string CliName(this MirrorMode mode) => mode switch
+    {
+        MirrorMode.ScreenOff => "screenOff",
+        MirrorMode.ScreenOn => "screenOn",
+        MirrorMode.FlexDisplay => "flexDisplay",
+        MirrorMode.Webcam => "webcam",
+        _ => "screenOff"
+    };
+}
+
+public sealed class PixelNotificationItem
+{
+    [JsonPropertyName("id")]
+    public string Id { get; init; } = "";
+
+    [JsonPropertyName("key")]
+    public string Key { get; init; } = "";
+
+    [JsonPropertyName("package")]
+    public string Package { get; init; } = "";
+
+    [JsonPropertyName("app")]
+    public string App { get; init; } = "";
+
+    [JsonPropertyName("title")]
+    public string Title { get; init; } = "";
+
+    [JsonPropertyName("text")]
+    public string Text { get; init; } = "";
+
+    [JsonIgnore]
+    public string AppUpper => string.IsNullOrWhiteSpace(App) ? "SYSTEM" : App.ToUpperInvariant();
+
+    [JsonIgnore]
+    public bool HasText => !string.IsNullOrWhiteSpace(Text);
+
+    [JsonIgnore]
+    public bool HasPackage => !string.IsNullOrWhiteSpace(Package);
+
+    [JsonIgnore]
+    public bool CanDismiss => !string.IsNullOrWhiteSpace(Key);
+}
+
+public sealed class PixelTelemetry
+{
+    public bool Connected { get; set; }
+    public string Serial { get; set; } = "";
+    public string TransportLabel { get; set; } = "Offline";
+    public int BatteryLevel { get; set; } = -1;
+    public string ChargingLabel { get; set; } = "";
+    public double TempC { get; set; }
+    public bool Locked { get; set; }
+    public bool ScreenOn { get; set; }
+    public bool WarpPeerRunning { get; set; }
+    public List<PixelNotificationItem> Notifications { get; set; } = new();
+    public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class DeskPresenceSnapshot
+{
+    public bool Running { get; set; }
+    public bool Enabled { get; set; } = true;
+    public bool PixelSeen { get; set; }
+    public double PixelRssi { get; set; } = -127;
+    public bool PixelDocked { get; set; }
+    public string LastEvent { get; set; } = "";
+}
+
+public sealed class BeamPixelAudioState
+{
+    public bool Reachable { get; set; }
+    public bool Streaming { get; set; }
+    public bool Connecting { get; set; }
+    public string Route { get; set; } = "";
+    public string Status { get; set; } = "";
+}
+
+public sealed class PixelBridgeConfig
+{
+    [JsonPropertyName("device_serial")]
+    public string DeviceSerial { get; set; } = "";
+
+    [JsonPropertyName("usb_serial")]
+    public string UsbSerial { get; set; } = "";
+
+    [JsonPropertyName("lan_ip")]
+    public string LanIp { get; set; } = "";
+
+    [JsonPropertyName("tailscale_ip")]
+    public string TailscaleIp { get; set; } = "";
+
+    [JsonPropertyName("tailscale_dns")]
+    public string TailscaleDns { get; set; } = "";
+
+    [JsonPropertyName("adb_port")]
+    public int AdbPort { get; set; } = 5555;
+
+    [JsonPropertyName("tasker_port")]
+    public int TaskerPort { get; set; } = 1821;
+
+    [JsonPropertyName("portal_http_port")]
+    public int PortalHttpPort { get; set; } = 8080;
+
+    [JsonPropertyName("portal_ws_port")]
+    public int PortalWsPort { get; set; } = 8081;
+
+    [JsonPropertyName("termux_ssh_port")]
+    public int TermuxSshPort { get; set; } = 8022;
+
+    [JsonPropertyName("termux_user")]
+    public string TermuxUser { get; set; } = "";
+
+    [JsonPropertyName("default_scrcpy_codec")]
+    public string DefaultScrcpyCodec { get; set; } = "av1";
+
+    [JsonPropertyName("unredacted_notifications")]
+    public bool UnredactedNotifications { get; set; } = true;
+
+    [JsonPropertyName("warpkm_peers")]
+    public string WarpkmPeers { get; set; } = "";
+
+    [JsonPropertyName("agent_mcp_enabled")]
+    public bool AgentMcpEnabled { get; set; } = true;
+
+    [JsonPropertyName("agent_mcp_port")]
+    public int AgentMcpPort { get; set; } = 18434;
+
+    [JsonPropertyName("agent_remote_token")]
+    public string AgentRemoteToken { get; set; } = "";
+
+    [JsonPropertyName("agent_allow_input")]
+    public bool AgentAllowInput { get; set; } = true;
+
+    [JsonPropertyName("agent_allow_shell")]
+    public bool AgentAllowShell { get; set; } = false;
+
+    [JsonPropertyName("agent_allow_file_transfer")]
+    public bool AgentAllowFileTransfer { get; set; } = true;
+
+    [JsonPropertyName("mesh_hosts")]
+    public Dictionary<string, string> MeshHosts { get; set; } = new();
+
+    [JsonIgnore]
+    public string EffectiveSerial => !string.IsNullOrWhiteSpace(DeviceSerial) ? DeviceSerial : UsbSerial;
+}
+
+public sealed class PixelWinPrefs
+{
+    public bool MirrorIncludesAudio { get; set; } = false;
+    public string VideoCodec { get; set; } = "av1";
+}
+
+public sealed class UpdaterSnapshot
+{
+    public string Status { get; set; } = "unknown";
+    public string CurrentSha { get; set; } = "";
+    public string RemoteSha { get; set; } = "";
+    public bool PendingRestart { get; set; }
+    public string LastError { get; set; } = "";
+    public string LastCheckedUtc { get; set; } = "";
+    public string LastUpdatedUtc { get; set; } = "";
+}

@@ -1,0 +1,21 @@
+# Security Policy
+
+## Security Architecture & Guardrails
+
+`pixel` is designed as a **zero-cloud, local-first** Android/Pixel companion and AI agent control suite:
+
+- **Loopback-Only by Default (`127.0.0.1:18434`):** Both embedded desktop MCP servers (`Pixel.app` on macOS, `PixelWin.exe` on Windows) and `mcp/pixel_mcp.py --http` bind strictly to `127.0.0.1` by default.
+- **Browser CSRF / DNS-Rebinding Protection:** Every HTTP endpoint rejects requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and emits `Cache-Control: no-store`.
+- **Optional Remote Bearer Authentication:** Non-loopback binding is refused unless `agent_remote_token` (or `PIXEL_MCP_TOKEN`) is configured, verified using constant-time byte comparison (`Authorization: Bearer <token>`).
+- **Master Kill Switch:** Set `"agent_mcp_enabled": false` in `~/.config/pixel/config.json` to immediately return `503 agent_mcp_disabled` on `/mcp` and `/api/v1/*`.
+- **Fine-Grained Capability Guardrails:**
+  - `agent_allow_input` (default `true`): Gates `pixel_input` synthetic touch, swipe, text, and keyevent injection.
+  - `agent_allow_shell` (default `false`): Arbitrary raw ADB shell execution is disabled by default; all tools use validated, parameterized commands.
+  - `agent_allow_file_transfer` (default `true`) + `/sdcard/` sandbox: `pixel_files` strictly restricts remote paths to `/sdcard/` or `/storage/emulated/0/` and blocks `..` traversal and shell metacharacters.
+- **Automatic Secret Redaction:** `pixel://config`, `GET /api/v1/config`, and `pixel_config` automatically redact keys containing `token`, `secret`, `password`, `api_key`, or `private_key`.
+- **User-Isolated Local IPC:** macOS uses a `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`); Windows uses a user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`).
+- **Wireless ADB Hygiene:** Do not leave `adb tcpip 5555` exposed on untrusted public Wi-Fi networks; prefer USB or an encrypted Tailscale mesh (`tailscale_ip`).
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for security vulnerabilities. Report vulnerabilities privately via GitHub Security Advisories on [`mischa-thisness/pixel`](https://github.com/mischa-thisness/pixel/security/advisories/new) with reproduction steps and impact assessment.

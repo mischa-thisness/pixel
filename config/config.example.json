@@ -1,0 +1,33 @@
+{
+  "device_serial": "",
+  "usb_serial": "",
+  "tailscale_ip": "100.64.0.20",
+  "lan_ip": "192.168.1.20",
+  "adb_port": 5555,
+  "tasker_port": 1821,
+  "portal_http_port": 8080,
+  "portal_ws_port": 8081,
+  "termux_ssh_port": 8022,
+  "termux_user": "u0_a100",
+  "airpods_mac": "",
+  "airpods_name": "AirPods Pro",
+  "studio_mic_name": "Built-in Microphone",
+  "default_scrcpy_codec": "av1",
+  "unredacted_notifications": true,
+  "tailscale_dns": "my-phone.tailnet.ts.net",
+  "mac_tailscale_ip": "100.64.0.10",
+  "mac_tailscale_dns": "studio-mac.tailnet.ts.net",
+  "warpkm_peers": "lan:192.168.1.10:48890,ts:100.64.0.10:48890,lan:192.168.1.11:48890,ts:100.64.0.11:48890",
+  "agent_mcp_enabled": true,
+  "agent_mcp_port": 18434,
+  "agent_remote_token": "",
+  "agent_allow_input": true,
+  "agent_allow_shell": false,
+  "agent_allow_file_transfer": true,
+  "mesh_hosts": {
+    "primary": "https://studio-mac.tailnet.ts.net:8443",
+    "secondary": "https://desk-pc.tailnet.ts.net:8443",
+    "bookcast": "https://studio-mac.tailnet.ts.net:8444",
+    "apollo": "https://100.64.0.11:47990"
+  }
+}

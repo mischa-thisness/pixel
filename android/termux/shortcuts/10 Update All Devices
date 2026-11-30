@@ -1,0 +1,6 @@
+#!/data/data/com.termux/files/usr/bin/bash
+clear
+echo "=== Fleet Update (Phone · Primary · Secondary) ==="
+mesh update all
+echo ""
+read -n 1 -s -r -p "Press any key to close..."

@@ -1,0 +1,46 @@
+# Pixel — Cross-Platform Android & Pixel Companion Suite (v1.4.0)
+
+> Zero-cloud desktop companion, scrcpy mirroring/Flex Display/webcam controller, Android Termux/Tasker mesh suite, and native embedded MCP / REST / OpenAPI 3.1 / SSE AI agent server across macOS, Windows 11, Linux, and Android.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (embedded in Pixel.app & PixelWin):** `http://127.0.0.1:18434/mcp`
+- **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/pixel_mcp.py`
+- **Standalone HTTP MCP (cross-platform Python 3 stdlib):** `python3 mcp/pixel_mcp.py --http --port 18434`
+- **Stdio MCP (Windows native, zero Python):** `PixelWin.exe --mcp`
+- **Stdio MCP (macOS native, zero Python):** `/Applications/Pixel.app/Contents/MacOS/Pixel mcp`
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18434/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18434/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18434/.well-known/agent.json`
+
+## MCP Tools (12)
+- `pixel_status` (read-only): Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions, and guardrails
+- `pixel_sessions`: Start/stop/toggle/inspect `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge`
+- `pixel_adb_connection`: `list_devices`, `connect_wireless`, `switch_usb`, `reconnect`, `pin_serial`
+- `pixel_notifications`: `list` active notifications, `post` local notification, or `dismiss` by key
+- `pixel_clipboard`: `get` or `set` Android clipboard via 3-tier bridge (Tasker -> Termux SSH -> Portal)
+- `pixel_apps`: `list_installed`, `foreground`, `launch`, `force_stop`, `open_url`
+- `pixel_input`: `tap`, `swipe`, `text`, `keyevent` (gated by `agent_allow_input` guardrail)
+- `pixel_capture` (read-only): Capture PNG `screenshot` (`screencap`) or accessibility `ui_xml` (`uiautomator dump`)
+- `pixel_files`: Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/`
+- `pixel_system`: `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume`
+- `pixel_mesh_command`: `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts
+- `pixel_config`: `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails
+
+## MCP Resources (4)
+- `pixel://status`
+- `pixel://sessions`
+- `pixel://devices`
+- `pixel://config` (secrets redacted)
+
+## MCP Prompts (3)
+- `start-flex-workspace`
+- `diagnose-adb-and-scrcpy`
+- `capture-and-triage-phone`
+
+## Key Documentation
+- [README.md](README.md): Overview, quick start, features, and configuration
+- [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, and security guardrails
+- [skills/pixel/SKILL.md](skills/pixel/SKILL.md): Portable cross-agent skill instructions
+- [config/config.example.json](config/config.example.json): Shared `~/.config/pixel/config.json` schema
+- [SECURITY.md](SECURITY.md): Security model and capability guardrails

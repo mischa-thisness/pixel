@@ -1,0 +1,6 @@
+#!/data/data/com.termux/files/usr/bin/bash
+clear
+echo "=== Sovereign Mesh Live Status ==="
+mesh status
+echo ""
+read -n 1 -s -r -p "Press any key to close..."

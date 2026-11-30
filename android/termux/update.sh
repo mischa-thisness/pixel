@@ -1,0 +1,208 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Zero-exposure auto-updater for Android / Termux mesh CLI, shortcuts, boot & Tasker scripts.
+# Fast-paths via `git ls-remote` (~150ms, <1 KB) and only syncs when `android/termux/` changes.
+set -euo pipefail
+
+export PATH="${PREFIX:-/data/data/com.termux/files/usr}/bin:${HOME}/bin:${PATH:-}"
+
+FORCE=0
+CHECK_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    --check|--check-only) CHECK_ONLY=1 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="${PIXEL_REPO_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
+STATE_DIR="${HOME}/.local/state/pixel-updater"
+STATE_FILE="${STATE_DIR}/state.json"
+LOG_FILE="${STATE_DIR}/update.log"
+LOCK_DIR="${TMPDIR:-${PREFIX_DIR}/tmp}/pixel-updater.lock"
+DEPLOY_KEY="${HOME}/.ssh/id_ed25519_pixel_ro"
+BRANCH="main"
+
+mkdir -p "$STATE_DIR" "$(dirname "$LOCK_DIR")"
+
+if [[ -f "$DEPLOY_KEY" ]]; then
+  export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8"
+fi
+
+# Rotate log at 512 KB
+if [[ -f "$LOG_FILE" ]]; then
+  LOG_SIZE=$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)
+  if [[ "$LOG_SIZE" -gt 524288 ]]; then
+    mv -f "$LOG_FILE" "${LOG_FILE}.1"
+  fi
+fi
+
+log() {
+  local ts
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf '[%s] %s\n' "$ts" "$*" | tee -a "$LOG_FILE"
+}
+
+write_state() {
+  local status="$1" cur_sha="$2" rem_sha="$3" failed_sha="$4" err_msg="$5" updated_at="$6"
+  python3 - "$STATE_FILE" "$status" "$cur_sha" "$rem_sha" "$failed_sha" "$err_msg" "$updated_at" <<'PY'
+import json, sys, datetime, os
+path, status, cur_sha, rem_sha, failed_sha, err_msg, updated_at = sys.argv[1:]
+prev = {}
+if os.path.exists(path):
+    try:
+        prev = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        prev = {}
+deployed_sha = cur_sha if status in ("updated", "up_to_date") else prev.get("deployed_sha", cur_sha)
+data = {
+    "status": status,
+    "current_sha": cur_sha,
+    "remote_sha": rem_sha,
+    "deployed_sha": deployed_sha,
+    "pending_restart": False,
+    "last_failed_sha": failed_sha,
+    "last_error": err_msg,
+    "last_checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "last_updated_utc": updated_at if updated_at else prev.get("last_updated_utc", ""),
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo $$ > "${LOCK_DIR}/pid"
+    return 0
+  fi
+  if [[ -f "${LOCK_DIR}/pid" ]]; then
+    local old_pid
+    old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"
+      if mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo $$ > "${LOCK_DIR}/pid"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  exit 0
+fi
+trap 'rm -rf "$LOCK_DIR"' EXIT
+
+cd "$REPO_DIR"
+LOCAL_SHA="$(git rev-parse HEAD)"
+
+REMOTE_SHA="$(git ls-remote origin "refs/heads/${BRANCH}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+if [[ -z "$REMOTE_SHA" ]]; then
+  log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
+  write_state "offline" "$LOCAL_SHA" "" "" "git ls-remote unreachable" ""
+  exit 1
+fi
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+    echo "UPDATE_AVAILABLE ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7}"
+  else
+    echo "UP_TO_DATE ${LOCAL_SHA:0:7}"
+  fi
+  exit 0
+fi
+
+if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$FORCE" -eq 0 ]]; then
+  write_state "up_to_date" "$LOCAL_SHA" "$REMOTE_SHA" "" "" ""
+  echo "Pixel Termux is up to date (${LOCAL_SHA:0:7})."
+  exit 0
+fi
+
+NEEDS_SYNC=0
+OLD_SHA="$LOCAL_SHA"
+
+if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+  if [[ -n "$(git status --porcelain)" ]]; then
+    log "dirty working tree in ${REPO_DIR} — skipping auto-update"
+    write_state "dirty_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "" "Local uncommitted changes present" ""
+    echo "Skipped auto-update: local working tree has uncommitted changes."
+    exit 1
+  fi
+
+  log "pulling origin/${BRANCH} (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
+  if ! git fetch --quiet origin "$BRANCH" || ! git pull --ff-only --quiet origin "$BRANCH"; then
+    log "git pull --ff-only failed for ${REMOTE_SHA:0:7}"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$REMOTE_SHA" "git pull --ff-only failed" ""
+    exit 1
+  fi
+
+  LOCAL_SHA="$(git rev-parse HEAD)"
+  CHANGED="$(git diff --name-only "$OLD_SHA" "$LOCAL_SHA" || true)"
+  if echo "$CHANGED" | grep -qE '^android/termux/'; then
+    NEEDS_SYNC=1
+  fi
+fi
+
+if [[ "$FORCE" -eq 1 ]]; then
+  NEEDS_SYNC=1
+fi
+
+if [[ "$NEEDS_SYNC" -eq 0 ]]; then
+  NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  log "pulled ${LOCAL_SHA:0:7} (no Termux changes — skipped sync)"
+  write_state "up_to_date" "$LOCAL_SHA" "$REMOTE_SHA" "" "" "$NOW_UTC"
+  echo "Updated repo to ${LOCAL_SHA:0:7} (no Termux sync needed)."
+  exit 0
+fi
+
+# Atomic file install helper (preserves secrets & tokens)
+install_exec() {
+  local src="$1" dst="$2"
+  local tmp="${dst}.tmp.$$"
+  cp "$src" "$tmp"
+  chmod 700 "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+SRC_BASE="${REPO_DIR}/android/termux"
+mkdir -p "${PREFIX_DIR}/bin" "${HOME}/.termux/boot" "${HOME}/.termux/tasker" "${HOME}/.shortcuts/tasks"
+
+for f in "${SRC_BASE}/bin/"*; do
+  [[ -f "$f" ]] && install_exec "$f" "${PREFIX_DIR}/bin/$(basename "$f")"
+done
+
+for f in "${SRC_BASE}/boot/"*; do
+  [[ -f "$f" ]] && install_exec "$f" "${HOME}/.termux/boot/$(basename "$f")"
+done
+
+for f in "${SRC_BASE}/shortcuts/"*; do
+  [[ -f "$f" ]] && install_exec "$f" "${HOME}/.shortcuts/$(basename "$f")"
+done
+
+for f in "${SRC_BASE}/shortcuts/tasks/"*; do
+  [[ -f "$f" ]] && install_exec "$f" "${HOME}/.shortcuts/tasks/$(basename "$f")"
+done
+
+for f in "${SRC_BASE}/tasker/"*; do
+  [[ -f "$f" ]] && install_exec "$f" "${HOME}/.termux/tasker/$(basename "$f")"
+done
+
+# Seed termux.properties only if absent (never clobber user overrides)
+if [[ ! -f "${HOME}/.termux/termux.properties" && -f "${SRC_BASE}/termux.properties.example" ]]; then
+  cp "${SRC_BASE}/termux.properties.example" "${HOME}/.termux/termux.properties"
+fi
+
+# Ensure crond is alive if installed
+if command -v crond >/dev/null 2>&1 && ! pgrep -x crond >/dev/null 2>&1; then
+  crond || true
+fi
+
+NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+write_state "updated" "$LOCAL_SHA" "$REMOTE_SHA" "" "" "$NOW_UTC"
+log "synced Termux mesh scripts @ ${LOCAL_SHA:0:7}"
+echo "Updated Pixel Termux scripts to ${LOCAL_SHA:0:7}."

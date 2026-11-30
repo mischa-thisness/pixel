@@ -1,0 +1,10 @@
+#!/data/data/com.termux/files/usr/bin/bash
+[ -f "$HOME/.config/pixel-mesh/config.env" ] && . "$HOME/.config/pixel-mesh/config.env"
+HOST_LABEL="${PIXEL_SECONDARY_NAME:-Secondary Host}"
+prompt=$(termux-dialog text -t "Ask Antigravity (${HOST_LABEL})" -i "What should ${HOST_LABEL} do?" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("text","").strip() if d.get("code")==-1 else "")' 2>/dev/null || true)
+[ -n "$prompt" ] || read -r -p "Ask ${HOST_LABEL}: " prompt
+[ -n "$prompt" ] || exit 0
+echo ">>> Asking ${HOST_LABEL}: $prompt"
+mesh ask secondary "$prompt"
+echo ""
+read -n 1 -s -r -p "Press any key to close..."

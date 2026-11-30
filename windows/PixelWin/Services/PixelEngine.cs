@@ -1,0 +1,1793 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
+using System.Net.Http;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+using PixelWin.Models;
+
+namespace PixelWin.Services;
+
+public sealed class PixelEngine : IDisposable
+{
+    private const string BeamApiBase = "http://127.0.0.1:18420";
+    private const string ScheduledTaskName = "PixelWin-Tray";
+    private const string UpdaterTaskName = "PixelWin-Updater";
+    private const string RunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string RunValueName = "PixelWin";
+
+    private static readonly string UserHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    private static readonly string AdbCmdPath = Path.Combine(UserHome, ".local", "bin", "adb.cmd");
+    private static readonly string ScrcpyCmdPath = Path.Combine(UserHome, ".local", "bin", "scrcpy.cmd");
+    private static readonly string PixelConfigPath = Path.Combine(UserHome, ".config", "pixel", "config.json");
+    private static readonly string PixelSecretsPath = Path.Combine(UserHome, ".config", "pixel", "secrets.json");
+    private static readonly string BridgeConfigPath = Path.Combine(UserHome, ".config", "pixel-bridge", "config.json");
+    private static readonly string BridgeSecretsPath = Path.Combine(UserHome, ".config", "pixel-bridge", "secrets.json");
+    private static readonly string UpdaterStatePath = Path.Combine(UserHome, ".local", "state", "pixel-updater", "state.json");
+    private static readonly string DeskPresenceStatusPath = Path.Combine(UserHome, ".config", "desk-presence", "status.json");
+    private static readonly string[] DeskPresenceExeCandidates =
+    {
+        Path.Combine(UserHome, "Projects", "DeskPresence", "windows", "publish", "service", "DeskPresenceService.exe"),
+        Path.Combine(UserHome, "Projects", "desk-presence", "windows", "publish", "service", "DeskPresenceService.exe")
+    };
+    private static readonly string MeshSshKeyPath = Path.Combine(UserHome, ".ssh", "id_ed25519_mesh");
+    private static readonly string SshExePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
+
+    public static string DataDir => Path.Combine(AppContext.BaseDirectory, "data");
+    public static string PrefsPath => Path.Combine(DataDir, "pixelwin-prefs.json");
+    public static string StatusPath => Path.Combine(DataDir, "pixelwin-status.json");
+    public static string LogPath => Path.Combine(DataDir, "pixelwin.log");
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
+    private static readonly object LogLock = new();
+    private const long MaxLogBytes = 1024 * 1024;
+
+    private readonly object _mirrorLock = new();
+    private Process? _mirrorProcess;
+    private MirrorMode? _activeMirrorMode;
+    private string _lastActiveSerial = "";
+    private string _adbExePath;
+    private string _scrcpyExePath;
+    private bool _disposed;
+
+    public PixelBridgeConfig Config { get; private set; } = new();
+    public PixelWinPrefs Prefs { get; private set; } = new();
+
+    public string AdbExecutablePath => _adbExePath;
+    public string ScrcpyExecutablePath => _scrcpyExePath;
+
+    public MirrorMode? ActiveMirrorMode
+    {
+        get { lock (_mirrorLock) return _activeMirrorMode; }
+    }
+
+    public event Action<MirrorMode?>? MirrorStateChanged;
+    public event Action<BeamPixelAudioState>? BeamAudioStateChanged;
+    public event Action<string>? BannerMessage;
+
+    public PixelEngine()
+    {
+        LoadConfig();
+        LoadPrefs();
+        _adbExePath = ResolvePinnedExeFromShim(AdbCmdPath, "adb.exe");
+        _scrcpyExePath = ResolvePinnedExeFromShim(ScrcpyCmdPath, "scrcpy.exe");
+    }
+
+    public static string ResolvePrimaryConfigPath()
+    {
+        string? envOverride = Environment.GetEnvironmentVariable("PIXEL_CONFIG_PATH");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+            return envOverride.Trim();
+        return PixelConfigPath;
+    }
+
+    public void LoadConfig()
+    {
+        try
+        {
+            var cfg = new PixelBridgeConfig();
+            string primary = ResolvePrimaryConfigPath();
+            bool hasEnvOverride = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PIXEL_CONFIG_PATH"));
+            string? pathToRead = File.Exists(primary)
+                ? primary
+                : (!hasEnvOverride && File.Exists(BridgeConfigPath) ? BridgeConfigPath : null);
+
+            if (pathToRead != null)
+            {
+                string raw = File.ReadAllText(pathToRead);
+                var parsed = JsonSerializer.Deserialize<PixelBridgeConfig>(raw);
+                if (parsed != null)
+                {
+                    if (parsed.AdbPort <= 0) parsed.AdbPort = 5555;
+                    if (parsed.TaskerPort <= 0) parsed.TaskerPort = 1821;
+                    if (parsed.PortalHttpPort <= 0) parsed.PortalHttpPort = 8080;
+                    if (parsed.PortalWsPort <= 0) parsed.PortalWsPort = 8081;
+                    if (parsed.TermuxSshPort <= 0) parsed.TermuxSshPort = 8022;
+                    if (parsed.AgentMcpPort < 1024 || parsed.AgentMcpPort > 65535) parsed.AgentMcpPort = 18434;
+                    if (string.IsNullOrWhiteSpace(parsed.DefaultScrcpyCodec)) parsed.DefaultScrcpyCodec = "av1";
+                    parsed.MeshHosts ??= new Dictionary<string, string>();
+                    cfg = parsed;
+                }
+            }
+
+            string? envSerial = Environment.GetEnvironmentVariable("PIXEL_ADB_SERIAL");
+            if (!string.IsNullOrWhiteSpace(envSerial))
+            {
+                cfg.DeviceSerial = envSerial.Trim();
+                cfg.UsbSerial = envSerial.Trim();
+            }
+            else if (!string.IsNullOrWhiteSpace(cfg.DeviceSerial) && string.IsNullOrWhiteSpace(cfg.UsbSerial))
+            {
+                cfg.UsbSerial = cfg.DeviceSerial;
+            }
+            else if (!string.IsNullOrWhiteSpace(cfg.UsbSerial) && string.IsNullOrWhiteSpace(cfg.DeviceSerial))
+            {
+                cfg.DeviceSerial = cfg.UsbSerial;
+            }
+
+            string? envPort = Environment.GetEnvironmentVariable("PIXEL_MCP_PORT");
+            if (int.TryParse(envPort, out int pVal) && pVal >= 1024 && pVal <= 65535)
+                cfg.AgentMcpPort = pVal;
+
+            Config = cfg;
+        }
+        catch (Exception ex)
+        {
+            Log($"[config] load failed: {ex.Message}");
+        }
+    }
+
+    public void LoadPrefs()
+    {
+        try
+        {
+            if (File.Exists(PrefsPath))
+            {
+                var p = JsonSerializer.Deserialize<PixelWinPrefs>(File.ReadAllText(PrefsPath));
+                if (p != null)
+                {
+                    if (p.VideoCodec is not ("av1" or "h265" or "h264"))
+                        p.VideoCodec = Config.DefaultScrcpyCodec is "av1" or "h265" or "h264" ? Config.DefaultScrcpyCodec : "av1";
+                    Prefs = p;
+                    return;
+                }
+            }
+        }
+        catch { }
+
+        Prefs = new PixelWinPrefs
+        {
+            MirrorIncludesAudio = false,
+            VideoCodec = Config.DefaultScrcpyCodec is "av1" or "h265" or "h264" ? Config.DefaultScrcpyCodec : "av1"
+        };
+    }
+
+    public void SavePrefs()
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            File.WriteAllText(PrefsPath, JsonSerializer.Serialize(Prefs, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    private static string ResolvePinnedExeFromShim(string shimPath, string exeName)
+    {
+        try
+        {
+            if (File.Exists(shimPath))
+            {
+                string content = File.ReadAllText(shimPath);
+                var matches = Regex.Matches(content, "\"([^\"]+" + Regex.Escape(exeName) + ")\"", RegexOptions.IgnoreCase);
+                if (matches.Count > 0)
+                {
+                    string candidate = matches[^1].Groups[1].Value;
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+            }
+
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData))
+            {
+                string wingetLink = Path.Combine(localAppData, "Microsoft", "WinGet", "Links", exeName);
+                if (File.Exists(wingetLink))
+                    return wingetLink;
+
+                string pkgsRoot = Path.Combine(localAppData, "Microsoft", "WinGet", "Packages");
+                if (Directory.Exists(pkgsRoot))
+                {
+                    string prefix = exeName.Equals("adb.exe", StringComparison.OrdinalIgnoreCase)
+                        ? "Google.PlatformTools*"
+                        : "Genymobile.scrcpy*";
+                    foreach (string pkgDir in Directory.EnumerateDirectories(pkgsRoot, prefix))
+                    {
+                        foreach (string found in Directory.EnumerateFiles(pkgDir, exeName, SearchOption.AllDirectories))
+                            return found;
+                    }
+                }
+            }
+        }
+        catch { }
+        return File.Exists(shimPath) ? shimPath : exeName;
+    }
+
+    private static string LoadTaskerToken()
+    {
+        foreach (string p in new[] { PixelSecretsPath, BridgeSecretsPath })
+        {
+            try
+            {
+                if (File.Exists(p))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(p));
+                    if (doc.RootElement.TryGetProperty("tasker_token", out var tok))
+                    {
+                        string val = tok.GetString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(val)) return val;
+                    }
+                }
+            }
+            catch { }
+        }
+        return "";
+    }
+
+    // -------------------------------------------------------------------------
+    // Process & ADB Execution (Single Pinned ADB Binary)
+    // -------------------------------------------------------------------------
+
+    private ProcessStartInfo CreatePinnedStartInfo(string exeOrCmd, IEnumerable<string> args)
+    {
+        bool isCmd = exeOrCmd.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+                  || exeOrCmd.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
+
+        var psi = new ProcessStartInfo
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        if (isCmd)
+        {
+            psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add(exeOrCmd);
+            foreach (string a in args) psi.ArgumentList.Add(a);
+        }
+        else
+        {
+            psi.FileName = exeOrCmd;
+            foreach (string a in args) psi.ArgumentList.Add(a);
+        }
+
+        // Pin ADB env var so scrcpy/sub-tools NEVER spawn a conflicting adb daemon
+        if (_adbExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            psi.Environment["ADB"] = _adbExePath;
+
+        return psi;
+    }
+
+    public async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
+        string exeOrCmd,
+        IEnumerable<string> args,
+        int timeoutMs = 8000,
+        string? stdinText = null,
+        CancellationToken ct = default)
+    {
+        var psi = CreatePinnedStartInfo(exeOrCmd, args);
+        using var proc = new Process { StartInfo = psi };
+        try
+        {
+            proc.Start();
+        }
+        catch (Exception ex)
+        {
+            return (-1, "", ex.Message);
+        }
+
+        try
+        {
+            if (stdinText != null)
+            {
+                await proc.StandardInput.WriteAsync(stdinText);
+            }
+            proc.StandardInput.Close();
+        }
+        catch { }
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeoutMs);
+
+        try
+        {
+            await proc.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return (-2, "", "timed out");
+        }
+
+        string stdout = await stdoutTask;
+        string stderr = await stderrTask;
+        return (proc.ExitCode, stdout.TrimEnd('\r', '\n'), stderr.TrimEnd('\r', '\n'));
+    }
+
+    public Task<(int ExitCode, string StdOut, string StdErr)> RunAdbAsync(
+        IEnumerable<string> args,
+        int timeoutMs = 6000,
+        CancellationToken ct = default)
+        => RunProcessAsync(_adbExePath, args, timeoutMs, null, ct);
+
+    public async Task<string?> ResolveOrReconnectAdbAsync(bool allowDiscovery, CancellationToken ct = default)
+    {
+        var (online, staleOfflineTcp) = await ListAdbDevicesAsync(ct);
+        string? preferred = PickPreferredSerial(online);
+        if (preferred != null)
+        {
+            _lastActiveSerial = preferred;
+            return preferred;
+        }
+
+        if (!allowDiscovery)
+            return null;
+
+        // Clean up ghost offline wireless endpoints from prior port rotations
+        foreach (string stale in staleOfflineTcp)
+            _ = await RunAdbAsync(new[] { "disconnect", stale }, timeoutMs: 1500, ct: ct);
+
+        // Auto-discover Pixel rotating Android Wireless Debugging TLS port via native `adb mdns services`
+        var targets = new List<string>();
+        var (_, mdnsOut, _) = await RunAdbAsync(new[] { "mdns", "services" }, timeoutMs: 4000, ct: ct);
+        foreach (string line in mdnsOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = line.Trim();
+            if (!trimmed.Contains("_adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var parts = Regex.Split(trimmed, @"\s+");
+            if (parts.Length < 3) continue;
+            string serviceName = parts[0];
+            string endpoint = parts[^1];
+            string pinnedSerial = Config.EffectiveSerial;
+            bool matchesPixel = !string.IsNullOrWhiteSpace(pinnedSerial)
+                             && serviceName.Contains(pinnedSerial, StringComparison.OrdinalIgnoreCase);
+
+            int colon = endpoint.LastIndexOf(':');
+            if (colon > 0 && int.TryParse(endpoint[(colon + 1)..], out int port))
+            {
+                if (matchesPixel)
+                {
+                    targets.Insert(0, endpoint);
+                    if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{port}");
+                    if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{port}");
+                }
+                else
+                {
+                    AddUnique(targets, endpoint);
+                    if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{port}");
+                    if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{port}");
+                }
+            }
+        }
+
+        // Static fallback ports (LAN -> Tailscale) if mDNS broadcast was missed or on WAN
+        if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{Config.AdbPort}");
+        if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{Config.AdbPort}");
+
+        foreach (string target in targets)
+        {
+            var (rc, outStr, _) = await RunAdbAsync(new[] { "connect", target }, timeoutMs: 2500, ct: ct);
+            if (rc == 0 && (outStr.Contains("connected to", StringComparison.OrdinalIgnoreCase)
+                         || outStr.Contains("already connected", StringComparison.OrdinalIgnoreCase)))
+            {
+                var (updated, _) = await ListAdbDevicesAsync(ct);
+                string? found = PickPreferredSerial(updated);
+                if (found != null)
+                {
+                    _lastActiveSerial = found;
+                    return found;
+                }
+            }
+        }
+
+        var (finalOnline, _) = await ListAdbDevicesAsync(ct);
+        string? finalFound = PickPreferredSerial(finalOnline);
+        if (finalFound != null) _lastActiveSerial = finalFound;
+        return finalFound;
+    }
+
+    private async Task<(List<string> Online, List<string> StaleOfflineTcp)> ListAdbDevicesAsync(CancellationToken ct)
+    {
+        var online = new List<string>();
+        var staleOfflineTcp = new List<string>();
+        var (_, outStr, _) = await RunAdbAsync(new[] { "devices" }, timeoutMs: 4000, ct: ct);
+        foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
+        {
+            var parts = Regex.Split(rawLine.Trim(), @"\s+");
+            if (parts.Length >= 2)
+            {
+                if (parts[1] == "device")
+                    online.Add(parts[0]);
+                else if (parts[1] == "offline" && parts[0].Contains(':'))
+                    staleOfflineTcp.Add(parts[0]);
+            }
+        }
+        return (online, staleOfflineTcp);
+    }
+
+    private string? PickPreferredSerial(List<string> online)
+    {
+        if (online.Count == 0) return null;
+        string pinned = Config.EffectiveSerial;
+        if (!string.IsNullOrWhiteSpace(pinned) && online.Contains(pinned, StringComparer.OrdinalIgnoreCase))
+            return online.First(s => s.Equals(pinned, StringComparison.OrdinalIgnoreCase));
+        string? firstUsb = online.FirstOrDefault(s => !s.Contains(':'));
+        if (firstUsb != null) return firstUsb;
+        if (!string.IsNullOrWhiteSpace(Config.LanIp))
+        {
+            string? lan = online.FirstOrDefault(s => s.StartsWith(Config.LanIp + ":", StringComparison.OrdinalIgnoreCase));
+            if (lan != null) return lan;
+        }
+        if (!string.IsNullOrWhiteSpace(Config.TailscaleIp))
+        {
+            string? ts = online.FirstOrDefault(s => s.StartsWith(Config.TailscaleIp + ":", StringComparison.OrdinalIgnoreCase));
+            if (ts != null) return ts;
+        }
+        return online[0];
+    }
+
+    private static void AddUnique(List<string> list, string val)
+    {
+        if (!string.IsNullOrWhiteSpace(val) && !val.StartsWith(":") && !list.Contains(val, StringComparer.OrdinalIgnoreCase))
+            list.Add(val);
+    }
+
+    public string ClassifyTransport(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return "Offline";
+        string pinned = Config.EffectiveSerial;
+        if ((!string.IsNullOrWhiteSpace(pinned) && serial.Equals(pinned, StringComparison.OrdinalIgnoreCase) && !serial.Contains(':'))
+            || !serial.Contains(':'))
+            return "USB";
+        if ((!string.IsNullOrWhiteSpace(Config.TailscaleIp) && serial.StartsWith(Config.TailscaleIp + ":", StringComparison.OrdinalIgnoreCase))
+            || serial.StartsWith("100.", StringComparison.Ordinal))
+            return "Tailscale";
+        return "Wi-Fi LAN";
+    }
+
+    public async Task<(List<Dictionary<string, string>> Devices, List<string> StaleOffline, string? Preferred)> ListAdbDevicesDetailedAsync(CancellationToken ct = default)
+    {
+        var devices = new List<Dictionary<string, string>>();
+        var stale = new List<string>();
+        var online = new List<string>();
+        var (_, outStr, _) = await RunAdbAsync(new[] { "devices", "-l" }, timeoutMs: 4000, ct: ct);
+        foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
+        {
+            var parts = Regex.Split(rawLine.Trim(), @"\s+");
+            if (parts.Length < 2) continue;
+            string serial = parts[0];
+            string state = parts[1];
+            var meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 2; i < parts.Length; i++)
+            {
+                int idx = parts[i].IndexOf(':');
+                if (idx > 0) meta[parts[i][..idx]] = parts[i][(idx + 1)..];
+            }
+            if (state == "device") online.Add(serial);
+            else if (state == "offline" && serial.Contains(':')) stale.Add(serial);
+            devices.Add(new Dictionary<string, string>
+            {
+                ["serial"] = serial,
+                ["state"] = state,
+                ["transport"] = ClassifyTransport(serial),
+                ["model"] = meta.GetValueOrDefault("model", ""),
+                ["device"] = meta.GetValueOrDefault("device", ""),
+                ["transport_id"] = meta.GetValueOrDefault("transport_id", "")
+            });
+        }
+        return (devices, stale, PickPreferredSerial(online));
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Telemetry & Unredacted Notifications Probe
+    // -------------------------------------------------------------------------
+
+    public async Task<PixelTelemetry> ProbeTelemetryAsync(bool allowDiscovery = true, CancellationToken ct = default)
+    {
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery, ct);
+        if (string.IsNullOrWhiteSpace(serial))
+        {
+            return new PixelTelemetry
+            {
+                Connected = false,
+                TransportLabel = "Offline",
+                UpdatedUtc = DateTime.UtcNow
+            };
+        }
+
+        string notifFlag = Config.UnredactedNotifications ? " --noredact" : "";
+        string shellProbe =
+            "echo ===BAT===; dumpsys battery | grep -E 'level:|temperature:|AC powered:|USB powered:|Wireless powered:'; " +
+            "echo ===PWR===; dumpsys power | grep -E 'mWakefulness=' | head -n 1; " +
+            "echo ===KEY===; dumpsys window policy | grep -E 'showing=|isStatusBarKeyguard' | head -n 2; " +
+            "echo ===WARP===; ps -A | grep -q '[w]arpkm-android' && echo RUNNING || echo STOPPED; " +
+            $"echo ===NOTIF===; dumpsys notification{notifFlag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 240";
+
+        var (rc, outStr, _) = await RunAdbAsync(new[] { "-s", serial, "shell", shellProbe }, timeoutMs: 7000, ct: ct);
+        if (rc != 0 && string.IsNullOrWhiteSpace(outStr))
+        {
+            return new PixelTelemetry
+            {
+                Connected = false,
+                TransportLabel = "Offline",
+                UpdatedUtc = DateTime.UtcNow
+            };
+        }
+
+        return ParseTelemetryOutput(serial, outStr);
+    }
+
+    private PixelTelemetry ParseTelemetryOutput(string serial, string raw)
+    {
+        var t = new PixelTelemetry
+        {
+            Connected = true,
+            Serial = serial,
+            TransportLabel = ClassifyTransport(serial),
+            UpdatedUtc = DateTime.UtcNow
+        };
+
+        string section = "";
+        var notifLines = new List<string>();
+
+        foreach (string rawLine in raw.Split('\n'))
+        {
+            string ln = rawLine.Trim();
+            if (ln.StartsWith("===", StringComparison.Ordinal) && ln.EndsWith("===", StringComparison.Ordinal))
+            {
+                section = ln;
+                continue;
+            }
+
+            switch (section)
+            {
+                case "===BAT===":
+                    if (ln.StartsWith("level:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (int.TryParse(ln[6..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int lvl))
+                            t.BatteryLevel = lvl;
+                    }
+                    else if (ln.StartsWith("temperature:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (double.TryParse(ln[12..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double rawT))
+                            t.TempC = rawT / 10.0;
+                    }
+                    else if (ln.Equals("Wireless powered: true", StringComparison.OrdinalIgnoreCase))
+                        t.ChargingLabel = "Wireless";
+                    else if (ln.Equals("USB powered: true", StringComparison.OrdinalIgnoreCase))
+                        t.ChargingLabel = "USB";
+                    else if (ln.Equals("AC powered: true", StringComparison.OrdinalIgnoreCase))
+                        t.ChargingLabel = "AC";
+                    break;
+
+                case "===PWR===":
+                    if (ln.Contains("Awake", StringComparison.OrdinalIgnoreCase))
+                        t.ScreenOn = true;
+                    break;
+
+                case "===KEY===":
+                    if (ln.Contains("true", StringComparison.OrdinalIgnoreCase))
+                        t.Locked = true;
+                    break;
+
+                case "===WARP===":
+                    if (ln.Equals("RUNNING", StringComparison.OrdinalIgnoreCase))
+                        t.WarpPeerRunning = true;
+                    break;
+
+                case "===NOTIF===":
+                    notifLines.Add(rawLine);
+                    break;
+            }
+        }
+
+        t.Notifications = ParseNotifications(notifLines, maxItems: 25);
+        return t;
+    }
+
+    public static List<PixelNotificationItem> ParseNotifications(List<string> lines, int maxItems)
+    {
+        var items = new List<PixelNotificationItem>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        string curPkg = "";
+        string curApp = "";
+        string curKey = "";
+        string curTitle = "";
+        string curText = "";
+        string curBigText = "";
+        bool skipRecord = false;
+        bool inRecord = false;
+
+        void FlushCurrent()
+        {
+            if (!inRecord || skipRecord || string.IsNullOrEmpty(curPkg)) return;
+            string body = !string.IsNullOrWhiteSpace(curBigText) ? curBigText : curText;
+            if (string.IsNullOrWhiteSpace(curTitle) && string.IsNullOrWhiteSpace(body)) return;
+
+            string title = string.IsNullOrWhiteSpace(curTitle) ? curApp : curTitle;
+            string dedupe = $"{curApp}|{title}|{body}";
+            if (!seen.Add(dedupe)) return;
+
+            items.Add(new PixelNotificationItem
+            {
+                Id = !string.IsNullOrEmpty(curKey) ? curKey : $"{curPkg}|{title}",
+                Key = curKey,
+                Package = curPkg,
+                App = curApp,
+                Title = title,
+                Text = body
+            });
+        }
+
+        foreach (string rawLine in lines)
+        {
+            string ln = rawLine.Trim();
+            if (ln.Contains("NotificationRecord(", StringComparison.Ordinal))
+            {
+                FlushCurrent();
+                if (items.Count >= maxItems) break;
+
+                inRecord = true;
+                curPkg = "";
+                curApp = "";
+                curKey = "";
+                curTitle = "";
+                curText = "";
+                curBigText = "";
+                skipRecord = ln.Contains("GROUP_SUMMARY", StringComparison.Ordinal)
+                          || ln.Contains("AUTOGROUP_SUMMARY", StringComparison.Ordinal);
+
+                var pkgMatch = Regex.Match(ln, @"pkg=([^\s]+)");
+                if (pkgMatch.Success)
+                    curPkg = pkgMatch.Groups[1].Value;
+
+                var keyMatch = Regex.Match(ln, @"key=([^\s]+?)(?::\s+Notification\(|\s|$)");
+                if (keyMatch.Success)
+                    curKey = keyMatch.Groups[1].Value.TrimEnd(':');
+
+                // Friendly display name (handles Chrome WebAPKs via groupKey=Web:<domain>)
+                var webMatch = Regex.Match(ln, @"groupKey=Web:([^\s)]+)");
+                if (webMatch.Success)
+                {
+                    curApp = webMatch.Groups[1].Value;
+                }
+                else if (!string.IsNullOrEmpty(curPkg))
+                {
+                    string[] segs = curPkg.Split('.');
+                    curApp = segs.Length > 0 ? segs[^1] : curPkg;
+                }
+                continue;
+            }
+
+            if (!inRecord || skipRecord) continue;
+
+            // Take ONLY the first non-redacted value for each field (skips publicVersion "Contents hidden" duplicates)
+            if (string.IsNullOrEmpty(curTitle) && ln.Contains("android.title=", StringComparison.Ordinal))
+            {
+                string val = ExtractExtraValue(ln, "android.title=");
+                if (!string.IsNullOrEmpty(val)) curTitle = val;
+            }
+            else if (string.IsNullOrEmpty(curText) && ln.Contains("android.text=", StringComparison.Ordinal))
+            {
+                string val = ExtractExtraValue(ln, "android.text=");
+                if (!string.IsNullOrEmpty(val)) curText = val;
+            }
+            else if (string.IsNullOrEmpty(curBigText) && ln.Contains("android.bigText=", StringComparison.Ordinal))
+            {
+                string val = ExtractExtraValue(ln, "android.bigText=");
+                if (!string.IsNullOrEmpty(val)) curBigText = val;
+            }
+        }
+
+        if (items.Count < maxItems)
+            FlushCurrent();
+
+        return items;
+    }
+
+    private static string ExtractExtraValue(string line, string marker)
+    {
+        int idx = line.IndexOf(marker, StringComparison.Ordinal);
+        if (idx < 0) return "";
+        string val = line[(idx + marker.Length)..].Trim();
+
+        // Android dumpsys format: String (actual text), SpannableString (actual text), CharSequence (text)
+        // Also handles multi-line bigText truncated by grep (e.g. "String (First line" without closing ')')
+        int openParen = val.IndexOf('(');
+        if (openParen >= 0)
+        {
+            if (val.EndsWith(")", StringComparison.Ordinal))
+            {
+                val = val[(openParen + 1)..^1];
+            }
+            else
+            {
+                string prefix = val[..openParen].Trim();
+                if (prefix.Length > 0 && prefix.All(c => char.IsLetterOrDigit(c) || c == '.' || c == '$'))
+                    val = val[(openParen + 1)..];
+            }
+        }
+
+        val = val.Trim();
+        if (val.Length == 0
+            || val.Equals("null", StringComparison.OrdinalIgnoreCase)
+            || val.Equals("Contents hidden", StringComparison.OrdinalIgnoreCase)
+            || val.Equals("String ()", StringComparison.OrdinalIgnoreCase))
+        {
+            return "";
+        }
+        return val;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardware AV1 / D3D11 / NVDEC Mirroring (scrcpy v5.0.1 on Windows)
+    // -------------------------------------------------------------------------
+
+    public async Task<(bool Ok, string Message)> StartMirrorAsync(
+        MirrorMode mode,
+        string? codecOverride = null,
+        bool? includeAudioOverride = null,
+        CancellationToken ct = default,
+        string? bitrateOverride = null,
+        string? resolutionOverride = null,
+        int? maxFpsOverride = null)
+    {
+        StopMirror(killExternal: false);
+
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true, ct);
+        if (string.IsNullOrWhiteSpace(serial))
+        {
+            string err = "Pixel unreachable — check USB, LAN Wi-Fi, or Tailscale Wireless Debugging.";
+            BannerMessage?.Invoke(err);
+            return (false, err);
+        }
+
+        string codec = (codecOverride ?? Prefs.VideoCodec).ToLowerInvariant();
+        if (codec is not ("av1" or "h265" or "h264")) codec = "av1";
+
+        string bitrate = !string.IsNullOrWhiteSpace(bitrateOverride) ? bitrateOverride.Trim() : (mode == MirrorMode.FlexDisplay ? "12M" : "16M");
+        int maxFps = Math.Clamp(maxFpsOverride ?? 120, 15, 120);
+        string flexRes = !string.IsNullOrWhiteSpace(resolutionOverride) ? resolutionOverride.Trim() : "1280x960/240";
+        string camRes = !string.IsNullOrWhiteSpace(resolutionOverride) ? resolutionOverride.Trim() : "1920x1080";
+
+        // Live anti-collision check against BeamWin's native Pixel audio mixer (127.0.0.1:18420)
+        var liveBeam = await ProbeBeamAudioAsync(ct);
+        BeamAudioStateChanged?.Invoke(liveBeam);
+        bool beamAudioBusy = liveBeam.Streaming;
+        bool includeAudio = !beamAudioBusy && (includeAudioOverride ?? Prefs.MirrorIncludesAudio);
+
+        // Native Windows D3D11/NVDEC hardware decode (--hwdec=auto). NEVER pass macOS --hwdec=videotoolbox!
+        var args = new List<string>
+        {
+            "-s", serial,
+            "--hwdec=auto"
+        };
+
+        switch (mode)
+        {
+            case MirrorMode.ScreenOff:
+                args.AddRange(new[]
+                {
+                    $"--video-codec={codec}",
+                    $"--video-bit-rate={bitrate}",
+                    $"--max-fps={maxFps}",
+                    "--keyboard=uhid",
+                    "--turn-screen-off",
+                    "--power-off-on-close",
+                    "--keep-active",
+                    "--window-title=Pixel Mirror"
+                });
+                if (!includeAudio) args.Add("--no-audio");
+                break;
+
+            case MirrorMode.ScreenOn:
+                args.AddRange(new[]
+                {
+                    $"--video-codec={codec}",
+                    $"--video-bit-rate={bitrate}",
+                    $"--max-fps={maxFps}",
+                    "--keyboard=uhid",
+                    "--keep-active",
+                    "--window-title=Pixel Mirror"
+                });
+                if (!includeAudio) args.Add("--no-audio");
+                break;
+
+            case MirrorMode.FlexDisplay:
+                args.AddRange(new[]
+                {
+                    $"--new-display={flexRes}",
+                    "--flex-display",
+                    "--no-vd-destroy-content",
+                    $"--video-codec={codec}",
+                    $"--video-bit-rate={bitrate}",
+                    $"--max-fps={maxFps}",
+                    "--keyboard=uhid",
+                    "--mouse=uhid",
+                    "--turn-screen-off",
+                    "--keep-active",
+                    "--window-title=Pixel Flex Display"
+                });
+                if (!includeAudio) args.Add("--no-audio");
+                break;
+
+            case MirrorMode.Webcam:
+                args.AddRange(new[]
+                {
+                    "--video-source=camera",
+                    "--camera-facing=back",
+                    $"--camera-size={camRes}",
+                    $"--camera-fps={Math.Min(60, maxFps)}",
+                    "--window-title=Pixel Camera"
+                });
+                if (!includeAudio) args.Add("--no-audio");
+                break;
+        }
+
+        var psi = CreatePinnedStartInfo(_scrcpyExePath, args);
+        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        var stderrLock = new object();
+        var stderrBuf = new StringBuilder();
+        int exitedFlag = 0;
+        int capturedExitCode = -1;
+        int capturedPid = 0;
+
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrWhiteSpace(e.Data))
+            {
+                lock (stderrLock)
+                {
+                    if (stderrBuf.Length < 1000)
+                        stderrBuf.AppendLine(e.Data);
+                }
+            }
+        };
+        proc.OutputDataReceived += (_, _) => { };
+
+        proc.Exited += (_, _) =>
+        {
+            try { capturedExitCode = proc.ExitCode; } catch { }
+            Interlocked.Exchange(ref exitedFlag, 1);
+
+            bool wasTracked = false;
+            lock (_mirrorLock)
+            {
+                if (ReferenceEquals(_mirrorProcess, proc))
+                {
+                    _mirrorProcess = null;
+                    _activeMirrorMode = null;
+                    wasTracked = true;
+                }
+            }
+            if (wasTracked)
+            {
+                MirrorStateChanged?.Invoke(null);
+            }
+            try { proc.Dispose(); } catch { }
+        };
+
+        try
+        {
+            proc.Start();
+            try { capturedPid = proc.Id; } catch { }
+            try { proc.StandardInput.Close(); } catch { }
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+        }
+        catch (Exception ex)
+        {
+            try { proc.Dispose(); } catch { }
+            string msg = $"scrcpy launch failed: {ex.Message}";
+            Log($"[scrcpy] {msg}");
+            BannerMessage?.Invoke(msg);
+            return (false, msg);
+        }
+
+        lock (_mirrorLock)
+        {
+            if (Volatile.Read(ref exitedFlag) == 0)
+            {
+                _mirrorProcess = proc;
+                _activeMirrorMode = mode;
+            }
+        }
+        if (Volatile.Read(ref exitedFlag) == 0)
+            MirrorStateChanged?.Invoke(mode);
+
+        // Give scrcpy 450ms to surface instant startup failures (e.g. disconnected device)
+        await Task.Delay(450, ct);
+        bool hasExitedNow = Volatile.Read(ref exitedFlag) != 0;
+        if (!hasExitedNow)
+        {
+            try { hasExitedNow = proc.HasExited; }
+            catch (ObjectDisposedException) { hasExitedNow = true; }
+            catch { }
+        }
+
+        if (hasExitedNow)
+        {
+            string errDetail;
+            lock (stderrLock) errDetail = stderrBuf.ToString().Trim();
+            string lastLine = errDetail.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()
+                              ?? $"exit {capturedExitCode}";
+            string msg = $"Mirror exited immediately: {lastLine}";
+            Log($"[scrcpy] {msg}");
+            BannerMessage?.Invoke(msg);
+            return (false, msg);
+        }
+
+        if (mode == MirrorMode.Webcam)
+        {
+            string okMsg = "1080p60 Cam active (D3D11/NVDEC)";
+            Log($"[scrcpy] started pid={capturedPid} mode={mode} serial={serial}");
+            BannerMessage?.Invoke(okMsg);
+            return (true, okMsg);
+        }
+        else
+        {
+            string okMsg = $"{mode.DisplayLabel()} active ({codec.ToUpperInvariant()} · D3D11/NVDEC)";
+            Log($"[scrcpy] started pid={capturedPid} mode={mode} serial={serial} codec={codec}");
+            BannerMessage?.Invoke(okMsg);
+            return (true, okMsg);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // BeamWin Native Pixel Audio Mixer IPC (127.0.0.1:18420/pixel-audio)
+    // -------------------------------------------------------------------------
+
+    private static async Task<BeamPixelAudioState?> RequestBeamAudioAsync(string path, HttpMethod method, int timeoutMs = 700, CancellationToken ct = default)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeoutMs);
+            using var req = new HttpRequestMessage(method, BeamApiBase + path);
+            using var resp = await SharedHttp.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            return new BeamPixelAudioState
+            {
+                Reachable = true,
+                Streaming = root.TryGetProperty("streaming", out var st) && st.ValueKind == JsonValueKind.True,
+                Connecting = root.TryGetProperty("connecting", out var cn) && cn.ValueKind == JsonValueKind.True,
+                Route = root.TryGetProperty("output_route", out var rt) ? (rt.GetString() ?? "") : "",
+                Status = root.TryGetProperty("status", out var sd) ? (sd.GetString() ?? "") : ""
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<BeamPixelAudioState> ProbeBeamAudioAsync(CancellationToken ct = default)
+    {
+        var st = await RequestBeamAudioAsync("/pixel-audio", HttpMethod.Get, timeoutMs: 450, ct: ct);
+        return st ?? new BeamPixelAudioState { Reachable = false };
+    }
+
+    public async Task<(BeamPixelAudioState State, string Message)> ControlBeamAudioAsync(string action, CancellationToken ct = default)
+    {
+        string norm = action.ToLowerInvariant();
+        if (norm == "toggle") return await ToggleBeamAudioAsync(ct);
+        string path = norm == "start" ? "/pixel-audio/start" : (norm == "stop" ? "/pixel-audio/stop" : "/pixel-audio");
+        HttpMethod method = path == "/pixel-audio" ? HttpMethod.Get : HttpMethod.Post;
+        var st = await RequestBeamAudioAsync(path, method, timeoutMs: 1000, ct: ct);
+        if (st != null)
+        {
+            BeamAudioStateChanged?.Invoke(st);
+            return (st, string.IsNullOrWhiteSpace(st.Status) ? $"Beam audio {norm} OK" : st.Status);
+        }
+        return (new BeamPixelAudioState { Reachable = false }, "Beam unreachable on :18420 — launch BeamWin first.");
+    }
+
+    public async Task<(BeamPixelAudioState State, string Banner)> ToggleBeamAudioAsync(CancellationToken ct = default)
+    {
+        var st = await RequestBeamAudioAsync("/pixel-audio/toggle", HttpMethod.Post, timeoutMs: 1000, ct: ct);
+        if (st == null)
+        {
+            // Try starting BeamWin tray silently via its Scheduled Task if not running
+            _ = await RunProcessAsync("schtasks.exe", new[] { "/Run", "/TN", "BeamWin-Tray" }, timeoutMs: 3000, ct: ct);
+            for (int i = 0; i < 12; i++)
+            {
+                await Task.Delay(200, ct);
+                var probe = await RequestBeamAudioAsync("/pixel-audio", HttpMethod.Get, timeoutMs: 350, ct: ct);
+                if (probe != null)
+                {
+                    st = await RequestBeamAudioAsync("/pixel-audio/start", HttpMethod.Post, timeoutMs: 1000, ct: ct);
+                    break;
+                }
+            }
+        }
+
+        if (st != null)
+        {
+            string msg = (st.Connecting || st.Streaming)
+                ? $"Beam Pixel mixer: {(string.IsNullOrWhiteSpace(st.Status) ? "Connecting…" : st.Status)}"
+                : "Stopped Pixel audio in Beam";
+            return (st, msg);
+        }
+
+        return (new BeamPixelAudioState { Reachable = false }, "Beam unreachable on :18420 — launch BeamWin first.");
+    }
+
+    // -------------------------------------------------------------------------
+    // DeskPresence BLE Proximity Integration (~/.config/desk-presence/status.json)
+    // -------------------------------------------------------------------------
+
+    public DeskPresenceSnapshot ProbeDeskPresence()
+    {
+        var snap = new DeskPresenceSnapshot();
+        try
+        {
+            if (!File.Exists(DeskPresenceStatusPath))
+                return snap;
+
+            string raw = File.ReadAllText(DeskPresenceStatusPath);
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+
+            double tsMs = root.TryGetProperty("timestamp_ms", out var tsEl) && tsEl.TryGetDouble(out double d) ? d : 0;
+            double nowSec = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+            double ageSec = nowSec - (tsMs / 1000.0);
+
+            snap.Running = ageSec >= -5 && ageSec < 15;
+            snap.Enabled = !root.TryGetProperty("enabled", out var enEl) || enEl.ValueKind != JsonValueKind.False;
+            snap.LastEvent = root.TryGetProperty("last_event", out var evEl) ? (evEl.GetString() ?? "") : "";
+
+            if (root.TryGetProperty("pixel", out var px) && px.ValueKind == JsonValueKind.Object)
+            {
+                int pxAge = px.TryGetProperty("age_ms", out var ageEl) && ageEl.TryGetInt32(out int a) ? a : -1;
+                bool seen = px.TryGetProperty("seen", out var seenEl) && seenEl.ValueKind == JsonValueKind.True;
+                snap.PixelSeen = seen && pxAge >= 0 && pxAge < 15000;
+                snap.PixelRssi = px.TryGetProperty("ema_rssi", out var rssiEl) && rssiEl.TryGetDouble(out double r) ? r : -127;
+                snap.PixelDocked = px.TryGetProperty("wireless_docked", out var dkEl) && dkEl.ValueKind == JsonValueKind.True;
+            }
+        }
+        catch { }
+        return snap;
+    }
+
+    public Task<(DeskPresenceSnapshot Snapshot, string Banner)> ToggleDeskPresencePauseAsync(bool currentlyEnabled, CancellationToken ct = default)
+        => SetDeskPresenceEnabledAsync(!currentlyEnabled, ct);
+
+    public async Task<(DeskPresenceSnapshot Snapshot, string Banner)> SetDeskPresenceEnabledAsync(bool enable, CancellationToken ct = default)
+    {
+        string flag = enable ? "--resume" : "--pause";
+        string? exePath = DeskPresenceExeCandidates.FirstOrDefault(File.Exists);
+        bool applied = false;
+
+        if (!string.IsNullOrEmpty(exePath))
+        {
+            var (rc, _, _) = await RunProcessAsync(exePath, new[] { flag }, timeoutMs: 3000, ct: ct);
+            applied = rc == 0;
+            await Task.Delay(280, ct);
+        }
+        else
+        {
+            // Direct config fallback if DeskPresenceService.exe path differs
+            try
+            {
+                string cfgPath = Path.Combine(UserHome, ".config", "desk-presence", "config.json");
+                if (File.Exists(cfgPath))
+                {
+                    var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(cfgPath))?.AsObject();
+                    if (node != null)
+                    {
+                        string key = node.ContainsKey("enabled") ? "enabled" : "Enabled";
+                        node[key] = enable;
+                        File.WriteAllText(cfgPath, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                        applied = true;
+                        await Task.Delay(1100, ct);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        var snap = ProbeDeskPresence();
+        if (!applied && !snap.Running)
+            return (snap, "DeskPresence not installed or daemon offline.");
+
+        string msg = enable ? "DeskPresence resumed" : "DeskPresence paused (no auto-lock/wake)";
+        return (snap, msg);
+    }
+
+    // -------------------------------------------------------------------------
+    // Start at Login (Scheduled Task \PixelWin-Tray or HKCU Run fallback)
+    // -------------------------------------------------------------------------
+
+    private static bool IsElevatedProcess()
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
+    }
+
+    private static bool IsScheduledTaskEnabled(string taskName = ScheduledTaskName)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("schtasks.exe", $"/Query /TN \"{taskName}\" /FO LIST")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return false;
+            string stdout = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(2000);
+            if (p.ExitCode != 0) return false;
+            foreach (string rawLine in stdout.Split('\n'))
+            {
+                string ln = rawLine.Trim();
+                if (ln.StartsWith("Status:", StringComparison.OrdinalIgnoreCase))
+                    return !ln.Contains("Disabled", StringComparison.OrdinalIgnoreCase);
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public bool GetStartAtLogin()
+    {
+        if (IsScheduledTaskEnabled(ScheduledTaskName)) return true;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: false);
+            return !string.IsNullOrWhiteSpace(key?.GetValue(RunValueName) as string);
+        }
+        catch { return false; }
+    }
+
+    public bool SetStartAtLogin(bool enable)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: true);
+            if (enable)
+            {
+                string? exePath = Environment.ProcessPath;
+                if (string.IsNullOrWhiteSpace(exePath)) return false;
+
+                if (IsElevatedProcess())
+                {
+                    string ps = $@"
+$action = New-ScheduledTaskAction -Execute '{exePath.Replace("'", "''")}' -Argument '--tray'
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
+$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null";
+                    if (RunHiddenPowerShellSync(ps))
+                    {
+                        key?.DeleteValue(RunValueName, throwOnMissingValue: false);
+                        return true;
+                    }
+                }
+                key?.SetValue(RunValueName, $"\"{exePath}\" --tray");
+                return true;
+            }
+            else
+            {
+                key?.DeleteValue(RunValueName, throwOnMissingValue: false);
+                RunHiddenPowerShellSync($"Disable-ScheduledTask -TaskName '{ScheduledTaskName}' -ErrorAction SilentlyContinue | Out-Null");
+                return !IsScheduledTaskEnabled(ScheduledTaskName);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Auto-Update Integration (windows/update.ps1 & \PixelWin-Updater)
+    // -------------------------------------------------------------------------
+
+    public static string? ResolveUpdateScriptPath()
+    {
+        try
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            for (int i = 0; i < 6 && dir != null; i++)
+            {
+                string candidate = Path.Combine(dir.FullName, "update.ps1");
+                if (File.Exists(candidate)) return candidate;
+                string nested = Path.Combine(dir.FullName, "windows", "update.ps1");
+                if (File.Exists(nested)) return nested;
+                dir = dir.Parent;
+            }
+        }
+        catch { }
+
+        string[] fallbacks =
+        {
+            Path.Combine(UserHome, "Projects", "pixel", "windows", "update.ps1"),
+            Path.Combine(UserHome, "Projects", "Pixel", "windows", "update.ps1")
+        };
+        return fallbacks.FirstOrDefault(File.Exists);
+    }
+
+    public UpdaterSnapshot ProbeUpdaterState()
+    {
+        var snap = new UpdaterSnapshot();
+        try
+        {
+            if (!File.Exists(UpdaterStatePath))
+                return snap;
+            using var doc = JsonDocument.Parse(File.ReadAllText(UpdaterStatePath));
+            var root = doc.RootElement;
+            snap.Status = root.TryGetProperty("status", out var s) ? (s.GetString() ?? "unknown") : "unknown";
+            snap.CurrentSha = root.TryGetProperty("current_sha", out var c) ? (c.GetString() ?? "") : "";
+            snap.RemoteSha = root.TryGetProperty("remote_sha", out var r) ? (r.GetString() ?? "") : "";
+            snap.PendingRestart = root.TryGetProperty("pending_restart", out var p) && p.ValueKind == JsonValueKind.True;
+            snap.LastError = root.TryGetProperty("last_error", out var e) ? (e.GetString() ?? "") : "";
+            snap.LastCheckedUtc = root.TryGetProperty("last_checked_utc", out var lc) ? (lc.GetString() ?? "") : "";
+            snap.LastUpdatedUtc = root.TryGetProperty("last_updated_utc", out var lu) ? (lu.GetString() ?? "") : "";
+        }
+        catch { }
+        return snap;
+    }
+
+    public bool GetAutoUpdateEnabled() => IsScheduledTaskEnabled(UpdaterTaskName);
+
+    public bool SetAutoUpdateEnabled(bool enable)
+    {
+        try
+        {
+            if (enable)
+            {
+                string? script = ResolveUpdateScriptPath();
+                if (string.IsNullOrWhiteSpace(script)) return false;
+                string runLevel = IsElevatedProcess() ? "Highest" : "Limited";
+                string escaped = script.Replace("'", "''");
+                string ps = $@"
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{escaped}""'
+$t1 = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
+$t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel {runLevel}
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @($t1, $t2) -Principal $principal -Settings $settings -Force | Out-Null";
+                return RunHiddenPowerShellSync(ps);
+            }
+            else
+            {
+                RunHiddenPowerShellSync($"Disable-ScheduledTask -TaskName '{UpdaterTaskName}' -ErrorAction SilentlyContinue | Out-Null");
+                return !IsScheduledTaskEnabled(UpdaterTaskName);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<(bool Ok, string Message)> CheckAndTriggerUpdateAsync(bool checkOnly = false, bool runInline = false, CancellationToken ct = default)
+    {
+        string? script = ResolveUpdateScriptPath();
+        if (string.IsNullOrWhiteSpace(script))
+            return (false, "Updater script not found (expected windows\\update.ps1).");
+
+        if (runInline)
+        {
+            var args = new List<string> { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script };
+            if (checkOnly) args.Add("-CheckOnly");
+            var (rc, stdout, stderr) = await RunProcessAsync("powershell.exe", args, timeoutMs: 120_000, ct: ct);
+            string detail = !string.IsNullOrWhiteSpace(stdout) ? stdout : stderr;
+            return (rc == 0, string.IsNullOrWhiteSpace(detail) ? (rc == 0 ? "Update complete." : $"Update failed (exit {rc}).") : detail);
+        }
+
+        // Fast ~120ms pre-check first; only spawn detached background updater if an update/restart is needed
+        var (checkRc, checkOut, checkErr) = await RunProcessAsync(
+            "powershell.exe",
+            new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-CheckOnly" },
+            timeoutMs: 8000,
+            ct: ct);
+
+        if (checkRc != 0)
+        {
+            string err = !string.IsNullOrWhiteSpace(checkErr) ? checkErr : checkOut;
+            return (false, string.IsNullOrWhiteSpace(err) ? "Update check failed (offline?)." : $"Update check failed: {err}");
+        }
+
+        string line = checkOut.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Trim() ?? "";
+        if (line.StartsWith("UP_TO_DATE", StringComparison.OrdinalIgnoreCase))
+        {
+            string sha = line.Length > 11 ? line[11..].Trim() : "";
+            return (true, string.IsNullOrEmpty(sha) ? "PixelWin is up to date." : $"PixelWin is up to date ({sha}).");
+        }
+
+        if (checkOnly)
+            return (true, line);
+
+        // Launch update.ps1 detached so it can safely rebuild and restart PixelWin without killing this IPC reply
+        try
+        {
+            var psi = new ProcessStartInfo("powershell.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-WindowStyle");
+            psi.ArgumentList.Add("Hidden");
+            psi.ArgumentList.Add("-ExecutionPolicy");
+            psi.ArgumentList.Add("Bypass");
+            psi.ArgumentList.Add("-File");
+            psi.ArgumentList.Add(script);
+            if (line.StartsWith("BUILD_FAILED", StringComparison.OrdinalIgnoreCase))
+                psi.ArgumentList.Add("-Force");
+            Process.Start(psi);
+            return (true, $"Updating PixelWin in background ({line})…");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Failed to launch updater: {ex.Message}");
+        }
+    }
+
+    private static bool RunHiddenPowerShellSync(string script)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("powershell.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-WindowStyle");
+            psi.ArgumentList.Add("Hidden");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(script);
+            using var p = Process.Start(psi);
+            if (p == null) return false;
+            p.WaitForExit(5000);
+            return p.ExitCode == 0;
+        }
+        catch { return false; }
+    }
+
+    public (bool Stopped, string Message) StopMirror(bool killExternal = true)
+    {
+        Process? proc;
+        lock (_mirrorLock)
+        {
+            proc = _mirrorProcess;
+            _mirrorProcess = null;
+            _activeMirrorMode = null;
+        }
+
+        bool stoppedAny = false;
+        if (proc != null)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(1500);
+                    stoppedAny = true;
+                }
+            }
+            catch { }
+            try { proc.Dispose(); } catch { }
+        }
+
+        if (killExternal && !stoppedAny)
+        {
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("scrcpy"))
+                {
+                    try
+                    {
+                        p.Kill(entireProcessTree: true);
+                        stoppedAny = true;
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
+        }
+
+        MirrorStateChanged?.Invoke(null);
+        return (stoppedAny, stoppedAny ? "Stopped scrcpy mirror window." : "No active mirror window.");
+    }
+
+    // -------------------------------------------------------------------------
+    // WarpKMWin Direct Cursor Integration (Named Pipe WarpKMWin_IPC_v1)
+    // -------------------------------------------------------------------------
+
+    private static async Task<string?> SendWarpKmIpcAsync(string command, int timeoutMs = 2000)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", "WarpKMWin_IPC_v1", PipeDirection.InOut, PipeOptions.Asynchronous);
+            using var cts = new CancellationTokenSource(timeoutMs);
+            await client.ConnectAsync(cts.Token);
+
+            byte[] req = Utf8NoBom.GetBytes(command + "\n");
+            await client.WriteAsync(req, cts.Token);
+
+            using var ms = new MemoryStream();
+            var buf = new byte[2048];
+            int n;
+            while ((n = await client.ReadAsync(buf, cts.Token)) > 0)
+            {
+                ms.Write(buf, 0, n);
+            }
+            return Utf8NoBom.GetString(ms.ToArray()).Trim();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<string> JumpCursorToPixelAsync()
+    {
+        string? reply = await SendWarpKmIpcAsync("jump pixel", timeoutMs: 2500);
+        if (reply == null)
+            return "WarpKMWin is not running — launch WarpKMWin to warp cursor.";
+
+        if (reply.Contains("offline", StringComparison.OrdinalIgnoreCase))
+        {
+            _ = await SendWarpKmIpcAsync("pixel-start", timeoutMs: 8000);
+            await Task.Delay(1300);
+            string? retry = await SendWarpKmIpcAsync("jump pixel", timeoutMs: 2500);
+            return retry != null && retry.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase)
+                ? "WarpKM cursor live on Pixel! (Ctrl+Alt+Win+Esc to release)"
+                : "Started Pixel WarpKM peer — wait 1s & click Warp again.";
+        }
+
+        return reply.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase)
+            ? "WarpKM cursor live on Pixel! (push edge or Ctrl+Alt+Win+Esc)"
+            : $"WarpKM: {reply}";
+    }
+
+    public async Task<string> RestartWarpPeerAsync()
+    {
+        string? reply = await SendWarpKmIpcAsync("pixel-start", timeoutMs: 8000);
+        if (reply == null)
+            return "WarpKMWin not reachable on IPC pipe — launch WarpKMWin first.";
+        if (reply.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase))
+            return "Restarting WarpKM UHID peer on Pixel via WarpKMWin…";
+        return $"WarpKM: {reply}";
+    }
+
+    // -------------------------------------------------------------------------
+    // Quick Device Actions (Wake/Lock, Volume, Clipboard, Termux, Power, Notifs)
+    // -------------------------------------------------------------------------
+
+    public async Task<string> SendKeyEventAsync(int keyCode, string label, bool longPress = false)
+    {
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline — click Reconnect.";
+
+        var cmd = longPress
+            ? new[] { "-s", serial, "shell", "input", "keyevent", "--longpress", keyCode.ToString(CultureInfo.InvariantCulture) }
+            : new[] { "-s", serial, "shell", "input", "keyevent", keyCode.ToString(CultureInfo.InvariantCulture) };
+
+        var (rc, _, err) = await RunAdbAsync(cmd, timeoutMs: 4000);
+        return rc == 0 ? label : $"Keyevent failed: {err}";
+    }
+
+    public async Task<string> MediaPlayPauseAsync()
+    {
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline.";
+        var (rc, _, err) = await RunAdbAsync(new[] { "-s", serial, "shell", "cmd", "media_session", "dispatch", "play-pause" }, 4000);
+        return rc == 0 ? "Toggled Pixel media play/pause" : $"Media toggle failed: {err}";
+    }
+
+    public async Task<string> PushClipboardToPixelAsync(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "Windows clipboard is empty.";
+
+        // Tier 1: Tasker HTTP (:1821)
+        if (await TryTaskerPostAsync("/clipboard/set", new { text }))
+            return $"Sent {text.Length} chars to Pixel clipboard (Tasker)";
+
+        // Tier 2: Termux SSH (:8022) via stdin (safe for arbitrary unicode/quotes)
+        var (sshOk, _) = await TryTermuxSshAsync("termux-clipboard-set", stdinText: text, timeoutMs: 5000);
+        if (sshOk)
+            return $"Sent {text.Length} chars to Pixel clipboard (Termux)";
+
+        // Tier 3: Mobilerun / Droidrun Portal ContentProvider over ADB
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        if (!string.IsNullOrWhiteSpace(serial))
+        {
+            string escaped = text.Replace("'", "'\"'\"'");
+            var (rc, outStr, errStr) = await RunAdbAsync(
+                new[] { "-s", serial, "shell", $"content call --uri content://com.droidrun.portal/ --method set_clipboard --arg '{escaped}'" },
+                timeoutMs: 5000);
+            if (rc == 0 && !outStr.Contains("Could not find provider", StringComparison.OrdinalIgnoreCase)
+                        && !errStr.Contains("Could not find provider", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"Sent {text.Length} chars to Pixel clipboard (Portal)";
+            }
+        }
+
+        return "Clipboard push failed (ensure Termux sshd :8022 or Tasker :1821 is active).";
+    }
+
+    public async Task<(bool Ok, string Text, string Status)> PullClipboardFromPixelAsync()
+    {
+        // Tier 1: Tasker HTTP (:1821)
+        string? taskerClip = await TryTaskerGetClipboardAsync();
+        if (!string.IsNullOrEmpty(taskerClip))
+            return (true, taskerClip, $"Pulled {taskerClip.Length} chars from Pixel (Tasker)");
+
+        // Tier 2: Termux SSH (:8022)
+        var (sshOk, sshOut) = await TryTermuxSshAsync("termux-clipboard-get", stdinText: null, timeoutMs: 5000);
+        if (sshOk && !string.IsNullOrEmpty(sshOut))
+            return (true, sshOut, $"Pulled {sshOut.Length} chars from Pixel (Termux)");
+
+        // Tier 3: Portal ContentProvider over ADB
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        if (!string.IsNullOrWhiteSpace(serial))
+        {
+            var (rc, outStr, _) = await RunAdbAsync(
+                new[] { "-s", serial, "shell", "content call --uri content://com.droidrun.portal/ --method get_clipboard" },
+                timeoutMs: 5000);
+            int idx = outStr.IndexOf("result=", StringComparison.OrdinalIgnoreCase);
+            if (rc == 0 && idx >= 0)
+            {
+                string val = outStr[(idx + 7)..].Trim('}', ']', ' ', '\n', '\r', '"');
+                if (!string.IsNullOrEmpty(val) && !val.Contains("error", StringComparison.OrdinalIgnoreCase))
+                    return (true, val, $"Pulled {val.Length} chars from Pixel (Portal)");
+            }
+        }
+
+        return (false, "", "Pixel clipboard empty (Android 17 background reads need Tasker or foreground Termux).");
+    }
+
+    public string OpenTermuxSshWindow()
+    {
+        string host = !string.IsNullOrWhiteSpace(Config.TailscaleIp) ? Config.TailscaleIp : Config.LanIp;
+        string target = string.IsNullOrWhiteSpace(Config.TermuxUser) ? host : $"{Config.TermuxUser}@{host}";
+        string keyPart = File.Exists(MeshSshKeyPath) ? $"-i \"{MeshSshKeyPath}\" -o IdentitiesOnly=yes " : "";
+        string sshCmd = $"ssh -p {Config.TermuxSshPort} {keyPart}-o StrictHostKeyChecking=accept-new {target}";
+
+        try
+        {
+            // `--` prevents Windows Terminal from interpreting `-p <port>` as `wt new-tab --profile`
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "wt.exe",
+                Arguments = $"new-tab --title \"Pixel Termux\" -- cmd /k {sshCmd}",
+                UseShellExecute = true
+            });
+            return $"Opened Termux SSH tab ({target}:{Config.TermuxSshPort})";
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/k {sshCmd}",
+                    UseShellExecute = true
+                });
+                return $"Opened Termux SSH ({target}:{Config.TermuxSshPort})";
+            }
+            catch (Exception ex)
+            {
+                return $"Failed to open terminal: {ex.Message}";
+            }
+        }
+    }
+
+    public async Task<string> LaunchPackageOnPixelAsync(string packageName, string? displayName = null)
+    {
+        if (string.IsNullOrWhiteSpace(packageName)) return "No package specified.";
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline.";
+        var (rc, _, err) = await RunAdbAsync(
+            new[] { "-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1" },
+            timeoutMs: 5000);
+        string shown = string.IsNullOrWhiteSpace(displayName) ? packageName : displayName;
+        return rc == 0 ? $"Opened {shown} on Pixel" : $"Launch failed for {packageName}: {err}";
+    }
+
+    public async Task<string> DismissNotificationAsync(PixelNotificationItem item)
+    {
+        if (string.IsNullOrWhiteSpace(item.Key))
+            return "Notification key unavailable for dismissal.";
+
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline.";
+
+        string escapedKey = item.Key.Replace("'", "'\"'\"'");
+        var (rc, outStr, errStr) = await RunAdbAsync(
+            new[] { "-s", serial, "shell", $"cmd notification snooze --for 86400000 '{escapedKey}'" },
+            timeoutMs: 5000);
+
+        bool hasErr = errStr.Contains("Exception", StringComparison.OrdinalIgnoreCase)
+                   || outStr.Contains("Exception", StringComparison.OrdinalIgnoreCase)
+                   || errStr.Contains("Error", StringComparison.OrdinalIgnoreCase);
+
+        if (rc == 0 && !hasErr)
+            return $"Dismissed notification from {item.App}";
+
+        string detail = !string.IsNullOrWhiteSpace(errStr) ? errStr : outStr;
+        return $"Dismiss failed: {detail}";
+    }
+
+    private List<string> CandidateHosts()
+    {
+        var hosts = new List<string>();
+        bool activeIsLan = !string.IsNullOrWhiteSpace(_lastActiveSerial)
+                        && !string.IsNullOrWhiteSpace(Config.LanIp)
+                        && _lastActiveSerial.StartsWith(Config.LanIp + ":", StringComparison.OrdinalIgnoreCase);
+        if (activeIsLan)
+        {
+            AddUnique(hosts, Config.LanIp);
+            AddUnique(hosts, Config.TailscaleIp);
+        }
+        else
+        {
+            AddUnique(hosts, Config.TailscaleIp);
+            AddUnique(hosts, Config.LanIp);
+        }
+        return hosts;
+    }
+
+    private async Task<bool> TryTaskerPostAsync(string path, object payload)
+    {
+        string jsonBody = JsonSerializer.Serialize(payload);
+        string token = LoadTaskerToken();
+        foreach (string host in CandidateHosts())
+        {
+            try
+            {
+                string url = $"http://{host}:{Config.TaskerPort}{path}";
+                using var req = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
+                };
+                if (!string.IsNullOrEmpty(token))
+                {
+                    req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                    req.Headers.TryAddWithoutValidation("X-Token", token);
+                }
+                using var resp = await SharedHttp.SendAsync(req);
+                if (resp.IsSuccessStatusCode)
+                    return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    private async Task<string?> TryTaskerGetClipboardAsync()
+    {
+        string token = LoadTaskerToken();
+        foreach (string host in CandidateHosts())
+        {
+            try
+            {
+                string url = $"http://{host}:{Config.TaskerPort}/clipboard/get";
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                if (!string.IsNullOrEmpty(token))
+                {
+                    req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                    req.Headers.TryAddWithoutValidation("X-Token", token);
+                }
+                using var resp = await SharedHttp.SendAsync(req);
+                if (!resp.IsSuccessStatusCode) continue;
+                string body = (await resp.Content.ReadAsStringAsync()).TrimEnd('\r', '\n');
+                if (string.IsNullOrEmpty(body)) continue;
+                if (body.TrimStart().StartsWith('{'))
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("text", out var t)) return t.GetString();
+                    if (doc.RootElement.TryGetProperty("clipboard", out var c)) return c.GetString();
+                }
+                return body;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private async Task<(bool Ok, string Output)> TryTermuxSshAsync(string remoteCmd, string? stdinText, int timeoutMs)
+    {
+        string sshBin = File.Exists(SshExePath) ? SshExePath : "ssh.exe";
+        var hosts = new List<string>();
+        AddUnique(hosts, Config.LanIp);
+        AddUnique(hosts, Config.TailscaleIp);
+
+        foreach (string host in hosts)
+        {
+            string target = string.IsNullOrWhiteSpace(Config.TermuxUser) ? host : $"{Config.TermuxUser}@{host}";
+            var args = new List<string>
+            {
+                "-p", Config.TermuxSshPort.ToString(CultureInfo.InvariantCulture),
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=2",
+                "-o", "StrictHostKeyChecking=accept-new"
+            };
+            if (File.Exists(MeshSshKeyPath))
+            {
+                args.AddRange(new[] { "-i", MeshSshKeyPath, "-o", "IdentitiesOnly=yes" });
+            }
+            args.Add(target);
+            args.Add(remoteCmd);
+
+            var (rc, stdout, _) = await RunProcessAsync(sshBin, args, timeoutMs, stdinText);
+            if (rc == 0)
+                return (true, stdout);
+        }
+
+        return (false, "");
+    }
+
+    public static void Log(string msg)
+    {
+        lock (LogLock)
+        {
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+                if (File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
+                {
+                    string rotated = LogPath + ".1";
+                    File.Move(LogPath, rotated, overwrite: true);
+                }
+                File.AppendAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}{Environment.NewLine}");
+            }
+            catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        StopMirror(killExternal: false);
+    }
+}

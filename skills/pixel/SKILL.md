@@ -1,0 +1,38 @@
+---
+name: pixel
+description: Control Android and Google Pixel devices over local USB/LAN/Tailscale ADB, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, clipboard, apps, safe /sdcard/ file transfers, and Termux peer mesh via embedded MCP (:18434/mcp), REST/SSE, or CLI with zero cloud dependency.
+---
+
+# Pixel Companion Suite — Portable AI Agent Skill
+
+Use this skill whenever the user wants to inspect or control a connected Android/Pixel phone, start or stop scrcpy mirroring/Flex Display/webcam sessions, triage Android notifications, sync clipboards, launch apps, capture screenshots or UI XML, transfer files to `/sdcard/`, or manage peer mesh host endpoints.
+
+## Preferred Control Ladder
+
+1. **MCP First (Fastest & Richest):**
+   - Connect via Streamable HTTP at `http://127.0.0.1:18434/mcp` (embedded in macOS `Pixel.app` and Windows `PixelWin.exe`), OR stdio via `python3 mcp/pixel_mcp.py`, `PixelWin.exe --mcp`, or `pixel mcp`.
+   - Call `pixel_status` (or read `pixel://status`) first whenever device state is unknown.
+2. **Local REST API / SSE (Non-MCP Agents):**
+   - Inspect live schema at `GET http://127.0.0.1:18434/openapi.json`.
+   - Read state via `GET http://127.0.0.1:18434/api/v1/status`, subscribe to live updates via `GET http://127.0.0.1:18434/api/v1/events`, or invoke tools via `POST http://127.0.0.1:18434/api/v1/tool/<tool_name>`.
+3. **CLI Fallback:**
+   - macOS: `pixel status --json` (and `mirror`, `flex`, `webcam`, `stop`, `reconnect`, `notifications`, `beam-audio`, `warp`, `wake`, `sleep`, `lock`, `mcp-config`).
+   - Windows: `PixelWin.exe status --json` (matching 1:1 flags + `--mcp`, `--mcp-config`).
+
+## High-Signal Tool Selection
+
+- **Read device + sessions in 1 call:** `pixel_status(refresh=true, include_notifications=false)`
+- **Mirror / Flex Display / Webcam / Audio:** `pixel_sessions(action="start"|"stop"|"toggle", session="flex_display"|"screen_off_mirror"|"mirror"|"webcam"|"audio_bridge")`
+- **Auto-reconnect USB / mDNS / Tailscale:** `pixel_adb_connection(action="reconnect")`
+- **Notification triage:** `pixel_notifications(action="list"|"post"|"dismiss")`
+- **Visual/UI inspection:** `pixel_capture(mode="screenshot"|"ui_xml")`
+- **App & URL actions:** `pixel_apps(action="list_installed"|"foreground"|"launch"|"force_stop"|"open_url")`
+- **Device toggles & power:** `pixel_system(action="wifi"|"bluetooth"|"dnd"|"brightness"|"stay_awake"|"wake"|"sleep"|"volume")`
+- **Input automation (guarded):** `pixel_input(action="tap"|"swipe"|"text"|"keyevent")`
+
+## Safety Guardrails
+
+- **Respect `agent_allow_input` and `agent_mcp_enabled`:** If a tool returns `agent_input_disabled` or `agent_mcp_disabled`, inform the user rather than modifying security settings without permission.
+- **No Secrets Leakage:** Never expose `agent_remote_token`, `tasker_token`, or mesh bearer tokens; `pixel://config` automatically redacts them.
+- **Safe Storage Boundaries:** `pixel_files` only operates inside `/sdcard/` and `/storage/emulated/0/`.
+- **Self-Recovery:** If a tool returns `"error": "device_offline"`, run `pixel_adb_connection(action="reconnect")` once before asking the user to check USB or Wireless Debugging.

@@ -1,0 +1,1845 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+using System.Text.RegularExpressions;
+using PixelWin.Models;
+using PixelWin.ViewModels;
+
+namespace PixelWin.Services;
+
+/// <summary>
+/// Embedded AI Agent &amp; Model Context Protocol (MCP) Server for Windows PixelWin (127.0.0.1:18434).
+/// Exposes:
+///   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 12 tools, 4 resources, 3 prompts)
+///   - GET  /.well-known/agent.json (agent discovery manifest)
+///   - GET  /openapi.json (OpenAPI 3.1.0 schema)
+///   - GET  /api/v1/{status|sessions|devices|config|events} (REST + live SSE stream)
+///   - POST /api/v1/{tool/&lt;name&gt;|sessions|adb|notifications|clipboard|apps|input|capture|files|system|mesh|config}
+///   - Native stdio MCP runner (`PixelWin.exe --mcp`) with live HTTP proxy + standalone fallback
+/// </summary>
+public sealed class PixelAgentServer : IDisposable
+{
+    public const string ServerName = "pixel";
+    public const string ServerTitle = "Pixel Companion Suite (ADB, scrcpy, Notifications & Mesh Control)";
+    public const string ServerVersion = "1.4.0";
+    public const int DefaultPort = 18434;
+
+    private static readonly HashSet<string> SupportedProtocols = new(StringComparer.Ordinal)
+    {
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    };
+
+    private static readonly string[] SecretMarkers = { "token", "secret", "password", "passwd", "api_key", "apikey", "private_key" };
+
+    private static readonly HashSet<string> AllowedConfigKeys = new(StringComparer.Ordinal)
+    {
+        "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns",
+        "adb_port", "tasker_port", "portal_http_port", "portal_ws_port",
+        "termux_ssh_port", "termux_user", "airpods_mac", "airpods_name", "studio_mic_name",
+        "default_scrcpy_codec", "unredacted_notifications", "warpkm_peers",
+        "agent_mcp_enabled", "agent_mcp_port", "agent_allow_input",
+        "agent_allow_shell", "agent_allow_file_transfer", "mesh_hosts"
+    };
+
+    private static readonly Regex PkgRegex = new(@"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+$", RegexOptions.Compiled);
+    private static readonly Regex KeycodeRegex = new(@"^(?:[0-9]{1,3}|KEYCODE_[A-Z0-9_]+)$", RegexOptions.Compiled);
+    private static readonly Regex SafeTagRegex = new(@"^[a-zA-Z0-9._-]{1,64}$", RegexOptions.Compiled);
+    private static readonly Regex SafeBitrateRegex = new(@"^[0-9]{1,3}[MKmk]?$", RegexOptions.Compiled);
+    private static readonly Regex SafeResRegex = new(@"^[0-9]{3,4}x[0-9]{3,4}(?:/[0-9]{2,3})?$", RegexOptions.Compiled);
+    private static readonly Regex SafeHostRegex = new(@"^[a-zA-Z0-9._:-]{1,253}$", RegexOptions.Compiled);
+    private static readonly Regex SafeAliasRegex = new(@"^[a-z0-9_-]{1,32}$", RegexOptions.Compiled);
+
+    private static readonly JsonSerializerOptions CompactJson = new()
+    {
+        WriteIndented = false,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
+    private static readonly JsonSerializerOptions PrettyJson = new()
+    {
+        WriteIndented = true,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly HttpClient MeshHttp = new() { Timeout = TimeSpan.FromSeconds(4) };
+
+    private readonly PixelViewModel? _vm;
+    private readonly PixelEngine _engine;
+    private readonly string _sessionId = "pixelwin-" + Guid.NewGuid().ToString("N")[..12];
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _cts;
+    private bool _disposed;
+
+    public int Port { get; private set; }
+
+    public PixelAgentServer(PixelViewModel? vm, PixelEngine engine)
+    {
+        _vm = vm;
+        _engine = engine;
+        Port = ResolveConfiguredPort(engine);
+    }
+
+    private static int ResolveConfiguredPort(PixelEngine engine)
+    {
+        string? envPort = Environment.GetEnvironmentVariable("PIXEL_MCP_PORT");
+        if (int.TryParse(envPort, out int ep) && ep >= 1024 && ep <= 65535) return ep;
+        int cfgPort = engine.Config.AgentMcpPort;
+        return cfgPort >= 1024 && cfgPort <= 65535 ? cfgPort : DefaultPort;
+    }
+
+    private static string ConfiguredToken(PixelEngine engine)
+    {
+        string? envTok = Environment.GetEnvironmentVariable("PIXEL_MCP_TOKEN");
+        if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
+        return engine.Config.AgentRemoteToken?.Trim() ?? "";
+    }
+
+    private static bool ConstantTimeEquals(string a, string b)
+    {
+        var ab = Encoding.UTF8.GetBytes(a);
+        var bb = Encoding.UTF8.GetBytes(b);
+        if (ab.Length != bb.Length || ab.Length == 0) return false;
+        int diff = 0;
+        for (int i = 0; i < ab.Length; i++) diff |= ab[i] ^ bb[i];
+        return diff == 0;
+    }
+
+    public void Start()
+    {
+        if (_listener != null || _disposed) return;
+        _cts = new CancellationTokenSource();
+
+        string? hostEnv = Environment.GetEnvironmentVariable("PIXEL_MCP_HOST")?.Trim();
+        bool wantsAny = hostEnv is "0.0.0.0" or "::" && !string.IsNullOrWhiteSpace(ConfiguredToken(_engine));
+        IPAddress bindIp = wantsAny ? IPAddress.Any : IPAddress.Loopback;
+
+        try
+        {
+            _listener = new TcpListener(bindIp, Port);
+            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _listener.Start(32);
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        }
+        catch (Exception ex)
+        {
+            PixelEngine.Log($"[mcp] bind {bindIp}:{Port} failed ({ex.Message}); trying ephemeral loopback port");
+            try
+            {
+                _listener = new TcpListener(IPAddress.Loopback, 0);
+                _listener.Start(32);
+                Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            }
+            catch (Exception ex2)
+            {
+                PixelEngine.Log($"[mcp] listener disabled: {ex2.Message}");
+                _listener = null;
+                return;
+            }
+        }
+
+        _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _listener != null)
+        {
+            try
+            {
+                var client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                _ = Task.Run(() => HandleTcpClientAsync(client, ct), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                PixelEngine.Log($"[mcp] accept error: {ex.Message}");
+                await Task.Delay(100, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task HandleTcpClientAsync(TcpClient client, CancellationToken ct)
+    {
+        using (client)
+        {
+            client.ReceiveTimeout = 10000;
+            client.SendTimeout = 15000;
+            var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.Loopback;
+
+            await using var stream = client.GetStream();
+            var parsed = await ReadHttpRequestAsync(stream, ct).ConfigureAwait(false);
+            if (parsed == null) return;
+
+            var (method, rawPath, headers, body) = parsed.Value;
+            int qIdx = rawPath.IndexOf('?');
+            string path = (qIdx >= 0 ? rawPath[..qIdx] : rawPath).TrimEnd('/');
+            if (string.IsNullOrEmpty(path)) path = "/";
+            string query = qIdx >= 0 ? rawPath[(qIdx + 1)..] : "";
+
+            // 1. Browser Origin CSRF defense (403)
+            if (headers.ContainsKey("origin"))
+            {
+                await WriteHttpResponseAsync(stream, 403, "application/json; charset=utf-8",
+                    Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"), null, ct).ConfigureAwait(false);
+                return;
+            }
+
+            _engine.LoadConfig();
+            string expectedTok = ConfiguredToken(_engine);
+            headers.TryGetValue("authorization", out string? authHdr);
+            string providedTok = !string.IsNullOrWhiteSpace(authHdr) && authHdr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                ? authHdr[7..].Trim()
+                : "";
+
+            bool isLoopback = IPAddress.IsLoopback(remoteIp);
+            if (!isLoopback)
+            {
+                if (string.IsNullOrEmpty(expectedTok) || !ConstantTimeEquals(providedTok, expectedTok))
+                {
+                    await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}"), null, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+            else if (!string.IsNullOrEmpty(expectedTok) && !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PIXEL_MCP_TOKEN")))
+            {
+                if (path is not ("/.well-known/agent.json" or "/openapi.json") && !ConstantTimeEquals(providedTok, expectedTok))
+                {
+                    await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}"), null, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // Discovery endpoints stay readable even when kill switch is off
+            if (path == "/.well-known/agent.json")
+            {
+                if (method is not ("GET" or "HEAD"))
+                {
+                    await WriteJsonAsync(stream, 405, new { ok = false, error = "method_not_allowed" }, null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteJsonAsync(stream, 200, BuildAgentManifest(), null, method == "HEAD", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/openapi.json")
+            {
+                if (method is not ("GET" or "HEAD"))
+                {
+                    await WriteJsonAsync(stream, 405, new { ok = false, error = "method_not_allowed" }, null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteJsonAsync(stream, 200, BuildOpenApiSchema(), null, method == "HEAD", ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Master kill switch
+            if (!_engine.Config.AgentMcpEnabled)
+            {
+                await WriteJsonAsync(stream, 503, new
+                {
+                    ok = false,
+                    error = "agent_mcp_disabled",
+                    hint = "Set agent_mcp_enabled=true in ~/.config/pixel/config.json to re-enable MCP/REST control."
+                }, null, method == "HEAD", ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Real-Time SSE stream
+            if (path == "/api/v1/events" && method == "GET")
+            {
+                await ServeSseStreamAsync(stream, ct).ConfigureAwait(false);
+                return;
+            }
+
+            var (status, contentType, respBody, extra) = await RouteHttpAsync(method, path, query, body).ConfigureAwait(false);
+            await WriteHttpResponseAsync(stream, status, contentType, method == "HEAD" ? Array.Empty<byte>() : respBody, extra, ct, contentLengthOverride: respBody.Length).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ServeSseStreamAsync(NetworkStream stream, CancellationToken ct)
+    {
+        byte[] hdr = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: keep-alive\r\n\r\n");
+        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        for (int i = 0; i < 60 && !ct.IsCancellationRequested; i++)
+        {
+            var statusObj = await BuildStatusSnapshotAsync(refresh: i == 0, includeNotifications: false, ct).ConfigureAwait(false);
+            string json = JsonSerializer.Serialize(statusObj, CompactJson);
+            byte[] frame = Utf8NoBom.GetBytes($"event: status\ndata: {json}\n\n");
+            try
+            {
+                await stream.WriteAsync(frame, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+                await Task.Delay(5000, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task<(int Status, string ContentType, byte[] Body, Dictionary<string, string>? Extra)> RouteHttpAsync(
+        string method, string path, string query, byte[] body)
+    {
+        if (path == "/mcp")
+        {
+            var extra = new Dictionary<string, string> { ["Mcp-Session-Id"] = _sessionId };
+            if (method == "DELETE")
+                return (204, "", Array.Empty<byte>(), extra);
+            if (method is "GET" or "HEAD")
+            {
+                return (200, "application/json; charset=utf-8", JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    name = ServerName,
+                    version = ServerVersion,
+                    transport = "streamable-http",
+                    endpoint = $"http://127.0.0.1:{Port}/mcp",
+                    events_sse = $"http://127.0.0.1:{Port}/api/v1/events",
+                    openapi = $"http://127.0.0.1:{Port}/openapi.json"
+                }, CompactJson), extra);
+            }
+            if (method != "POST")
+                return (405, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"method_not_allowed\"}"), extra);
+
+            return await HandleMcpHttpPostAsync(body, extra).ConfigureAwait(false);
+        }
+
+        if (method is "GET" or "HEAD")
+        {
+            if (path == "/api/v1/status")
+            {
+                bool refresh = !query.Contains("refresh=false", StringComparison.OrdinalIgnoreCase);
+                return JsonResp(200, await BuildStatusSnapshotAsync(refresh, includeNotifications: false).ConfigureAwait(false));
+            }
+            if (path == "/api/v1/sessions")
+            {
+                var beam = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false);
+                return JsonResp(200, new
+                {
+                    ok = true,
+                    mirror = new { active_mirror = _engine.ActiveMirrorMode?.CliName(), codec = _engine.Prefs.VideoCodec, include_audio = _engine.Prefs.MirrorIncludesAudio },
+                    beam_audio = beam
+                });
+            }
+            if (path == "/api/v1/devices")
+            {
+                var (devs, stale, pref) = await _engine.ListAdbDevicesDetailedAsync().ConfigureAwait(false);
+                return JsonResp(200, new { ok = true, devices = devs, stale_offline = stale, preferred = pref });
+            }
+            if (path == "/api/v1/config")
+            {
+                return JsonResp(200, new { ok = true, path = PixelEngine.ResolvePrimaryConfigPath(), config = BuildRedactedConfigNode() });
+            }
+        }
+
+        if (method == "POST")
+        {
+            string? mappedTool = path switch
+            {
+                "/api/v1/sessions" => "pixel_sessions",
+                "/api/v1/adb" => "pixel_adb_connection",
+                "/api/v1/notifications" => "pixel_notifications",
+                "/api/v1/clipboard" => "pixel_clipboard",
+                "/api/v1/apps" => "pixel_apps",
+                "/api/v1/input" => "pixel_input",
+                "/api/v1/capture" => "pixel_capture",
+                "/api/v1/files" => "pixel_files",
+                "/api/v1/system" => "pixel_system",
+                "/api/v1/mesh" => "pixel_mesh_command",
+                "/api/v1/config" => "pixel_config",
+                _ when path.StartsWith("/api/v1/tool/", StringComparison.Ordinal) => path["/api/v1/tool/".Length..],
+                _ => null
+            };
+
+            if (mappedTool != null)
+            {
+                JsonObject args;
+                try
+                {
+                    args = body.Length > 0 ? (JsonNode.Parse(body)?.AsObject() ?? new JsonObject()) : new JsonObject();
+                }
+                catch (Exception ex)
+                {
+                    return JsonResp(400, new { ok = false, error = "invalid_json", detail = ex.Message });
+                }
+                var (ok, result) = await ExecuteToolAsync(mappedTool, args).ConfigureAwait(false);
+                return JsonResp(ok ? 200 : 400, result);
+            }
+        }
+
+        return JsonResp(404, new { ok = false, error = "not_found", path });
+    }
+
+    private async Task<(int, string, byte[], Dictionary<string, string>?)> HandleMcpHttpPostAsync(byte[] body, Dictionary<string, string> extra)
+    {
+        if (body.Length == 0)
+            return (400, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(JsonRpcError(null, -32700, "Empty JSON-RPC payload").ToJsonString(CompactJson)), extra);
+
+        JsonNode? parsed;
+        try { parsed = JsonNode.Parse(body); }
+        catch (Exception ex)
+        {
+            return (400, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(JsonRpcError(null, -32700, $"Parse error: {ex.Message}").ToJsonString(CompactJson)), extra);
+        }
+
+        if (parsed is not JsonObject req)
+            return (400, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(JsonRpcError(null, -32600, "Invalid JSON-RPC request object").ToJsonString(CompactJson)), extra);
+
+        var resp = await ProcessJsonRpcAsync(req).ConfigureAwait(false);
+        if (resp == null)
+            return (202, "", Array.Empty<byte>(), extra);
+
+        return (200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(resp.ToJsonString(CompactJson)), extra);
+    }
+
+    // -------------------------------------------------------------------------
+    // MCP JSON-RPC 2.0 Dispatcher
+    // -------------------------------------------------------------------------
+
+    public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req)
+    {
+        string method = req["method"]?.GetValue<string>() ?? "";
+        bool hasId = req.ContainsKey("id");
+        JsonNode? idNode = hasId ? req["id"]?.DeepClone() : null;
+        var paramObj = req["params"] as JsonObject ?? new JsonObject();
+
+        if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
+            return null;
+
+        try
+        {
+            switch (method)
+            {
+                case "initialize":
+                {
+                    string reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? "2025-11-25";
+                    string negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : "2025-11-25";
+                    return JsonRpcResult(idNode, new JsonObject
+                    {
+                        ["protocolVersion"] = negotiated,
+                        ["capabilities"] = new JsonObject
+                        {
+                            ["tools"] = new JsonObject { ["listChanged"] = false },
+                            ["resources"] = new JsonObject { ["subscribe"] = false, ["listChanged"] = false },
+                            ["prompts"] = new JsonObject { ["listChanged"] = false }
+                        },
+                        ["serverInfo"] = new JsonObject
+                        {
+                            ["name"] = ServerName,
+                            ["title"] = ServerTitle,
+                            ["version"] = ServerVersion
+                        },
+                        ["instructions"] =
+                            "Controls local Android/Pixel devices over USB/LAN/Tailscale ADB, scrcpy mirroring/Flex/Webcam, " +
+                            "Beam audio bridge (:18420), notifications, clipboard, apps, safe /sdcard/ files, and mesh hosts. " +
+                            "Call pixel_status first when state is unknown."
+                    });
+                }
+                case "ping":
+                    return JsonRpcResult(idNode, new JsonObject());
+
+                case "tools/list":
+                    return JsonRpcResult(idNode, new JsonObject { ["tools"] = BuildToolsList() });
+
+                case "resources/list":
+                    return JsonRpcResult(idNode, new JsonObject { ["resources"] = BuildResourcesList() });
+
+                case "resources/read":
+                {
+                    string uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    var res = await ReadResourceAsync(uri).ConfigureAwait(false);
+                    if (res == null)
+                        return JsonRpcError(idNode, -32602, $"Unknown resource URI: {uri}");
+                    return JsonRpcResult(idNode, res);
+                }
+
+                case "prompts/list":
+                    return JsonRpcResult(idNode, new JsonObject { ["prompts"] = BuildPromptsList() });
+
+                case "prompts/get":
+                {
+                    string pname = paramObj["name"]?.GetValue<string>() ?? "";
+                    var pargs = paramObj["arguments"] as JsonObject ?? new JsonObject();
+                    var pr = GetPrompt(pname, pargs);
+                    if (pr == null)
+                        return JsonRpcError(idNode, -32602, $"Unknown prompt: {pname}");
+                    return JsonRpcResult(idNode, pr);
+                }
+
+                case "tools/call":
+                {
+                    string tname = paramObj["name"]?.GetValue<string>() ?? "";
+                    var targs = paramObj["arguments"] as JsonObject ?? new JsonObject();
+                    var (ok, payload) = await ExecuteToolAsync(tname, targs).ConfigureAwait(false);
+                    var node = JsonSerializer.SerializeToNode(payload, CompactJson);
+                    return JsonRpcResult(idNode, new JsonObject
+                    {
+                        ["content"] = new JsonArray
+                        {
+                            new JsonObject { ["type"] = "text", ["text"] = node?.ToJsonString(PrettyJson) ?? "{}" }
+                        },
+                        ["structuredContent"] = node,
+                        ["isError"] = !ok
+                    });
+                }
+
+                default:
+                    return JsonRpcError(idNode, -32601, $"Method not found: {method}");
+            }
+        }
+        catch (Exception ex)
+        {
+            return JsonRpcError(idNode, -32603, ex.Message);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool Execution (12 Full Read/Write Tools)
+    // -------------------------------------------------------------------------
+
+    private async Task<object> BuildStatusSnapshotAsync(bool refresh, bool includeNotifications, CancellationToken ct = default)
+    {
+        var tTask = refresh
+            ? _engine.ProbeTelemetryAsync(allowDiscovery: true, ct: ct)
+            : Task.FromResult(_vm?.CurrentTelemetry ?? new PixelTelemetry());
+        var bTask = _engine.ProbeBeamAudioAsync(ct);
+        var desk = _engine.ProbeDeskPresence();
+        await Task.WhenAll(tTask, bTask).ConfigureAwait(false);
+        var t = tTask.Result;
+        var beam = bTask.Result;
+
+        string fgApp = "";
+        string devIp = "";
+        if (t.Connected && !string.IsNullOrWhiteSpace(t.Serial))
+        {
+            var (_, fgOut, _) = await _engine.RunAdbAsync(new[]
+            {
+                "-s", t.Serial, "shell",
+                "echo ===FG===; dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 2; echo ===IP===; ip -4 addr show wlan0 2>/dev/null | grep -oE 'inet [0-9.]+' | head -n 1"
+            }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
+            fgApp = ParseForegroundApp(fgOut);
+            var ipM = Regex.Match(fgOut, @"inet\s+([0-9.]+)");
+            if (ipM.Success) devIp = ipM.Groups[1].Value;
+        }
+
+        var cfg = _engine.Config;
+        var dict = new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["mode"] = _vm != null ? "embedded_pixelwin" : "standalone_pixelwin",
+            ["version"] = ServerVersion,
+            ["platform"] = "windows",
+            ["ts_utc"] = DateTime.UtcNow.ToString("O"),
+            ["connected"] = t.Connected,
+            ["serial"] = t.Serial,
+            ["transport"] = t.TransportLabel,
+            ["battery_percent"] = t.BatteryLevel,
+            ["charging"] = t.ChargingLabel,
+            ["temp_c"] = Math.Round(t.TempC, 1),
+            ["screen_on"] = t.ScreenOn,
+            ["locked"] = t.Locked,
+            ["foreground_app"] = fgApp,
+            ["device_ip"] = devIp,
+            ["lan_ip"] = cfg.LanIp,
+            ["tailscale_ip"] = cfg.TailscaleIp,
+            ["warp_peer_running"] = t.WarpPeerRunning,
+            ["notification_count"] = t.Notifications.Count,
+            ["sessions"] = new
+            {
+                active_mirror = _engine.ActiveMirrorMode?.CliName(),
+                video_codec = _engine.Prefs.VideoCodec,
+                mirror_includes_audio = _engine.Prefs.MirrorIncludesAudio,
+                beam_audio = beam
+            },
+            ["desk_presence"] = desk,
+            ["agent_guardrails"] = new
+            {
+                agent_mcp_enabled = cfg.AgentMcpEnabled,
+                agent_mcp_port = Port,
+                agent_allow_input = cfg.AgentAllowInput,
+                agent_allow_shell = cfg.AgentAllowShell,
+                agent_allow_file_transfer = cfg.AgentAllowFileTransfer
+            }
+        };
+        if (includeNotifications)
+            dict["notifications"] = t.Notifications;
+        return dict;
+    }
+
+    public async Task<(bool Ok, object Result)> ExecuteToolAsync(string name, JsonObject args)
+    {
+        _engine.LoadConfig();
+        var cfg = _engine.Config;
+
+        switch (name)
+        {
+            case "pixel_status":
+            {
+                bool refresh = GetBool(args, "refresh", true);
+                bool incNotif = GetBool(args, "include_notifications", false);
+                return (true, await BuildStatusSnapshotAsync(refresh, incNotif).ConfigureAwait(false));
+            }
+
+            case "pixel_sessions":
+            {
+                string action = (GetString(args, "action") ?? "status").ToLowerInvariant();
+                string session = (GetString(args, "session") ?? "screen_off_mirror").ToLowerInvariant();
+
+                if (action == "status")
+                {
+                    var beam = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false);
+                    return (true, new
+                    {
+                        ok = true,
+                        active_mirror = _engine.ActiveMirrorMode?.CliName(),
+                        video_codec = _engine.Prefs.VideoCodec,
+                        beam_audio = beam
+                    });
+                }
+
+                if (session == "audio_bridge")
+                {
+                    var (st, msg) = await _engine.ControlBeamAudioAsync(action).ConfigureAwait(false);
+                    return (st.Reachable, new { ok = st.Reachable, message = msg, beam_audio = st });
+                }
+
+                if (action == "stop")
+                {
+                    var (stopped, msg) = _engine.StopMirror(killExternal: true);
+                    return (true, new { ok = true, stopped, message = msg });
+                }
+
+                MirrorMode targetMode = session switch
+                {
+                    "mirror" => MirrorMode.ScreenOn,
+                    "flex_display" => MirrorMode.FlexDisplay,
+                    "webcam" => MirrorMode.Webcam,
+                    _ => MirrorMode.ScreenOff
+                };
+
+                if (action == "toggle" && _engine.ActiveMirrorMode == targetMode)
+                {
+                    var (stopped, msg) = _engine.StopMirror(killExternal: true);
+                    return (true, new { ok = true, stopped, message = msg });
+                }
+
+                string? codec = GetString(args, "codec")?.ToLowerInvariant();
+                string? bitrate = GetString(args, "bitrate");
+                if (!string.IsNullOrWhiteSpace(bitrate) && !SafeBitrateRegex.IsMatch(bitrate))
+                    return (false, new { ok = false, error = "invalid_bitrate" });
+                string? res = GetString(args, "resolution");
+                if (!string.IsNullOrWhiteSpace(res) && !SafeResRegex.IsMatch(res))
+                    return (false, new { ok = false, error = "invalid_resolution" });
+                int? maxFps = GetInt(args, "max_fps");
+                bool? incAudio = GetNullableBool(args, "include_audio");
+
+                var (ok, startMsg) = await _engine.StartMirrorAsync(targetMode, codec, incAudio, default, bitrate, res, maxFps).ConfigureAwait(false);
+                return (ok, new { ok, session, message = startMsg, active_mirror = _engine.ActiveMirrorMode?.CliName() });
+            }
+
+            case "pixel_adb_connection":
+            {
+                string action = (GetString(args, "action") ?? "list_devices").ToLowerInvariant();
+                if (action == "list_devices")
+                {
+                    var (devs, stale, pref) = await _engine.ListAdbDevicesDetailedAsync().ConfigureAwait(false);
+                    return (true, new { ok = true, devices = devs, stale_offline = stale, preferred = pref });
+                }
+                if (action == "reconnect")
+                {
+                    string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                    return serial != null
+                        ? (true, new { ok = true, connected = true, serial, transport = _engine.ClassifyTransport(serial) })
+                        : (false, new { ok = false, connected = false, error = "no_device_found" });
+                }
+                if (action == "connect_wireless")
+                {
+                    string host = (GetString(args, "host") ?? (!string.IsNullOrWhiteSpace(cfg.LanIp) ? cfg.LanIp : cfg.TailscaleIp)).Trim();
+                    int port = GetInt(args, "port") ?? cfg.AdbPort;
+                    if (string.IsNullOrWhiteSpace(host) || !SafeHostRegex.IsMatch(host))
+                        return (false, new { ok = false, error = "invalid_or_missing_host" });
+                    string target = host.Contains(':') ? host : $"{host}:{port}";
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "connect", target }, 5000).ConfigureAwait(false);
+                    bool ok = rc == 0 && stdout.Contains("connected", StringComparison.OrdinalIgnoreCase);
+                    return (ok, new { ok, target, stdout, stderr });
+                }
+                if (action == "switch_usb")
+                {
+                    string? serial = GetString(args, "serial") ?? await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: false).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(serial))
+                        return (false, new { ok = false, error = "device_offline" });
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "usb" }, 5000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, serial, stdout, stderr });
+                }
+                if (action == "pin_serial")
+                {
+                    string serial = (GetString(args, "serial") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(serial) && !SafeHostRegex.IsMatch(serial))
+                        return (false, new { ok = false, error = "invalid_serial" });
+                    UpdateConfigOnDisk(new JsonObject { ["device_serial"] = serial, ["usb_serial"] = serial });
+                    return (true, new { ok = true, device_serial = serial });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_notifications":
+            {
+                string action = (GetString(args, "action") ?? "list").ToLowerInvariant();
+                string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(serial))
+                    return (false, new { ok = false, error = "device_offline" });
+
+                if (action == "list")
+                {
+                    int limit = Math.Clamp(GetInt(args, "limit") ?? 25, 1, 100);
+                    string pkgFilter = (GetString(args, "package") ?? "").Trim().ToLowerInvariant();
+                    string flag = cfg.UnredactedNotifications ? " --noredact" : "";
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[]
+                    {
+                        "-s", serial, "shell",
+                        $"dumpsys notification{flag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"
+                    }, 7000).ConfigureAwait(false);
+                    if (rc != 0 && string.IsNullOrWhiteSpace(stdout))
+                        return (false, new { ok = false, error = $"dumpsys_failed: {stderr}" });
+                    var items = PixelEngine.ParseNotifications(stdout.Split('\n').ToList(), limit);
+                    if (!string.IsNullOrEmpty(pkgFilter))
+                        items = items.Where(n => n.Package.Contains(pkgFilter, StringComparison.OrdinalIgnoreCase)
+                                              || n.App.Contains(pkgFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+                    return (true, new { ok = true, count = items.Count, unredacted = cfg.UnredactedNotifications, notifications = items });
+                }
+                if (action == "post")
+                {
+                    string title = (GetString(args, "title") ?? "Pixel Agent").Trim();
+                    string text = (GetString(args, "text") ?? "").Trim();
+                    string tag = (GetString(args, "tag") ?? "pixel-agent").Trim();
+                    if (string.IsNullOrEmpty(text)) return (false, new { ok = false, error = "text is required" });
+                    if (!SafeTagRegex.IsMatch(tag)) return (false, new { ok = false, error = "invalid_tag" });
+                    string tEsc = title.Replace("'", "'\"'\"'");
+                    string bEsc = text.Replace("'", "'\"'\"'");
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", $"cmd notification post -t '{tEsc}' '{tag}' '{bEsc}'" }, 5000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, tag, title, stdout, stderr });
+                }
+                if (action == "dismiss")
+                {
+                    string key = (GetString(args, "key") ?? "").Trim();
+                    if (string.IsNullOrEmpty(key) || key.Contains('\n') || key.Contains('\r'))
+                        return (false, new { ok = false, error = "valid notification key is required" });
+                    string msg = await _engine.DismissNotificationAsync(new PixelNotificationItem { Key = key, App = "notification" }).ConfigureAwait(false);
+                    bool ok = msg.StartsWith("Dismissed", StringComparison.OrdinalIgnoreCase);
+                    return (ok, new { ok, key, message = msg });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_clipboard":
+            {
+                string action = (GetString(args, "action") ?? "get").ToLowerInvariant();
+                if (action == "get")
+                {
+                    var (ok, text, status) = await _engine.PullClipboardFromPixelAsync().ConfigureAwait(false);
+                    return (ok, new { ok, text, chars = text.Length, message = status });
+                }
+                if (action == "set")
+                {
+                    string? text = GetString(args, "text");
+                    if (text == null) return (false, new { ok = false, error = "text is required" });
+                    string msg = await _engine.PushClipboardToPixelAsync(text).ConfigureAwait(false);
+                    bool ok = msg.StartsWith("Sent ", StringComparison.OrdinalIgnoreCase);
+                    return (ok, new { ok, chars = text.Length, message = msg });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_apps":
+            {
+                string action = (GetString(args, "action") ?? "foreground").ToLowerInvariant();
+                string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(serial))
+                    return (false, new { ok = false, error = "device_offline" });
+
+                if (action == "list_installed")
+                {
+                    var cmd = new List<string> { "-s", serial, "shell", "pm", "list", "packages" };
+                    if (GetBool(args, "third_party_only", false)) cmd.Add("-3");
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(cmd, 8000).ConfigureAwait(false);
+                    if (rc != 0) return (false, new { ok = false, error = stderr });
+                    string flt = (GetString(args, "filter") ?? "").Trim();
+                    var pkgs = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(l => l.Trim())
+                        .Where(l => l.StartsWith("package:", StringComparison.Ordinal))
+                        .Select(l => l["package:".Length..])
+                        .Where(p => string.IsNullOrEmpty(flt) || p.Contains(flt, StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                        .Take(300)
+                        .ToList();
+                    return (true, new { ok = true, count = pkgs.Count, packages = pkgs });
+                }
+                if (action == "foreground")
+                {
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 4" }, 5000).ConfigureAwait(false);
+                    string fg = ParseForegroundApp(stdout);
+                    string pkg = fg.Contains('/') ? fg[..fg.IndexOf('/')] : fg;
+                    return (rc == 0, new { ok = rc == 0, foreground_activity = fg, package = pkg, stderr });
+                }
+                if (action == "launch")
+                {
+                    string pkg = (GetString(args, "package") ?? "").Trim();
+                    if (!PkgRegex.IsMatch(pkg)) return (false, new { ok = false, error = "invalid_package_name" });
+                    string msg = await _engine.LaunchPackageOnPixelAsync(pkg).ConfigureAwait(false);
+                    bool ok = msg.StartsWith("Opened ", StringComparison.OrdinalIgnoreCase);
+                    return (ok, new { ok, package = pkg, message = msg });
+                }
+                if (action == "force_stop")
+                {
+                    string pkg = (GetString(args, "package") ?? "").Trim();
+                    if (!PkgRegex.IsMatch(pkg)) return (false, new { ok = false, error = "invalid_package_name" });
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "am", "force-stop", pkg }, 5000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, package = pkg, stdout, stderr });
+                }
+                if (action == "open_url")
+                {
+                    string url = (GetString(args, "url") ?? "").Trim();
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+                        return (false, new { ok = false, error = "url must use http:// or https://" });
+                    string esc = url.Replace("'", "'\"'\"'");
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", $"am start -a android.intent.action.VIEW -d '{esc}'" }, 6000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, url, stdout, stderr });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_input":
+            {
+                if (!cfg.AgentAllowInput)
+                    return (false, new { ok = false, error = "agent_input_disabled", hint = "Set agent_allow_input=true in ~/.config/pixel/config.json." });
+
+                string action = (GetString(args, "action") ?? "").ToLowerInvariant();
+                string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(serial))
+                    return (false, new { ok = false, error = "device_offline" });
+
+                if (action == "tap")
+                {
+                    int? x = GetInt(args, "x"), y = GetInt(args, "y");
+                    if (x == null || y == null) return (false, new { ok = false, error = "x and y are required" });
+                    var (rc, _, err) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "input", "tap", x.Value.ToString(CultureInfo.InvariantCulture), y.Value.ToString(CultureInfo.InvariantCulture) }, 4000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, action = "tap", x, y, stderr = err });
+                }
+                if (action == "swipe")
+                {
+                    int? x = GetInt(args, "x"), y = GetInt(args, "y"), x2 = GetInt(args, "x2"), y2 = GetInt(args, "y2");
+                    if (x == null || y == null || x2 == null || y2 == null)
+                        return (false, new { ok = false, error = "x, y, x2, y2 are required" });
+                    int dur = Math.Clamp(GetInt(args, "duration_ms") ?? 300, 10, 5000);
+                    var (rc, _, err) = await _engine.RunAdbAsync(new[]
+                    {
+                        "-s", serial, "shell", "input", "swipe",
+                        x.Value.ToString(CultureInfo.InvariantCulture), y.Value.ToString(CultureInfo.InvariantCulture),
+                        x2.Value.ToString(CultureInfo.InvariantCulture), y2.Value.ToString(CultureInfo.InvariantCulture),
+                        dur.ToString(CultureInfo.InvariantCulture)
+                    }, 6000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, action = "swipe", duration_ms = dur, stderr = err });
+                }
+                if (action == "text")
+                {
+                    string txt = GetString(args, "text") ?? "";
+                    if (string.IsNullOrEmpty(txt) || txt.Length > 500)
+                        return (false, new { ok = false, error = "text must be 1..500 chars" });
+                    string safe = Regex.Replace(txt, @"[^a-zA-Z0-9._:@/+\- ]", "").Replace(" ", "%s");
+                    if (string.IsNullOrEmpty(safe))
+                        return (false, new { ok = false, error = "unsupported chars for ADB input text; use pixel_clipboard" });
+                    var (rc, _, err) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "input", "text", safe }, 5000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, action = "text", chars = txt.Length, stderr = err });
+                }
+                if (action == "keyevent")
+                {
+                    string kc = (GetString(args, "keycode") ?? GetInt(args, "keycode")?.ToString(CultureInfo.InvariantCulture) ?? "").Trim();
+                    if (!KeycodeRegex.IsMatch(kc)) return (false, new { ok = false, error = "invalid_keycode" });
+                    var cmd = new List<string> { "-s", serial, "shell", "input", "keyevent" };
+                    if (GetBool(args, "long_press", false)) cmd.Add("--longpress");
+                    cmd.Add(kc);
+                    var (rc, _, err) = await _engine.RunAdbAsync(cmd, 4000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, action = "keyevent", keycode = kc, stderr = err });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_capture":
+            {
+                string mode = (GetString(args, "mode") ?? "screenshot").ToLowerInvariant();
+                string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(serial))
+                    return (false, new { ok = false, error = "device_offline" });
+
+                string outDir = Path.Combine(Path.GetTempPath(), "pixel-captures");
+                Directory.CreateDirectory(outDir);
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+
+                if (mode == "screenshot")
+                {
+                    string dest = GetString(args, "output_path") ?? Path.Combine(outDir, $"pixel-{stamp}.png");
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? outDir);
+                    const string remote = "/data/local/tmp/pixel_mcp_cap.png";
+                    var (rc1, _, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "screencap", "-p", remote }, 8000).ConfigureAwait(false);
+                    if (rc1 != 0) return (false, new { ok = false, error = $"screencap_failed: {err1}" });
+                    var (rc2, _, err2) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, dest }, 10000).ConfigureAwait(false);
+                    _ = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "rm", "-f", remote }, 3000).ConfigureAwait(false);
+                    if (rc2 != 0 || !File.Exists(dest)) return (false, new { ok = false, error = $"pull_failed: {err2}" });
+                    byte[] raw = await File.ReadAllBytesAsync(dest).ConfigureAwait(false);
+                    int w = 0, h = 0;
+                    if (raw.Length >= 24 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47)
+                    {
+                        w = BinaryPrimitives.ReadInt32BigEndian(raw.AsSpan(16, 4));
+                        h = BinaryPrimitives.ReadInt32BigEndian(raw.AsSpan(20, 4));
+                    }
+                    return (true, new { ok = true, mode = "screenshot", path = dest, bytes = raw.Length, width = w, height = h });
+                }
+                if (mode == "ui_xml")
+                {
+                    string dest = GetString(args, "output_path") ?? Path.Combine(outDir, $"pixel-ui-{stamp}.xml");
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? outDir);
+                    const string remote = "/data/local/tmp/pixel_mcp_ui.xml";
+                    var (rc1, _, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "uiautomator", "dump", remote }, 12000).ConfigureAwait(false);
+                    if (rc1 != 0) return (false, new { ok = false, error = $"uiautomator_dump_failed: {err1}" });
+                    var (rc2, _, err2) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, dest }, 8000).ConfigureAwait(false);
+                    _ = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "rm", "-f", remote }, 3000).ConfigureAwait(false);
+                    if (rc2 != 0 || !File.Exists(dest)) return (false, new { ok = false, error = $"pull_failed: {err2}" });
+                    string xml = await File.ReadAllTextAsync(dest).ConfigureAwait(false);
+                    int nodeCount = Regex.Matches(xml, "<node ").Count;
+                    bool incXml = GetBool(args, "include_xml", true);
+                    return (true, new
+                    {
+                        ok = true,
+                        mode = "ui_xml",
+                        path = dest,
+                        bytes = Encoding.UTF8.GetByteCount(xml),
+                        node_count = nodeCount,
+                        xml = incXml ? (xml.Length > 32768 ? xml[..32768] : xml) : null,
+                        truncated = incXml && xml.Length > 32768
+                    });
+                }
+                return (false, new { ok = false, error = $"invalid_mode: {mode}" });
+            }
+
+            case "pixel_files":
+            {
+                if (!cfg.AgentAllowFileTransfer)
+                    return (false, new { ok = false, error = "agent_file_transfer_disabled" });
+                string action = (GetString(args, "action") ?? "list").ToLowerInvariant();
+                string remote = (GetString(args, "remote_path") ?? "/sdcard/Download").Trim();
+                if (!IsValidSdcardPath(remote, out string reason))
+                    return (false, new { ok = false, error = "invalid_remote_path", detail = reason });
+                string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(serial))
+                    return (false, new { ok = false, error = "device_offline" });
+
+                if (action == "list")
+                {
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "ls", "-la", remote }, 6000).ConfigureAwait(false);
+                    var entries = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries).Take(200).ToList();
+                    return (rc == 0, new { ok = rc == 0, remote_path = remote, entries, stderr });
+                }
+                if (action == "push")
+                {
+                    string local = (GetString(args, "local_path") ?? "").Trim();
+                    if (string.IsNullOrEmpty(local) || !File.Exists(local))
+                        return (false, new { ok = false, error = "local_path does not exist" });
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "push", local, remote }, 30000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, local_path = local, remote_path = remote, stdout, stderr });
+                }
+                if (action == "pull")
+                {
+                    string local = GetString(args, "local_path") ?? Path.Combine(Path.GetTempPath(), Path.GetFileName(remote));
+                    Directory.CreateDirectory(Path.GetDirectoryName(local) ?? Path.GetTempPath());
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, local }, 30000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, remote_path = remote, local_path = local, stdout, stderr });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_system":
+            {
+                string action = (GetString(args, "action") ?? "").ToLowerInvariant();
+                string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(serial))
+                    return (false, new { ok = false, error = "device_offline" });
+
+                switch (action)
+                {
+                    case "wifi":
+                    {
+                        bool on = GetBool(args, "enabled", true);
+                        var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "svc", "wifi", on ? "enable" : "disable" }, 5000).ConfigureAwait(false);
+                        return (rc == 0, new { ok = rc == 0, wifi = on, stdout, stderr });
+                    }
+                    case "bluetooth":
+                    {
+                        bool on = GetBool(args, "enabled", true);
+                        var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "svc", "bluetooth", on ? "enable" : "disable" }, 5000).ConfigureAwait(false);
+                        return (rc == 0, new { ok = rc == 0, bluetooth = on, stdout, stderr });
+                    }
+                    case "dnd":
+                    {
+                        string mode = (GetString(args, "mode") ?? (GetBool(args, "enabled", true) ? "priority" : "off")).ToLowerInvariant();
+                        string? mapped = mode switch { "off" or "false" => "off", "priority" => "priority", "on" or "total" => "on", "alarms" => "alarms", _ => null };
+                        if (mapped == null) return (false, new { ok = false, error = "invalid_dnd_mode" });
+                        var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "cmd", "notification", "set_dnd", mapped }, 5000).ConfigureAwait(false);
+                        return (rc == 0, new { ok = rc == 0, dnd = mapped, stdout, stderr });
+                    }
+                    case "brightness":
+                    {
+                        if (string.Equals(GetString(args, "mode"), "auto", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var (rc, _, err) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "settings", "put", "system", "screen_brightness_mode", "1" }, 4000).ConfigureAwait(false);
+                            return (rc == 0, new { ok = rc == 0, brightness_mode = "auto", stderr = err });
+                        }
+                        int? v = GetInt(args, "value");
+                        if (v == null) return (false, new { ok = false, error = "value (0..255) or mode='auto' required" });
+                        int clamped = Math.Clamp(v.Value, 0, 255);
+                        await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "settings", "put", "system", "screen_brightness_mode", "0" }, 4000).ConfigureAwait(false);
+                        var (rc2, _, err2) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "settings", "put", "system", "screen_brightness", clamped.ToString(CultureInfo.InvariantCulture) }, 4000).ConfigureAwait(false);
+                        return (rc2 == 0, new { ok = rc2 == 0, brightness = clamped, stderr = err2 });
+                    }
+                    case "stay_awake":
+                    {
+                        string mode = (GetString(args, "mode") ?? (GetBool(args, "enabled", true) ? "usb" : "false")).ToLowerInvariant();
+                        if (mode is not ("true" or "false" or "usb" or "ac" or "wireless"))
+                            return (false, new { ok = false, error = "invalid_stay_awake_mode" });
+                        var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "svc", "power", "stayon", mode }, 4000).ConfigureAwait(false);
+                        return (rc == 0, new { ok = rc == 0, stay_awake = mode, stdout, stderr });
+                    }
+                    case "wake":
+                    {
+                        var (rc, _, err) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "input", "keyevent", "224" }, 4000).ConfigureAwait(false);
+                        return (rc == 0, new { ok = rc == 0, action = "wake", stderr = err });
+                    }
+                    case "sleep":
+                    {
+                        var (rc, _, err) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "input", "keyevent", "223" }, 4000).ConfigureAwait(false);
+                        return (rc == 0, new { ok = rc == 0, action = "sleep", stderr = err });
+                    }
+                    case "volume":
+                    {
+                        string mode = (GetString(args, "mode") ?? (GetInt(args, "value") != null ? "set" : "up")).ToLowerInvariant();
+                        if (mode is "up" or "down" or "mute")
+                        {
+                            string kc = mode == "up" ? "24" : (mode == "down" ? "25" : "164");
+                            var (rc, _, err) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "input", "keyevent", kc }, 4000).ConfigureAwait(false);
+                            return (rc == 0, new { ok = rc == 0, volume = mode, stderr = err });
+                        }
+                        if (mode == "set" && GetInt(args, "value") is int vv)
+                        {
+                            string stream = (GetString(args, "stream") ?? "media").ToLowerInvariant() switch
+                            {
+                                "ring" => "2", "alarm" => "4", "notification" => "5", _ => "3"
+                            };
+                            int clamped = Math.Clamp(vv, 0, 25);
+                            var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[]
+                            {
+                                "-s", serial, "shell", "cmd", "media_session", "volume", "--stream", stream, "--set", clamped.ToString(CultureInfo.InvariantCulture)
+                            }, 4000).ConfigureAwait(false);
+                            return (rc == 0, new { ok = rc == 0, stream, volume = clamped, stdout, stderr });
+                        }
+                        return (false, new { ok = false, error = "invalid_volume_params" });
+                    }
+                    default:
+                        return (false, new { ok = false, error = $"invalid_action: {action}" });
+                }
+            }
+
+            case "pixel_mesh_command":
+            {
+                string action = (GetString(args, "action") ?? "list_hosts").ToLowerInvariant();
+                var hosts = new Dictionary<string, string>(cfg.MeshHosts, StringComparer.OrdinalIgnoreCase);
+                if (action == "list_hosts")
+                    return (true, new { ok = true, hosts, config_file = PixelEngine.ResolvePrimaryConfigPath() });
+
+                if (action == "set_host")
+                {
+                    string alias = (GetString(args, "alias") ?? "").Trim().ToLowerInvariant();
+                    string url = (GetString(args, "url") ?? "").Trim();
+                    if (!SafeAliasRegex.IsMatch(alias)) return (false, new { ok = false, error = "invalid_alias" });
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || (u.Scheme != "http" && u.Scheme != "https"))
+                        return (false, new { ok = false, error = "url must use http:// or https://" });
+                    hosts[alias] = url.TrimEnd('/');
+                    var mhNode = new JsonObject();
+                    foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
+                    UpdateConfigOnDisk(new JsonObject { ["mesh_hosts"] = mhNode });
+                    return (true, new { ok = true, alias, url = hosts[alias], hosts });
+                }
+                if (action == "remove_host")
+                {
+                    string alias = (GetString(args, "alias") ?? "").Trim().ToLowerInvariant();
+                    bool removed = hosts.Remove(alias);
+                    var mhNode = new JsonObject();
+                    foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
+                    UpdateConfigOnDisk(new JsonObject { ["mesh_hosts"] = mhNode });
+                    return (true, new { ok = true, alias, removed, hosts });
+                }
+                if (action == "probe_status")
+                {
+                    string filter = (GetString(args, "alias") ?? "").Trim().ToLowerInvariant();
+                    var results = new Dictionary<string, object>();
+                    string tokPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "antigravity-mesh", "token");
+                    string meshTok = File.Exists(tokPath) ? (await File.ReadAllTextAsync(tokPath).ConfigureAwait(false)).Trim() : "";
+                    foreach (var kv in hosts)
+                    {
+                        if (!string.IsNullOrEmpty(filter) && !kv.Key.Equals(filter, StringComparison.OrdinalIgnoreCase)) continue;
+                        try
+                        {
+                            string ep = kv.Value.TrimEnd('/') + (kv.Key == "bookcast" ? "/api/status" : "/v1/status");
+                            using var req = new HttpRequestMessage(HttpMethod.Get, ep);
+                            if (!string.IsNullOrEmpty(meshTok))
+                                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {meshTok}");
+                            using var resp = await MeshHttp.SendAsync(req).ConfigureAwait(false);
+                            string txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            JsonNode? parsed = null;
+                            try { parsed = RedactNode(JsonNode.Parse(txt)); } catch { }
+                            results[kv.Key] = new { ok = resp.IsSuccessStatusCode, status_code = (int)resp.StatusCode, summary = parsed };
+                        }
+                        catch (Exception ex)
+                        {
+                            results[kv.Key] = new { ok = false, error = ex.Message };
+                        }
+                    }
+                    return (true, new { ok = true, results });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            case "pixel_config":
+            {
+                string action = (GetString(args, "action") ?? "get").ToLowerInvariant();
+                if (action == "get")
+                    return (true, new { ok = true, path = PixelEngine.ResolvePrimaryConfigPath(), config = BuildRedactedConfigNode() });
+
+                if (action == "set")
+                {
+                    if (args["updates"] is not JsonObject updates || updates.Count == 0)
+                        return (false, new { ok = false, error = "updates object is required" });
+                    var (applied, rejected) = UpdateConfigOnDisk(updates);
+                    return (true, new
+                    {
+                        ok = true,
+                        path = PixelEngine.ResolvePrimaryConfigPath(),
+                        applied = RedactNode(applied),
+                        rejected,
+                        config = BuildRedactedConfigNode()
+                    });
+                }
+                return (false, new { ok = false, error = $"invalid_action: {action}" });
+            }
+
+            default:
+                return (false, new { ok = false, error = $"unknown_tool: {name}" });
+        }
+    }
+
+    private (JsonObject Applied, List<string> Rejected) UpdateConfigOnDisk(JsonObject updates)
+    {
+        string path = PixelEngine.ResolvePrimaryConfigPath();
+        JsonObject root = LoadRawConfigObject(path);
+        var applied = new JsonObject();
+        var rejected = new List<string>();
+
+        foreach (var kv in updates)
+        {
+            if (!AllowedConfigKeys.Contains(kv.Key))
+            {
+                rejected.Add(kv.Key);
+                continue;
+            }
+            var cloned = kv.Value?.DeepClone();
+            root[kv.Key] = cloned;
+            applied[kv.Key] = cloned?.DeepClone();
+            if (kv.Key == "device_serial") root["usb_serial"] = cloned?.DeepClone();
+            else if (kv.Key == "usb_serial") root["device_serial"] = cloned?.DeepClone();
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, root.ToJsonString(PrettyJson) + "\n", Utf8NoBom);
+        File.Move(tmp, path, overwrite: true);
+        _engine.LoadConfig();
+        return (applied, rejected);
+    }
+
+    private JsonObject LoadRawConfigObject(string path)
+    {
+        try
+        {
+            if (File.Exists(path) && JsonNode.Parse(File.ReadAllText(path)) is JsonObject o)
+                return o;
+        }
+        catch { }
+        return JsonSerializer.SerializeToNode(_engine.Config)?.AsObject() ?? new JsonObject();
+    }
+
+    private JsonNode BuildRedactedConfigNode()
+    {
+        string path = PixelEngine.ResolvePrimaryConfigPath();
+        var raw = LoadRawConfigObject(path);
+        return RedactNode(raw) ?? new JsonObject();
+    }
+
+    private static JsonNode? RedactNode(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            var copy = new JsonObject();
+            foreach (var kv in obj)
+            {
+                string kl = kv.Key.ToLowerInvariant();
+                if (SecretMarkers.Any(m => kl.Contains(m, StringComparison.Ordinal)))
+                {
+                    bool hasVal = kv.Value != null && !string.IsNullOrEmpty(kv.Value.ToString());
+                    copy[kv.Key] = hasVal ? "***REDACTED***" : "";
+                }
+                else
+                {
+                    copy[kv.Key] = RedactNode(kv.Value);
+                }
+            }
+            return copy;
+        }
+        if (node is JsonArray arr)
+        {
+            var copy = new JsonArray();
+            foreach (var item in arr) copy.Add(RedactNode(item));
+            return copy;
+        }
+        return node?.DeepClone();
+    }
+
+    // -------------------------------------------------------------------------
+    // Resources, Prompts, Manifest & OpenAPI 3.1
+    // -------------------------------------------------------------------------
+
+    private async Task<JsonObject?> ReadResourceAsync(string uri)
+    {
+        object? data = uri switch
+        {
+            "pixel://status" => await BuildStatusSnapshotAsync(refresh: false, includeNotifications: false).ConfigureAwait(false),
+            "pixel://sessions" => new
+            {
+                ok = true,
+                active_mirror = _engine.ActiveMirrorMode?.CliName(),
+                video_codec = _engine.Prefs.VideoCodec,
+                beam_audio = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false)
+            },
+            "pixel://devices" => await BuildDevicesResourceAsync().ConfigureAwait(false),
+            "pixel://config" => new { ok = true, path = PixelEngine.ResolvePrimaryConfigPath(), config = BuildRedactedConfigNode() },
+            _ => null
+        };
+        if (data == null) return null;
+        string txt = JsonSerializer.Serialize(data, PrettyJson);
+        return new JsonObject
+        {
+            ["contents"] = new JsonArray
+            {
+                new JsonObject { ["uri"] = uri, ["mimeType"] = "application/json", ["text"] = txt }
+            }
+        };
+    }
+
+    private async Task<object> BuildDevicesResourceAsync()
+    {
+        var (devs, stale, pref) = await _engine.ListAdbDevicesDetailedAsync().ConfigureAwait(false);
+        return new { ok = true, devices = devs, stale_offline = stale, preferred = pref };
+    }
+
+    private static JsonArray BuildToolsList()
+    {
+        var arr = new JsonArray();
+        void Add(string name, string title, string desc, JsonObject props, string[]? req = null, bool ro = false, bool idem = true, bool openWorld = false)
+        {
+            var schema = new JsonObject { ["type"] = "object", ["properties"] = props };
+            if (req is { Length: > 0 })
+            {
+                var rArr = new JsonArray();
+                foreach (var r in req) rArr.Add(r);
+                schema["required"] = rArr;
+            }
+            arr.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["title"] = title,
+                ["description"] = desc,
+                ["inputSchema"] = schema,
+                ["annotations"] = new JsonObject
+                {
+                    ["title"] = title,
+                    ["readOnlyHint"] = ro,
+                    ["destructiveHint"] = false,
+                    ["idempotentHint"] = idem,
+                    ["openWorldHint"] = openWorld
+                }
+            });
+        }
+
+        Add("pixel_status", "Get Live Pixel Device & Session Status",
+            "Read unified Android/Pixel ADB state, battery, charging, thermal, screen/lock, foreground app, IP/Tailscale IP, sessions, and guardrails.",
+            new JsonObject
+            {
+                ["refresh"] = new JsonObject { ["type"] = "boolean" },
+                ["include_notifications"] = new JsonObject { ["type"] = "boolean" }
+            }, ro: true, idem: true);
+
+        Add("pixel_sessions", "Manage Mirror, Flex Display, Webcam & Audio Bridge Sessions",
+            "Start, stop, toggle, or inspect scrcpy mirror/screen_off_mirror/flex_display/webcam and Beam audio_bridge sessions.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("status", "start", "stop", "toggle") },
+                ["session"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("mirror", "screen_off_mirror", "flex_display", "webcam", "audio_bridge") },
+                ["codec"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("av1", "h265", "h264") },
+                ["bitrate"] = new JsonObject { ["type"] = "string" },
+                ["resolution"] = new JsonObject { ["type"] = "string" },
+                ["max_fps"] = new JsonObject { ["type"] = "integer" },
+                ["include_audio"] = new JsonObject { ["type"] = "boolean" }
+            }, new[] { "action" }, ro: false, idem: false);
+
+        Add("pixel_adb_connection", "Manage ADB USB & Wireless Connections",
+            "List ADB devices, connect wireless, switch USB, run auto-reconnect discovery, or pin device_serial.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list_devices", "connect_wireless", "switch_usb", "reconnect", "pin_serial") },
+                ["host"] = new JsonObject { ["type"] = "string" },
+                ["port"] = new JsonObject { ["type"] = "integer" },
+                ["serial"] = new JsonObject { ["type"] = "string" }
+            }, new[] { "action" }, ro: false, idem: true);
+
+        Add("pixel_notifications", "Read, Post & Dismiss Android Notifications",
+            "List active notifications, post a local notification, or dismiss/snooze by key.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "post", "dismiss") },
+                ["limit"] = new JsonObject { ["type"] = "integer" },
+                ["package"] = new JsonObject { ["type"] = "string" },
+                ["title"] = new JsonObject { ["type"] = "string" },
+                ["text"] = new JsonObject { ["type"] = "string" },
+                ["tag"] = new JsonObject { ["type"] = "string" },
+                ["key"] = new JsonObject { ["type"] = "string" }
+            }, new[] { "action" }, ro: false, idem: false);
+
+        Add("pixel_clipboard", "Read or Write Android Clipboard",
+            "Get or set the Android device clipboard via 3-tier bridge (Tasker -> Termux SSH -> Portal).",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
+                ["text"] = new JsonObject { ["type"] = "string" }
+            }, new[] { "action" }, ro: false, idem: true);
+
+        Add("pixel_apps", "Inspect, Launch, Stop Apps & Open URLs",
+            "List installed packages, check foreground app, launch package, force-stop package, or open http/https URL.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list_installed", "foreground", "launch", "force_stop", "open_url") },
+                ["package"] = new JsonObject { ["type"] = "string" },
+                ["url"] = new JsonObject { ["type"] = "string" },
+                ["filter"] = new JsonObject { ["type"] = "string" },
+                ["third_party_only"] = new JsonObject { ["type"] = "boolean" }
+            }, new[] { "action" }, ro: false, idem: false);
+
+        Add("pixel_input", "Inject Touch, Swipe, Text & Keyevent Input",
+            "Inject tap, swipe, text, or keyevent via ADB (gated by agent_allow_input in config).",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("tap", "swipe", "text", "keyevent") },
+                ["x"] = new JsonObject { ["type"] = "integer" },
+                ["y"] = new JsonObject { ["type"] = "integer" },
+                ["x2"] = new JsonObject { ["type"] = "integer" },
+                ["y2"] = new JsonObject { ["type"] = "integer" },
+                ["duration_ms"] = new JsonObject { ["type"] = "integer" },
+                ["text"] = new JsonObject { ["type"] = "string" },
+                ["keycode"] = new JsonObject { ["type"] = "string" },
+                ["long_press"] = new JsonObject { ["type"] = "boolean" }
+            }, new[] { "action" }, ro: false, idem: false);
+
+        Add("pixel_capture", "Capture Device Screenshot or UI XML Hierarchy",
+            "Capture PNG screenshot via screencap or dump UI XML tree via uiautomator.",
+            new JsonObject
+            {
+                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("screenshot", "ui_xml") },
+                ["output_path"] = new JsonObject { ["type"] = "string" },
+                ["include_xml"] = new JsonObject { ["type"] = "boolean" }
+            }, new[] { "mode" }, ro: true, idem: true);
+
+        Add("pixel_files", "List, Push & Pull Files on /sdcard/",
+            "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "push", "pull") },
+                ["remote_path"] = new JsonObject { ["type"] = "string" },
+                ["local_path"] = new JsonObject { ["type"] = "string" }
+            }, new[] { "action" }, ro: false, idem: false);
+
+        Add("pixel_system", "Control Device System Toggles, Brightness, Power & Volume",
+            "Control Wi-Fi, Bluetooth, DND, brightness, stay_awake, wake, sleep, and volume streams.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("wifi", "bluetooth", "dnd", "brightness", "stay_awake", "wake", "sleep", "volume") },
+                ["enabled"] = new JsonObject { ["type"] = "boolean" },
+                ["value"] = new JsonObject { ["type"] = "integer" },
+                ["mode"] = new JsonObject { ["type"] = "string" },
+                ["stream"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("media", "ring", "alarm", "notification") }
+            }, new[] { "action" }, ro: false, idem: true);
+
+        Add("pixel_mesh_command", "Inspect & Configure Termux Mesh Hosts and Probe Status",
+            "List, set, or remove configured peer mesh endpoints and run non-destructive /v1/status health checks.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list_hosts", "set_host", "remove_host", "probe_status") },
+                ["alias"] = new JsonObject { ["type"] = "string" },
+                ["url"] = new JsonObject { ["type"] = "string" }
+            }, new[] { "action" }, ro: false, idem: true, openWorld: true);
+
+        Add("pixel_config", "Read or Update ~/.config/pixel/config.json Settings & Guardrails",
+            "Get configuration (tokens redacted) or update non-secret device endpoints and agent guardrails.",
+            new JsonObject
+            {
+                ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
+                ["updates"] = new JsonObject { ["type"] = "object" }
+            }, new[] { "action" }, ro: false, idem: true);
+
+        return arr;
+    }
+
+    private static JsonArray BuildResourcesList() => new()
+    {
+        new JsonObject { ["uri"] = "pixel://status", ["name"] = "Live Device Status", ["mimeType"] = "application/json" },
+        new JsonObject { ["uri"] = "pixel://sessions", ["name"] = "Active Sessions", ["mimeType"] = "application/json" },
+        new JsonObject { ["uri"] = "pixel://devices", ["name"] = "ADB Devices", ["mimeType"] = "application/json" },
+        new JsonObject { ["uri"] = "pixel://config", ["name"] = "Pixel Configuration (Redacted)", ["mimeType"] = "application/json" }
+    };
+
+    private static JsonArray BuildPromptsList() => new()
+    {
+        new JsonObject
+        {
+            ["name"] = "start-flex-workspace",
+            ["description"] = "Verify ADB, start scrcpy Flex Display, and optionally enable Beam audio.",
+            ["arguments"] = new JsonArray
+            {
+                new JsonObject { ["name"] = "codec", ["required"] = false },
+                new JsonObject { ["name"] = "resolution", ["required"] = false },
+                new JsonObject { ["name"] = "enable_audio", ["required"] = false }
+            }
+        },
+        new JsonObject
+        {
+            ["name"] = "diagnose-adb-and-scrcpy",
+            ["description"] = "Diagnose offline or flaky ADB/scrcpy across USB, LAN mDNS, and Tailscale.",
+            ["arguments"] = new JsonArray()
+        },
+        new JsonObject
+        {
+            ["name"] = "capture-and-triage-phone",
+            ["description"] = "Read notifications, foreground app, and optional screenshot/UI tree to triage items.",
+            ["arguments"] = new JsonArray { new JsonObject { ["name"] = "include_screenshot", ["required"] = false } }
+        }
+    };
+
+    private static JsonObject? GetPrompt(string name, JsonObject args)
+    {
+        string? text = name switch
+        {
+            "start-flex-workspace" =>
+                $"1. Call pixel_status(refresh=true); if offline, call pixel_adb_connection(action='reconnect').\n" +
+                $"2. Start Flex Display via pixel_sessions(action='start', session='flex_display', codec='{GetString(args, "codec") ?? "av1"}', resolution='{GetString(args, "resolution") ?? "1280x960/240"}').\n" +
+                $"3. Optional audio: pixel_sessions(action='start', session='audio_bridge').",
+            "diagnose-adb-and-scrcpy" =>
+                "1. Call pixel_adb_connection(action='list_devices') and read pixel://config.\n" +
+                "2. Call pixel_adb_connection(action='reconnect') if offline.\n" +
+                "3. Call pixel_status(refresh=true) and summarize concrete remediation steps.",
+            "capture-and-triage-phone" =>
+                "1. Call pixel_status(refresh=true, include_notifications=true) and pixel_apps(action='foreground').\n" +
+                "2. Optionally capture pixel_capture(mode='screenshot') or pixel_capture(mode='ui_xml').\n" +
+                "3. Summarize active notifications and propose next steps.",
+            _ => null
+        };
+        if (text == null) return null;
+        return new JsonObject
+        {
+            ["description"] = $"Pixel workflow: {name}",
+            ["messages"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonObject { ["type"] = "text", ["text"] = text }
+                }
+            }
+        };
+    }
+
+    private object BuildAgentManifest()
+    {
+        var cfg = _engine.Config;
+        string baseUrl = $"http://127.0.0.1:{Port}";
+        return new
+        {
+            schema_version = "1.0",
+            name = ServerName,
+            title = ServerTitle,
+            version = ServerVersion,
+            mcp = new
+            {
+                transport = "streamable-http",
+                endpoint = $"{baseUrl}/mcp",
+                protocol_versions = SupportedProtocols.OrderBy(x => x).ToArray(),
+                tools_count = 12,
+                resources_count = 4,
+                prompts_count = 3
+            },
+            rest = new
+            {
+                base_url = $"{baseUrl}/api/v1",
+                openapi = $"{baseUrl}/openapi.json",
+                events_sse = $"{baseUrl}/api/v1/events"
+            },
+            security = new
+            {
+                loopback_only_default = true,
+                browser_origin_blocked = true,
+                bearer_auth_configured = !string.IsNullOrEmpty(ConfiguredToken(_engine)),
+                agent_mcp_enabled = cfg.AgentMcpEnabled,
+                agent_allow_input = cfg.AgentAllowInput,
+                agent_allow_shell = cfg.AgentAllowShell,
+                agent_allow_file_transfer = cfg.AgentAllowFileTransfer
+            }
+        };
+    }
+
+    private object BuildOpenApiSchema()
+    {
+        string baseUrl = $"http://127.0.0.1:{Port}";
+        return new
+        {
+            openapi = "3.1.0",
+            info = new { title = ServerTitle, version = ServerVersion },
+            servers = new[] { new { url = baseUrl } },
+            paths = new Dictionary<string, object>
+            {
+                ["/.well-known/agent.json"] = new { get = new { summary = "Agent discovery manifest" } },
+                ["/openapi.json"] = new { get = new { summary = "OpenAPI 3.1 schema" } },
+                ["/mcp"] = new { post = new { summary = "Streamable HTTP MCP JSON-RPC 2.0" } },
+                ["/api/v1/status"] = new { get = new { summary = "Unified live status" } },
+                ["/api/v1/sessions"] = new { get = new { summary = "Active sessions" }, post = new { summary = "Control mirror/Flex/Webcam/audio sessions" } },
+                ["/api/v1/devices"] = new { get = new { summary = "ADB devices" } },
+                ["/api/v1/config"] = new { get = new { summary = "Redacted config" }, post = new { summary = "Update config & guardrails" } },
+                ["/api/v1/events"] = new { get = new { summary = "Live SSE status stream" } },
+                ["/api/v1/adb"] = new { post = new { summary = "Manage ADB connection" } },
+                ["/api/v1/notifications"] = new { post = new { summary = "List/post/dismiss notifications" } },
+                ["/api/v1/clipboard"] = new { post = new { summary = "Get/set clipboard" } },
+                ["/api/v1/apps"] = new { post = new { summary = "List/launch/stop apps & open URLs" } },
+                ["/api/v1/input"] = new { post = new { summary = "Inject tap/swipe/text/keyevent (guarded)" } },
+                ["/api/v1/capture"] = new { post = new { summary = "Capture screenshot or UI XML" } },
+                ["/api/v1/files"] = new { post = new { summary = "Safe /sdcard/ file operations" } },
+                ["/api/v1/system"] = new { post = new { summary = "Device toggles, brightness, power, volume" } },
+                ["/api/v1/mesh"] = new { post = new { summary = "Mesh host config & status probe" } }
+            }
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Stdio MCP Runner (`PixelWin.exe --mcp`) & Config Generator
+    // -------------------------------------------------------------------------
+
+    public static string FormatMcpClientConfig(string client = "http")
+    {
+        int port = int.TryParse(Environment.GetEnvironmentVariable("PIXEL_MCP_PORT"), out int ep) ? ep : DefaultPort;
+        string url = $"http://127.0.0.1:{port}/mcp";
+        string exe = Environment.ProcessPath ?? "PixelWin.exe";
+        string c = client.Trim().ToLowerInvariant();
+        object obj = c switch
+        {
+            "vscode" => new { servers = new { pixel = new { type = "http", url } } },
+            "stdio" or "claude" => new { mcpServers = new { pixel = new { command = exe, args = new[] { "--mcp" } } } },
+            _ => new { mcpServers = new { pixel = new { url } } }
+        };
+        return JsonSerializer.Serialize(obj, PrettyJson);
+    }
+
+    public static int RunStdioMcp()
+    {
+        using var engine = new PixelEngine();
+        using var standalone = new PixelAgentServer(vm: null, engine: engine);
+        int port = ResolveConfiguredPort(engine);
+        string baseUrl = (Environment.GetEnvironmentVariable("PIXEL_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
+        string tok = ConfiguredToken(engine);
+
+        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+        using var reader = new StreamReader(Console.OpenStandardInput(), Utf8NoBom);
+        using var writer = new StreamWriter(Console.OpenStandardOutput(), Utf8NoBom) { AutoFlush = true };
+        bool noProxy = string.Equals(Environment.GetEnvironmentVariable("PIXEL_NO_PROXY"), "1", StringComparison.Ordinal);
+        DateTime nextProxyRetryUtc = DateTime.MinValue;
+
+        string? line;
+        while ((line = reader.ReadLine()) != null)
+        {
+            line = line.Trim();
+            if (string.IsNullOrEmpty(line)) continue;
+
+            // 1. Try proxying to running PixelWin tray embedded HTTP MCP
+            bool proxied = false;
+            if (!noProxy && DateTime.UtcNow >= nextProxyRetryUtc)
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+                    {
+                        Content = new StringContent(line, Utf8NoBom, "application/json")
+                    };
+                    if (!string.IsNullOrEmpty(tok))
+                        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {tok}");
+                    using var resp = http.Send(req);
+                    if ((int)resp.StatusCode == 202)
+                    {
+                        proxied = true;
+                    }
+                    else if (resp.IsSuccessStatusCode || (int)resp.StatusCode is 400 or 401 or 403 or 503)
+                    {
+                        string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
+                        if (!string.IsNullOrEmpty(body)) writer.WriteLine(body);
+                        proxied = true;
+                    }
+                }
+                catch
+                {
+                    nextProxyRetryUtc = DateTime.UtcNow.AddSeconds(2);
+                }
+            }
+
+            if (proxied) continue;
+
+            // 2. Standalone fallback via PixelEngine directly
+            try
+            {
+                if (JsonNode.Parse(line) is not JsonObject rpcReq)
+                {
+                    writer.WriteLine(JsonRpcError(null, -32600, "Invalid JSON-RPC request").ToJsonString(CompactJson));
+                    continue;
+                }
+                var respNode = standalone.ProcessJsonRpcAsync(rpcReq).GetAwaiter().GetResult();
+                if (respNode != null)
+                    writer.WriteLine(respNode.ToJsonString(CompactJson));
+            }
+            catch (Exception ex)
+            {
+                writer.WriteLine(JsonRpcError(null, -32700, ex.Message).ToJsonString(CompactJson));
+            }
+        }
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // HTTP Framing & Parsing Helpers
+    // -------------------------------------------------------------------------
+
+    private static async Task<(string Method, string Path, Dictionary<string, string> Headers, byte[] Body)?> ReadHttpRequestAsync(
+        NetworkStream stream, CancellationToken ct)
+    {
+        var raw = new MemoryStream();
+        var buf = new byte[4096];
+        int headerEnd = -1;
+        while (raw.Length < 65536)
+        {
+            int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
+            if (n <= 0) return null;
+            raw.Write(buf, 0, n);
+            var arr = raw.ToArray();
+            headerEnd = FindHeaderEnd(arr);
+            if (headerEnd >= 0) break;
+        }
+        if (headerEnd < 0) return null;
+
+        byte[] all = raw.ToArray();
+        string headerBlock = Encoding.ASCII.GetString(all, 0, headerEnd);
+        string[] lines = headerBlock.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length == 0) return null;
+        string[] reqLine = lines[0].Split(' ', 3);
+        if (reqLine.Length < 2) return null;
+        string method = reqLine[0].ToUpperInvariant();
+        string path = reqLine[1];
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int col = lines[i].IndexOf(':');
+            if (col > 0)
+                headers[lines[i][..col].Trim().ToLowerInvariant()] = lines[i][(col + 1)..].Trim();
+        }
+
+        int contentLen = headers.TryGetValue("content-length", out string? clStr) && int.TryParse(clStr, out int cl) ? cl : 0;
+        if (contentLen < 0 || contentLen > 2_097_152) return null;
+
+        int bodyStart = headerEnd + 4;
+        var bodyMs = new MemoryStream(contentLen);
+        if (all.Length > bodyStart)
+            bodyMs.Write(all, bodyStart, Math.Min(contentLen, all.Length - bodyStart));
+
+        while (bodyMs.Length < contentLen)
+        {
+            int need = (int)Math.Min(buf.Length, contentLen - bodyMs.Length);
+            int n = await stream.ReadAsync(buf.AsMemory(0, need), ct).ConfigureAwait(false);
+            if (n <= 0) break;
+            bodyMs.Write(buf, 0, n);
+        }
+
+        return (method, path, headers, bodyMs.ToArray());
+    }
+
+    private static int FindHeaderEnd(byte[] data)
+    {
+        for (int i = 0; i <= data.Length - 4; i++)
+        {
+            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
+                return i;
+        }
+        return -1;
+    }
+
+    private static Task WriteJsonAsync(NetworkStream stream, int code, object obj, Dictionary<string, string>? extra, bool headOnly, CancellationToken ct)
+    {
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(obj, CompactJson);
+        return WriteHttpResponseAsync(stream, code, "application/json; charset=utf-8", headOnly ? Array.Empty<byte>() : bytes, extra, ct, contentLengthOverride: bytes.Length);
+    }
+
+    private static async Task WriteHttpResponseAsync(
+        NetworkStream stream, int statusCode, string contentType, byte[] body,
+        Dictionary<string, string>? extraHeaders, CancellationToken ct, int? contentLengthOverride = null)
+    {
+        string reason = statusCode switch
+        {
+            200 => "OK", 202 => "Accepted", 204 => "No Content",
+            400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+            404 => "Not Found", 405 => "Method Not Allowed", 413 => "Payload Too Large",
+            503 => "Service Unavailable", _ => "OK"
+        };
+        var sb = new StringBuilder();
+        sb.Append($"HTTP/1.1 {statusCode} {reason}\r\n");
+        if (!string.IsNullOrEmpty(contentType))
+            sb.Append($"Content-Type: {contentType}\r\n");
+        sb.Append($"Content-Length: {contentLengthOverride ?? body.Length}\r\n");
+        sb.Append("Cache-Control: no-store\r\n");
+        sb.Append("Connection: close\r\n");
+        if (extraHeaders != null)
+        {
+            foreach (var kv in extraHeaders)
+                sb.Append($"{kv.Key}: {kv.Value}\r\n");
+        }
+        sb.Append("\r\n");
+        byte[] hdrBytes = Encoding.ASCII.GetBytes(sb.ToString());
+        await stream.WriteAsync(hdrBytes, ct).ConfigureAwait(false);
+        if (body.Length > 0)
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static bool IsValidSdcardPath(string path, out string reason)
+    {
+        reason = "";
+        if (string.IsNullOrWhiteSpace(path)) { reason = "empty path"; return false; }
+        bool okRoot = path == "/sdcard" || path.StartsWith("/sdcard/", StringComparison.Ordinal)
+                   || path == "/storage/emulated/0" || path.StartsWith("/storage/emulated/0/", StringComparison.Ordinal);
+        if (!okRoot) { reason = "must stay under /sdcard/ or /storage/emulated/0/"; return false; }
+        if (path.Split('/').Contains("..") || path.IndexOfAny(new[] { ';', '|', '`', '$', '\n', '\r', '\0' }) >= 0)
+        {
+            reason = "forbidden path traversal or shell characters";
+            return false;
+        }
+        return true;
+    }
+
+    private static string ParseForegroundApp(string raw)
+    {
+        foreach (string pat in new[]
+        {
+            @"mResumedActivity:.*?\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$-]+)",
+            @"topResumedActivity=.*?\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$-]+)",
+            @"mCurrentFocus=Window\{[^\}]*\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$-]+)"
+        })
+        {
+            var m = Regex.Match(raw, pat);
+            if (m.Success) return m.Groups[1].Value;
+        }
+        return "";
+    }
+
+    private static (int, string, byte[], Dictionary<string, string>?) JsonResp(int code, object obj) =>
+        (code, "application/json; charset=utf-8", JsonSerializer.SerializeToUtf8Bytes(obj, CompactJson), null);
+
+    private static JsonObject JsonRpcResult(JsonNode? id, JsonNode result) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id,
+        ["result"] = result
+    };
+
+    private static JsonObject JsonRpcError(JsonNode? id, int code, string message) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id,
+        ["error"] = new JsonObject { ["code"] = code, ["message"] = message }
+    };
+
+    private static string? GetString(JsonObject o, string key) =>
+        o.TryGetPropertyValue(key, out var n) && n != null ? n.GetValue<string>() : null;
+
+    private static int? GetInt(JsonObject o, string key)
+    {
+        if (!o.TryGetPropertyValue(key, out var n) || n == null) return null;
+        if (n is JsonValue v)
+        {
+            if (v.TryGetValue<int>(out int iv)) return iv;
+            if (v.TryGetValue<double>(out double dv)) return (int)Math.Round(dv);
+            if (v.TryGetValue<string>(out var sv) && int.TryParse(sv, out int piv)) return piv;
+        }
+        return null;
+    }
+
+    private static bool GetBool(JsonObject o, string key, bool def) => GetNullableBool(o, key) ?? def;
+
+    private static bool? GetNullableBool(JsonObject o, string key)
+    {
+        if (!o.TryGetPropertyValue(key, out var n) || n == null) return null;
+        if (n is JsonValue v)
+        {
+            if (v.TryGetValue<bool>(out bool bv)) return bv;
+            if (v.TryGetValue<string>(out var sv) && bool.TryParse(sv, out bool pbv)) return pbv;
+        }
+        return null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _cts?.Cancel(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        try { _cts?.Dispose(); } catch { }
+    }
+}

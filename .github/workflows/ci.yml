@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Windows WPF Build + MCP Self-Test + Cross-OS Parity + PII Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build Windows PixelWin (Release, WPF XAML→BAML)
+        run: dotnet build windows/PixelWin/PixelWin.csproj -c Release -p:EnableWindowsTargeting=true
+
+      - name: Validate shell, Python, plist & JSON files
+        run: |
+          bash -n macos/update.sh
+          bash -n macos/install-autoupdate.sh
+          bash -n macos/PixelApp/build.sh
+          bash -n macos/raycast/pixel-hud.sh
+          bash -n android/termux/update.sh
+          bash -n android/termux/install-autoupdate.sh
+          bash -n android/termux/boot/start-sshd.sh
+          bash -n "android/termux/shortcuts/07 Mesh Status"
+          bash -n "android/termux/shortcuts/08 Ask Primary Host (AGY)"
+          bash -n "android/termux/shortcuts/09 Ask Secondary Host (AGY)"
+          bash -n "android/termux/shortcuts/10 Update All Devices"
+          bash -n "android/termux/shortcuts/tasks/01 BookCast (Primary)"
+          bash -n "android/termux/shortcuts/tasks/06 Apollo Web (Secondary)"
+          bash -n android/termux/tasker/ask-primary.sh
+          bash -n android/termux/tasker/ask-secondary.sh
+          bash -n android/termux/tasker/update-mesh.sh
+          bash -n android/setup/finish_pixel_install.sh
+          bash -n android/setup/linux-setup.sh
+          bash -n android/setup/legacy-sovereign-unlock/install_daemon.sh
+          python3 -m py_compile mcp/pixel_mcp.py
+          python3 -m py_compile android/termux/bin/mesh
+          python3 -m py_compile android/setup/ai-voice-bridge/voice_bridge.py
+          python3 -m py_compile android/setup/legacy-sovereign-unlock/unlock_daemon.py
+          python3 -m json.tool config/config.example.json >/dev/null
+          python3 -c '
+          import plistlib
+          for p in ("macos/PixelApp/Info.plist", "macos/launchagents/us.thisness.pixelapp.plist", "macos/launchagents/us.thisness.pixel-updater.plist"):
+              with open(p, "rb") as f:
+                  plistlib.load(f)
+          print("All plists valid XML")
+          '
+
+      - name: Run Python MCP Server Isolated Self-Test
+        run: python3 mcp/pixel_mcp.py --self-test
+
+      - name: Assert 1:1 macOS <-> Windows CLI & JSON schema parity
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          cs_ipc = Path("windows/PixelWin/Services/PixelIpcServer.cs").read_text(encoding="utf-8")
+          sw_ipc = Path("macos/PixelApp/Sources/PixelIpcServer.swift").read_text(encoding="utf-8")
+          cs_mod = Path("windows/PixelWin/Models/PixelModels.cs").read_text(encoding="utf-8")
+          sw_eng = Path("macos/PixelApp/Sources/PixelEngine.swift").read_text(encoding="utf-8")
+
+          # 1. CLI command tokens
+          cs_cmds = set(re.findall(r'"([a-z0-9-]+)"', re.search(r'CliCommands\s*=\s*new[^{]+\{([^}]+)\}', cs_ipc, re.S).group(1)))
+          sw_cmds = set(re.findall(r'"([a-z0-9-]+)"', re.search(r'cliCommands:\s*Set<String>\s*=\s*\[([^\]]+)\]', sw_ipc, re.S).group(1)))
+          assert cs_cmds == sw_cmds, f"CLI mismatch: win-only={cs_cmds - sw_cmds}, mac-only={sw_cmds - cs_cmds}"
+
+          # 2. status --json keys
+          cs_status = set(re.findall(r'^\s*([a-z0-9_]+)\s*=', re.search(r'var payload = new\s*\{([^}]+)\};', cs_ipc, re.S).group(1), re.M))
+          sw_status = set(re.findall(r'"([a-z0-9_]+)"\s*:', re.search(r'let payload:\s*\[String:\s*Any\]\s*=\s*\[([^\]]+)\]', sw_ipc, re.S).group(1)))
+          assert cs_status == sw_status, f"status --json mismatch: win-only={cs_status - sw_status}, mac-only={sw_status - cs_status}"
+
+          # 3. notifications --json keys
+          cs_notif_block = cs_mod.split("public sealed class PixelNotificationItem", 1)[1].split("public sealed class PixelTelemetry", 1)[0]
+          cs_notif = set(re.findall(r'\[JsonPropertyName\("([^"]+)"\)\]', cs_notif_block))
+          sw_notif_block = sw_eng.split("struct PixelNotificationItem", 1)[1].split("struct PixelTelemetry", 1)[0]
+          sw_notif = set(re.findall(r'\b([a-z]+)\b', re.search(r'case\s+([^\n]+)', sw_notif_block).group(1)))
+          assert cs_notif == sw_notif, f"notifications --json mismatch: win-only={cs_notif - sw_notif}, mac-only={sw_notif - cs_notif}"
+
+          print(f"Parity OK: {len(cs_cmds)} CLI tokens, {len(cs_status)} status keys, {len(cs_notif)} notification keys")
+          PY
+
+      - name: Zero-PII & Hardcoded Path Hygiene Check
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          home_rx = re.compile(r"(?i)(?:C:\\Users\\|C:/Users/|/Users/(?!example/)[a-z0-9._-]+/)")
+          tailnet_rx = re.compile(r"(?i)[a-z0-9-]+\.(?!tailnet\.ts\.net|your-tailnet\.ts\.net)[a-z0-9-]+\.ts\.net")
+          cgnat_rx = re.compile(r"\b100\.(?!64\.0\.)(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
+          email_rx = re.compile(r"(?i)[a-z0-9._%+-]+@(?:gmail\.com|icloud\.com|fastmail\.com|proton\.me)")
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          leaks = []
+          for rel in files:
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except Exception:
+                  continue
+              for i, line in enumerate(txt.splitlines(), 1):
+                  if home_rx.search(line) or tailnet_rx.search(line) or cgnat_rx.search(line) or email_rx.search(line):
+                      if rel == ".github/workflows/ci.yml":
+                          continue
+                      leaks.append(f"{rel}:{i}: {line.strip()[:120]}")
+          if leaks:
+              print("PII/hardcoded-path leaks detected:", file=sys.stderr)
+              for l in leaks:
+                  print("  " + l, file=sys.stderr)
+              sys.exit(1)
+          print(f"PII hygiene check passed across {len(files)} tracked files.")
+          PY
+
+  macos-build:
+    name: macOS Swift Build (Tags & Manual Dispatch)
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile macOS Pixel.app (staged verification)
+        run: |
+          chmod +x macos/PixelApp/build.sh
+          macos/PixelApp/build.sh --stage-only

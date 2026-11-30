@@ -1,0 +1,281 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""Config-driven Termux Peer Mesh CLI for Android companion devices.
+
+Reads peer URLs from ~/.config/pixel-mesh/config.env (or ~/.config/pixel/config.json
+`mesh_hosts`, or environment variables). Never hardcodes personal hostnames or IPs.
+"""
+import concurrent.futures
+import json
+import os
+import ssl
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ENV_FILE = Path(os.environ.get("PIXEL_MESH_ENV", str(Path.home() / ".config" / "pixel-mesh" / "config.env")))
+CFG_FILE = Path(os.environ.get("PIXEL_CONFIG_PATH", str(Path.home() / ".config" / "pixel" / "config.json")))
+
+
+def load_env_file(path: Path) -> dict:
+    out = {}
+    if not path.exists():
+        return out
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k.startswith("export "):
+                k = k[7:].strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            v = os.path.expandvars(v)
+            out[k] = v
+    except Exception:
+        pass
+    return out
+
+
+def load_settings() -> dict:
+    env_vals = load_env_file(ENV_FILE)
+    cfg_hosts = {}
+    if CFG_FILE.exists():
+        try:
+            doc = json.loads(CFG_FILE.read_text(encoding="utf-8"))
+            if isinstance(doc.get("mesh_hosts"), dict):
+                cfg_hosts = {str(k).lower(): str(v) for k, v in doc["mesh_hosts"].items() if v}
+        except Exception:
+            pass
+
+    def get_val(env_key: str, cfg_key: str = "", default: str = "") -> str:
+        return (
+            os.environ.get(env_key)
+            or env_vals.get(env_key)
+            or (cfg_hosts.get(cfg_key) if cfg_key else "")
+            or default
+        ).strip()
+
+    primary_name = get_val("PIXEL_PRIMARY_NAME", default="primary")
+    secondary_name = get_val("PIXEL_SECONDARY_NAME", default="secondary")
+    device_name = get_val("PIXEL_DEVICE_NAME", default="phone")
+    primary_url = get_val("PIXEL_PRIMARY_URL", "primary")
+    secondary_url = get_val("PIXEL_SECONDARY_URL", "secondary")
+    bookcast_url = get_val("PIXEL_BOOKCAST_URL", "bookcast")
+    apollo_url = get_val("PIXEL_APOLLO_URL", "apollo")
+    tok_file = Path(get_val("PIXEL_MESH_TOKEN_FILE", default=str(Path.home() / ".config" / "antigravity-mesh" / "token")))
+
+    peers = {}
+    for k, v in cfg_hosts.items():
+        if k not in ("bookcast", "apollo") and v:
+            peers[k] = v
+    if primary_url:
+        for alias in ("primary", "mac", primary_name.lower()):
+            peers[alias] = primary_url
+    if secondary_url:
+        for alias in ("secondary", "win", "pc", secondary_name.lower()):
+            peers[alias] = secondary_url
+
+    return {
+        "device_name": device_name,
+        "primary_name": primary_name,
+        "secondary_name": secondary_name,
+        "primary_url": primary_url,
+        "secondary_url": secondary_url,
+        "bookcast_url": bookcast_url,
+        "apollo_url": apollo_url,
+        "token_file": tok_file,
+        "peers": peers,
+    }
+
+
+def call(url, path, token, payload=None, timeout=30, verify_tls=True):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    ctx = ssl.create_default_context() if verify_tls else ssl._create_unverified_context()
+    req = urllib.request.Request(url.rstrip("/") + path, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def run_update_node(role, cfg, tok, check_only=False):
+    if role == "phone":
+        label = cfg["device_name"]
+        script = Path(os.environ.get("PIXEL_REPO_DIR", str(Path.home() / "pixel"))) / "android" / "termux" / "update.sh"
+        if not script.exists():
+            return f"=== {label} ===\nMissing {script} (run install-autoupdate.sh first)"
+        cmd = [str(script)] + (["--check"] if check_only else [])
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = (res.stdout or res.stderr or f"exit {res.returncode}").strip()
+        return f"=== {label} ===\n{out}"
+    if role == "primary":
+        label = cfg["primary_name"]
+        url = cfg["primary_url"]
+        if not url:
+            return f"=== {label} ===\nNot configured (set PIXEL_PRIMARY_URL in {ENV_FILE})"
+        flag = " --check" if check_only else ""
+        remote = (
+            'S="$HOME/Projects/pixel/macos/update.sh"; '
+            '[ -x "$S" ] || S="$HOME/Developer/Pixel/macos/update.sh"; '
+            f'/bin/bash "$S"{flag}'
+        )
+        try:
+            res = call(url, "/v1/exec", tok, {"command": remote}, timeout=90)
+            out = (res.get("stdout") or res.get("stderr") or res.get("error") or json.dumps(res)).strip()
+            return f"=== {label} ===\n{out}"
+        except Exception as e:
+            return f"=== {label} ===\nERROR: {e}"
+    if role == "secondary":
+        label = cfg["secondary_name"]
+        url = cfg["secondary_url"]
+        if not url:
+            return f"=== {label} ===\nNot configured (set PIXEL_SECONDARY_URL in {ENV_FILE})"
+        flag = " -CheckOnly" if check_only else ""
+        remote = f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& (Join-Path $env:USERPROFILE 'Projects\\pixel\\windows\\update.ps1'){flag}\""
+        try:
+            res = call(url, "/v1/exec", tok, {"command": remote}, timeout=120)
+            out = (res.get("stdout") or res.get("stderr") or res.get("error") or json.dumps(res)).strip()
+            return f"=== {label} ===\n{out}"
+        except Exception as e:
+            return f"=== {label} ===\nERROR: {e}"
+    return f"=== {role} ===\nUnknown target"
+
+
+def usage():
+    sys.exit(
+        "Usage:\n"
+        "  mesh status                                     # Peer Mesh + BookCast + Apollo health\n"
+        "  mesh update [all|phone|primary|secondary] [--check]\n"
+        "                                                  # Trigger auto-update across devices in parallel\n"
+        "  mesh ask <primary|secondary|alias> <prompt>     # Run agent prompt on peer host\n"
+        "  mesh exec <primary|secondary|alias> <cmd>       # Run shell command on peer host\n"
+        "  mesh display <phone|desk|virtual|wake|status>   # Switch primary host display preset or wake\n"
+        "  mesh bookcast                                   # Open BookCast remote desktop PWA in Chrome\n"
+        "  mesh apollo                                     # Open Apollo Web UI in Chrome\n"
+        "\nConfigure host URLs in ~/.config/pixel-mesh/config.env (see config/pixel-mesh.env.example).\n"
+    )
+
+
+def main():
+    cfg = load_settings()
+    tok_file = cfg["token_file"]
+    if not tok_file.exists():
+        sys.exit(f"Missing {tok_file} (configure PIXEL_MESH_TOKEN_FILE or create your mesh token file)")
+    tok = tok_file.read_text(encoding="utf-8").strip()
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+
+    if cmd == "status":
+        named_targets = []
+        if cfg["primary_url"]:
+            named_targets.append((cfg["primary_name"], cfg["primary_url"]))
+        if cfg["secondary_url"]:
+            named_targets.append((cfg["secondary_name"], cfg["secondary_url"]))
+        if not named_targets:
+            print(f"No mesh hosts configured. Create {ENV_FILE} (see config/pixel-mesh.env.example).")
+        for name, url in named_targets:
+            try:
+                st = call(url, "/v1/status", tok, timeout=8)
+                summary = {k: st.get(k) for k in ("peer", "hostname", "os", "agy_version", "plugin_count", "uptime_seconds")}
+                print(f"=== {name} ===\n" + json.dumps(summary, indent=2))
+            except Exception as e:
+                print(f"=== {name} === ERROR: {e}")
+        if cfg["bookcast_url"]:
+            try:
+                bc = call(cfg["bookcast_url"], "/api/status", tok, timeout=6)
+                print(f"=== BookCast ({cfg['primary_name']}) ===\n" + json.dumps({
+                    "ok": bc.get("ok"),
+                    "activePreset": bc.get("activePreset"),
+                    "screenRecordingGranted": bc.get("screenRecordingGranted"),
+                    "accessibilityGranted": bc.get("accessibilityGranted"),
+                    "activeClients": bc.get("activeClients"),
+                }, indent=2))
+            except Exception as e:
+                print(f"=== BookCast ({cfg['primary_name']}) === ERROR: {e}")
+    elif cmd == "update":
+        check_only = "--check" in sys.argv[2:] or "--check-only" in sys.argv[2:]
+        pos = [a.lower() for a in sys.argv[2:] if not a.startswith("--")]
+        target = pos[0] if pos else "all"
+        target_map = {
+            "all": ["phone", "primary", "secondary"],
+            "phone": ["phone"],
+            "pixel": ["phone"],
+            cfg["device_name"].lower(): ["phone"],
+            "primary": ["primary"],
+            "mac": ["primary"],
+            cfg["primary_name"].lower(): ["primary"],
+            "secondary": ["secondary"],
+            "win": ["secondary"],
+            "pc": ["secondary"],
+            cfg["secondary_name"].lower(): ["secondary"],
+        }
+        roles = target_map.get(target)
+        if not roles:
+            usage()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(roles)) as pool:
+            futs = [pool.submit(run_update_node, r, cfg, tok, check_only) for r in roles]
+            for fut in futs:
+                print(fut.result())
+    elif cmd == "ask":
+        if len(sys.argv) < 4:
+            usage()
+        peer, prompt = sys.argv[2], " ".join(sys.argv[3:])
+        url = cfg["peers"].get(peer.lower()) or sys.exit(f"Unknown peer '{peer}'. Configure {ENV_FILE}.")
+        res = call(url, "/v1/agy", tok, {"prompt": prompt}, timeout=180)
+        parsed = res.get("parsed") or {}
+        print(parsed.get("response") or res.get("stdout") or res.get("error") or json.dumps(res))
+    elif cmd == "exec":
+        if len(sys.argv) < 4:
+            usage()
+        peer, c = sys.argv[2], " ".join(sys.argv[3:])
+        url = cfg["peers"].get(peer.lower()) or sys.exit(f"Unknown peer '{peer}'. Configure {ENV_FILE}.")
+        res = call(url, "/v1/exec", tok, {"command": c}, timeout=60)
+        sys.stdout.write(res.get("stdout") or res.get("stderr") or res.get("error") or "")
+    elif cmd == "display":
+        bookcast_url = cfg["bookcast_url"]
+        if not bookcast_url:
+            sys.exit(f"PIXEL_BOOKCAST_URL not configured in {ENV_FILE}")
+        sub = (sys.argv[2] if len(sys.argv) > 2 else "status").lower()
+        if sub in ("phone", "desk"):
+            res = call(bookcast_url, "/api/display-preset", tok, {"preset": sub}, timeout=10)
+            print(json.dumps(res, indent=2))
+        elif sub == "wake":
+            res = call(bookcast_url, "/api/wake", tok, {}, timeout=10)
+            print(json.dumps(res, indent=2))
+        elif sub == "virtual":
+            arg = (sys.argv[3].lower() if len(sys.argv) > 3 else "toggle")
+            res = call(bookcast_url, "/api/virtual-display", tok, {"action": arg}, timeout=10)
+            print(json.dumps(res, indent=2))
+        elif sub == "status":
+            res = call(bookcast_url, "/api/status", tok, timeout=8)
+            print(json.dumps({
+                "activePreset": res.get("activePreset"),
+                "displays": res.get("displays"),
+                "keepAwake": res.get("keepAwake"),
+            }, indent=2))
+        else:
+            usage()
+    elif cmd == "bookcast":
+        bookcast_url = cfg["bookcast_url"]
+        if not bookcast_url:
+            sys.exit(f"PIXEL_BOOKCAST_URL not configured in {ENV_FILE}")
+        url = f"{bookcast_url}/?token={tok}"
+        rc = subprocess.run(["termux-open-url", url]).returncode
+        if rc != 0:
+            print(f"Open in Chrome: {bookcast_url}")
+    elif cmd == "apollo":
+        apollo_url = cfg["apollo_url"]
+        if not apollo_url:
+            sys.exit(f"PIXEL_APOLLO_URL not configured in {ENV_FILE}")
+        subprocess.run(["termux-open-url", apollo_url])
+    else:
+        usage()
+
+
+if __name__ == "__main__":
+    main()

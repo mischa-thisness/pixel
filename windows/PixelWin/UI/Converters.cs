@@ -1,0 +1,97 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Data;
+using MediaBrush = System.Windows.Media.Brush;
+using MediaBrushes = System.Windows.Media.Brushes;
+
+namespace PixelWin.UI;
+
+public static class CornerProps
+{
+    public static readonly DependencyProperty RadiusProperty = DependencyProperty.RegisterAttached(
+        "Radius", typeof(CornerRadius), typeof(CornerProps), new PropertyMetadata(new CornerRadius(8)));
+
+    public static CornerRadius GetRadius(DependencyObject obj) => (CornerRadius)obj.GetValue(RadiusProperty);
+    public static void SetRadius(DependencyObject obj, CornerRadius value) => obj.SetValue(RadiusProperty, value);
+}
+
+public sealed class BoolToVisConverter : IValueConverter
+{
+    public bool Invert { get; set; }
+
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        bool flag = value is true;
+        if (Invert) flag = !flag;
+        return flag ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}
+
+public sealed class StringNonEmptyToVisConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value is string s && !string.IsNullOrWhiteSpace(s) ? Visibility.Visible : Visibility.Collapsed;
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}
+
+public sealed class BoolToBrushConverter : IValueConverter
+{
+    public MediaBrush TrueBrush { get; set; } = MediaBrushes.Cyan;
+    public MediaBrush FalseBrush { get; set; } = MediaBrushes.Transparent;
+
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value is true ? TrueBrush : FalseBrush;
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}
+
+public sealed class IntEqualsToVisConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (value is int v && parameter != null && int.TryParse(parameter.ToString(), out int target))
+            return v == target ? Visibility.Visible : Visibility.Collapsed;
+        return Visibility.Collapsed;
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}
+
+public sealed class IntEqualsToBrushConverter : IValueConverter
+{
+    public MediaBrush MatchBrush { get; set; } = MediaBrushes.DodgerBlue;
+    public MediaBrush NormalBrush { get; set; } = MediaBrushes.Transparent;
+
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (value is int v && parameter != null && int.TryParse(parameter.ToString(), out int target))
+            return v == target ? MatchBrush : NormalBrush;
+        return NormalBrush;
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}
+
+public sealed class StringEqualsToBrushConverter : IValueConverter
+{
+    public MediaBrush MatchBrush { get; set; } = MediaBrushes.DodgerBlue;
+    public MediaBrush NormalBrush { get; set; } = MediaBrushes.Transparent;
+
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (value is string s && parameter is string p && s.Equals(p, StringComparison.OrdinalIgnoreCase))
+            return MatchBrush;
+        return NormalBrush;
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAGE_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --stage-only) STAGE_ONLY=1 ;;
+  esac
+done
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_BUNDLE="/Applications/Pixel.app"
+BACKUP_BUNDLE="/Applications/Pixel.app.prev"
+BUILD_OUT="${PROJECT_DIR}/dist"
+STAGED_BUNDLE="${BUILD_OUT}/Pixel.app"
+SDK_PATH="$(xcrun --show-sdk-path)"
+
+mkdir -p "$BUILD_OUT"
+
+echo "==> 1. Compiling native arm64 Pixel.app..."
+swiftc -O -whole-module-optimization \
+  -target arm64-apple-macosx14.0 \
+  -sdk "$SDK_PATH" \
+  -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
+  "${PROJECT_DIR}/Sources/PixelEngine.swift" \
+  "${PROJECT_DIR}/Sources/PixelIpcServer.swift" \
+  "${PROJECT_DIR}/Sources/PixelAgentServer.swift" \
+  "${PROJECT_DIR}/Sources/PixelMenuUI.swift" \
+  "${PROJECT_DIR}/Sources/main.swift" \
+  -o "${BUILD_OUT}/Pixel"
+
+echo "==> 2. Generating vector AppIcon.icns..."
+ICON_TMP="$(mktemp -d)"
+ICONSET="${ICON_TMP}/AppIcon.iconset"
+mkdir -p "$ICONSET"
+
+swift - "$ICONSET" <<'SWIFT'
+import AppKit
+import Foundation
+
+let iconsetPath = CommandLine.arguments[1]
+let sizes: [(String, Int)] = [
+    ("icon_16x16.png", 16), ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32), ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128), ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256), ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512), ("icon_512x512@2x.png", 1024),
+]
+
+for (name, px) in sizes {
+    let s = CGFloat(px)
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+                               bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                               isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+
+    let rect = NSRect(x: 0, y: 0, width: s, height: s)
+    let bg = NSBezierPath(roundedRect: rect.insetBy(dx: s * 0.06, dy: s * 0.06), xRadius: s * 0.22, yRadius: s * 0.22)
+    let grad = NSGradient(starting: NSColor(calibratedRed: 0.07, green: 0.18, blue: 0.20, alpha: 1),
+                          ending: NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.14, alpha: 1))!
+    grad.draw(in: bg, angle: -90)
+
+    NSColor(calibratedRed: 0.22, green: 0.90, blue: 0.72, alpha: 0.4).setStroke()
+    bg.lineWidth = max(1, s * 0.02)
+    bg.stroke()
+
+    if let sym = NSImage(systemSymbolName: "iphone.gen3.radiowaves.left.and.right", accessibilityDescription: nil) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: s * 0.44, weight: .semibold).applying(.preferringMonochrome())
+        let mono = sym.withSymbolConfiguration(cfg) ?? sym
+        mono.isTemplate = true
+        let imgSize = mono.size
+        let tinted = NSImage(size: imgSize, flipped: false) { r in
+            mono.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1.0)
+            NSColor(calibratedRed: 0.28, green: 0.94, blue: 0.76, alpha: 1.0).setFill()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        let dest = NSRect(x: (s - imgSize.width) / 2, y: (s - imgSize.height) / 2, width: imgSize.width, height: imgSize.height)
+        tinted.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1.0)
+    }
+
+    NSGraphicsContext.restoreGraphicsState()
+    let data = rep.representation(using: .png, properties: [:])!
+    try data.write(to: URL(fileURLWithPath: iconsetPath).appendingPathComponent(name))
+}
+SWIFT
+
+iconutil -c icns "$ICONSET" -o "${BUILD_OUT}/AppIcon.icns"
+rm -rf "$ICON_TMP"
+
+echo "==> 3. Staging & signing ${STAGED_BUNDLE}..."
+rm -rf "$STAGED_BUNDLE"
+mkdir -p "${STAGED_BUNDLE}/Contents/MacOS" "${STAGED_BUNDLE}/Contents/Resources"
+cp "${BUILD_OUT}/Pixel" "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
+cp "${PROJECT_DIR}/Info.plist" "${STAGED_BUNDLE}/Contents/Info.plist"
+cp "${BUILD_OUT}/AppIcon.icns" "${STAGED_BUNDLE}/Contents/Resources/AppIcon.icns"
+chmod +x "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
+
+codesign --force --deep --sign - --identifier "us.thisness.pixelapp" "$STAGED_BUNDLE"
+"${STAGED_BUNDLE}/Contents/MacOS/Pixel" --help >/dev/null
+
+if [[ "$STAGE_ONLY" -eq 1 ]]; then
+  echo "==> Staged verified bundle at ${STAGED_BUNDLE} (--stage-only)"
+  exit 0
+fi
+
+echo "==> 4. Atomically swapping ${APP_BUNDLE}..."
+pkill -x Pixel 2>/dev/null || true
+sleep 0.25
+
+rm -rf "$BACKUP_BUNDLE"
+if [[ -d "$APP_BUNDLE" ]]; then
+  mv "$APP_BUNDLE" "$BACKUP_BUNDLE"
+fi
+
+if ! mv "$STAGED_BUNDLE" "$APP_BUNDLE"; then
+  echo "!! Swap failed — rolling back previous Pixel.app" >&2
+  if [[ -d "$BACKUP_BUNDLE" ]]; then
+    mv "$BACKUP_BUNDLE" "$APP_BUNDLE"
+  fi
+  exit 1
+fi
+
+if ! "${APP_BUNDLE}/Contents/MacOS/Pixel" --help >/dev/null 2>&1; then
+  echo "!! Verification failed — rolling back previous Pixel.app" >&2
+  rm -rf "$APP_BUNDLE"
+  if [[ -d "$BACKUP_BUNDLE" ]]; then
+    mv "$BACKUP_BUNDLE" "$APP_BUNDLE"
+  fi
+  exit 1
+fi
+
+rm -rf "$BACKUP_BUNDLE"
+mkdir -p "${HOME}/.local/bin"
+ln -sf "${APP_BUNDLE}/Contents/MacOS/Pixel" "${HOME}/.local/bin/pixel"
+ls -lh "${APP_BUNDLE}/Contents/MacOS/Pixel" "${HOME}/.local/bin/pixel"
