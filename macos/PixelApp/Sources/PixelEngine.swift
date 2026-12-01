@@ -1500,29 +1500,49 @@ final class PixelModel: ObservableObject {
 
     func openTermuxSsh() {
         let cfg = currentConfig()
-        let host = !cfg.tailscaleIP.isEmpty ? cfg.tailscaleIP : cfg.lanIP
-        let target = cfg.termuxUser.isEmpty ? host : "\(cfg.termuxUser)@\(host)"
-        let keyPart = FileManager.default.fileExists(atPath: meshSshKeyPath)
-            ? "-i \"\(meshSshKeyPath)\" -o IdentitiesOnly=yes "
-            : ""
-        let sshCmd = "ssh -p \(cfg.termuxSshPort) \(keyPart)-o StrictHostKeyChecking=accept-new \(target)"
+        let host = (!cfg.tailscaleIP.isEmpty ? cfg.tailscaleIP : cfg.lanIP).trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.isEmpty {
+            showBanner("No Termux host configured (set tailscale_ip or lan_ip).")
+            return
+        }
+        // ssh is described by an argument vector, never by an interpolated shell string, so config
+        // values cannot be interpreted as shell or AppleScript syntax. Host and user also pass the
+        // shared validator.
+        guard let sshArgs = buildTermuxSshArgs(cfg: cfg, host: host, batchMode: false) else {
+            showBanner("Termux SSH not opened: tailscale_ip/lan_ip or termux_user in the config is not a valid host or login name.")
+            return
+        }
+        let user = cfg.termuxUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = user.isEmpty ? host : "\(user)@\(host)"
+        let sshArgv = ["/usr/bin/ssh"] + sshArgs
 
         actionQueue.async { [weak self] in
             guard let self = self else { return }
             if FileManager.default.fileExists(atPath: "/Applications/Ghostty.app") {
+                // Ghostty runs everything after -e as the command and its arguments (no shell).
                 _ = self.runProcess(
                     "/usr/bin/open",
-                    arguments: ["-na", "/Applications/Ghostty.app", "--args", "-e", "/bin/zsh", "-lc", sshCmd],
+                    arguments: ["-na", "/Applications/Ghostty.app", "--args", "-e"] + sshArgv,
                     timeoutSec: 4.0
                 )
             } else {
-                let escaped = sshCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                // Terminal's `do script` only takes a shell string. The script text below is constant:
+                // the ssh argv is handed to `on run` and each element is shell-quoted by AppleScript's
+                // `quoted form of`. The first argv element is a path, so osascript parses no options.
                 _ = self.runProcess(
                     "/usr/bin/osascript",
                     arguments: [
-                        "-e", "tell application \"Terminal\" to do script \"\(escaped)\"",
-                        "-e", "tell application \"Terminal\" to activate"
-                    ],
+                        "-e", "on run argv",
+                        "-e", "set cmd to \"\"",
+                        "-e", "repeat with a in argv",
+                        "-e", "set cmd to cmd & quoted form of (a as text) & \" \"",
+                        "-e", "end repeat",
+                        "-e", "tell application \"Terminal\"",
+                        "-e", "do script cmd",
+                        "-e", "activate",
+                        "-e", "end tell",
+                        "-e", "end run"
+                    ] + sshArgv,
                     timeoutSec: 4.0
                 )
             }

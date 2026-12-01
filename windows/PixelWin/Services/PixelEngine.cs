@@ -1602,32 +1602,37 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
     public string OpenTermuxSshWindow()
     {
-        string host = !string.IsNullOrWhiteSpace(Config.TailscaleIp) ? Config.TailscaleIp : Config.LanIp;
-        string target = string.IsNullOrWhiteSpace(Config.TermuxUser) ? host : $"{Config.TermuxUser}@{host}";
-        string keyPart = File.Exists(MeshSshKeyPath) ? $"-i \"{MeshSshKeyPath}\" -o IdentitiesOnly=yes " : "";
-        string sshCmd = $"ssh -p {Config.TermuxSshPort} {keyPart}-o StrictHostKeyChecking=accept-new {target}";
+        string host = (!string.IsNullOrWhiteSpace(Config.TailscaleIp) ? Config.TailscaleIp : Config.LanIp).Trim();
+        if (host.Length == 0)
+            return "No Termux host configured (set tailscale_ip or lan_ip).";
+
+        // ssh is started from an argument vector, never through cmd.exe or ShellExecute, so config
+        // values cannot be interpreted as shell syntax. Host and user also pass the shared validator.
+        List<string>? sshArgs = BuildTermuxSshArgs(host, batchMode: false);
+        if (sshArgs == null)
+            return "Termux SSH not opened: tailscale_ip/lan_ip or termux_user in the config is not a valid host or login name.";
+
+        string sshBin = File.Exists(SshExePath) ? SshExePath : "ssh.exe";
+        string user = (Config.TermuxUser ?? "").Trim();
+        string target = user.Length == 0 ? host : $"{user}@{host}";
 
         try
         {
             // `--` prevents Windows Terminal from interpreting `-p <port>` as `wt new-tab --profile`
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "wt.exe",
-                Arguments = $"new-tab --title \"Pixel Termux\" -- cmd /k {sshCmd}",
-                UseShellExecute = true
-            });
+            var wt = new ProcessStartInfo { FileName = "wt.exe", UseShellExecute = false };
+            foreach (string a in new[] { "new-tab", "--title", "Pixel Termux", "--", sshBin }) wt.ArgumentList.Add(a);
+            foreach (string a in sshArgs) wt.ArgumentList.Add(a);
+            using var wtProc = Process.Start(wt);
             return $"Opened Termux SSH tab ({target}:{Config.TermuxSshPort})";
         }
         catch
         {
             try
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/k {sshCmd}",
-                    UseShellExecute = true
-                });
+                // No Windows Terminal: ssh.exe is a console program, so it gets its own console window.
+                var ssh = new ProcessStartInfo { FileName = sshBin, UseShellExecute = false, CreateNoWindow = false };
+                foreach (string a in sshArgs) ssh.ArgumentList.Add(a);
+                using var sshProc = Process.Start(ssh);
                 return $"Opened Termux SSH ({target}:{Config.TermuxSshPort})";
             }
             catch (Exception ex)
