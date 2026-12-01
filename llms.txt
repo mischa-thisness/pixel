@@ -26,7 +26,7 @@
 - `pixel_files`: Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/`; local files only inside the transfer directory (`~/Pixel/Transfers`)
 - `pixel_system`: `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume`
 - `pixel_mesh_command`: `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts
-- `pixel_config`: `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails
+- `pixel_config`: `get` (secrets redacted) or `set` device endpoint settings in `~/.config/pixel/config.json`; guardrails (`agent_*`), tokens and mesh hosts are user-only and rejected
 
 ## MCP Resources (4)
 - `pixel://status`

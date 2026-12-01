@@ -22,8 +22,9 @@
   "agent_mcp_port": 18434,
   "agent_remote_token": "",
   "agent_allow_input": true,
-  "agent_allow_shell": false,
   "agent_allow_file_transfer": true,
+  "agent_allow_camera": false,
+  "agent_allow_connection_changes": true,
   "agent_allow_device_config": false,
   "transfer_dir": "",
   "mesh_hosts": {

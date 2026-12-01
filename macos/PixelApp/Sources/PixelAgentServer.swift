@@ -22,14 +22,6 @@ final class PixelAgentServer: @unchecked Sendable {
     ]
 
     private static let secretMarkers = ["token", "secret", "password", "passwd", "api_key", "apikey", "private_key"]
-    private static let allowedConfigKeys: Set<String> = [
-        "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns",
-        "adb_port", "tasker_port", "portal_http_port", "portal_ws_port",
-        "termux_ssh_port", "termux_user", "airpods_mac", "airpods_name", "studio_mic_name",
-        "default_scrcpy_codec", "unredacted_notifications", "warpkm_peers",
-        "agent_mcp_enabled", "agent_mcp_port", "agent_allow_input",
-        "agent_allow_shell", "agent_allow_file_transfer", "mesh_hosts"
-    ]
 
     private weak var model: PixelModel?
     private let listenQueue = DispatchQueue(label: "us.thisness.pixelapp.mcp", qos: .userInitiated)
@@ -294,12 +286,9 @@ final class PixelAgentServer: @unchecked Sendable {
             return
         }
 
-        if let m = model, !m.currentConfig().agentMcpEnabled {
-            writeJsonResponse(fd: fd, status: 503, obj: [
-                "ok": false,
-                "error": "agent_mcp_disabled",
-                "hint": "Set agent_mcp_enabled=true in ~/.config/pixel/config.json to re-enable MCP/REST control."
-            ])
+        // Master kill switch / invalid config file (also enforced again inside the tool executor)
+        if let disabled = apiDisabledError() {
+            writeJsonResponse(fd: fd, status: 503, obj: disabled, headOnly: method == "HEAD")
             return
         }
 
@@ -446,7 +435,7 @@ final class PixelAgentServer: @unchecked Sendable {
                     "title": Self.serverTitle,
                     "version": Self.serverVersion
                 ],
-                "instructions": "Controls local Android/Pixel devices over USB/LAN/Tailscale ADB, scrcpy mirroring/Flex/Webcam, Beam audio bridge (:18420), notifications, clipboard, apps, safe /sdcard/ files, and mesh hosts. Call pixel_status first when state is unknown."
+                "instructions": "Controls local Android/Pixel devices over USB/LAN/Tailscale ADB, scrcpy mirroring/Flex/Webcam, Beam audio bridge (:18420), notifications, clipboard, apps, safe /sdcard/ files, and mesh hosts. Call pixel_status first when state is unknown. Guardrails (agent_* config keys) are set by the user only; when a tool reports one as disabled, tell the user instead of working around it."
             ])
         case "ping":
             return jsonRpcResult(id: idVal, result: [:])
@@ -456,6 +445,11 @@ final class PixelAgentServer: @unchecked Sendable {
             return jsonRpcResult(id: idVal, result: ["resources": Self.buildResourcesList()])
         case "resources/read":
             let uri = (params["uri"] as? String) ?? ""
+            model?.loadConfig()
+            if let blocked = apiDisabledError() {
+                let code = (blocked["error"] as? String) ?? "agent_mcp_disabled"
+                return ["jsonrpc": "2.0", "id": idVal, "error": ["code": -32000, "message": code, "data": blocked] as [String: Any]]
+            }
             guard let res = readResource(uri: uri) else {
                 return jsonRpcError(id: idVal, code: -32602, message: "Unknown resource URI: \(uri)")
             }
@@ -558,8 +552,9 @@ final class PixelAgentServer: @unchecked Sendable {
                 "agent_mcp_enabled": cfg.agentMcpEnabled,
                 "agent_mcp_port": Int(port),
                 "agent_allow_input": cfg.agentAllowInput,
-                "agent_allow_shell": cfg.agentAllowShell,
-                "agent_allow_file_transfer": cfg.agentAllowFileTransfer
+                "agent_allow_file_transfer": cfg.agentAllowFileTransfer,
+                "agent_allow_camera": cfg.agentAllowCamera,
+                "agent_allow_connection_changes": cfg.agentAllowConnectionChanges
             ]
         ]
         if includeNotifications {
@@ -601,10 +596,57 @@ final class PixelAgentServer: @unchecked Sendable {
         ]
     }
 
+    private static let configFileHint = "in ~/.config/pixel/config.json (user-only; not changeable through pixel_config)."
+
+    /// Kill switch and fail-closed config check shared by every transport (HTTP, stdio fallback).
+    private func apiDisabledError() -> [String: Any]? {
+        guard let m = model else { return ["ok": false, "error": "model_unavailable"] }
+        if let cfgErr = m.currentConfigError() {
+            return [
+                "ok": false,
+                "error": "agent_config_invalid",
+                "detail": cfgErr,
+                "hint": "The config file exists but is not valid, so the agent API is disabled. Ask the user to fix or remove it."
+            ]
+        }
+        if !m.currentConfig().agentMcpEnabled {
+            return ["ok": false, "error": "agent_mcp_disabled", "hint": "The user must set agent_mcp_enabled=true " + Self.configFileHint]
+        }
+        return nil
+    }
+
+    /// The one place every tool call passes through before it runs, whatever the transport.
+    /// Returns the error payload when the kill switch or a capability guardrail forbids the call.
+    private func guardrailDenial(name: String, args: [String: Any], cfg: PixelBridgeConfig) -> [String: Any]? {
+        if let disabled = apiDisabledError() { return disabled }
+
+        let action = ((args["action"] as? String) ?? "").lowercased()
+        if (name == "pixel_input" || (name == "pixel_apps" && action == "force_stop")) && !cfg.agentAllowInput {
+            return ["ok": false, "error": "agent_input_disabled", "hint": "The user must set agent_allow_input=true " + Self.configFileHint]
+        }
+        if name == "pixel_files" && !cfg.agentAllowFileTransfer {
+            return ["ok": false, "error": "agent_file_transfer_disabled", "hint": "The user must set agent_allow_file_transfer=true " + Self.configFileHint]
+        }
+        let session = ((args["session"] as? String) ?? "").lowercased()
+        if name == "pixel_sessions" && (action == "start" || action == "toggle") && session == "webcam" && !cfg.agentAllowCamera {
+            return ["ok": false, "error": "agent_camera_disabled", "hint": "The user must set agent_allow_camera=true " + Self.configFileHint]
+        }
+        let connectionChange =
+            (name == "pixel_adb_connection" && ["connect_wireless", "switch_usb", "pin_serial"].contains(action))
+            || (name == "pixel_system" && ["wifi", "bluetooth"].contains(action))
+        if connectionChange && !cfg.agentAllowConnectionChanges {
+            return ["ok": false, "error": "agent_connection_changes_disabled", "hint": "The user must set agent_allow_connection_changes=true " + Self.configFileHint]
+        }
+        return nil
+    }
+
     func executeTool(name: String, args: [String: Any]) -> (Bool, [String: Any]) {
         guard let m = model else { return (false, ["ok": false, "error": "model_unavailable"]) }
         m.loadConfig()
         let cfg = m.currentConfig()
+        if let denied = guardrailDenial(name: name, args: args, cfg: cfg) {
+            return (false, denied)
+        }
 
         switch name {
         case "pixel_status":
@@ -1078,12 +1120,12 @@ final class PixelAgentServer: @unchecked Sendable {
                 }
                 let trimmed = urlStr.hasSuffix("/") ? String(urlStr.dropLast()) : urlStr
                 hosts[alias] = trimmed
-                _ = updateConfigOnDisk(["mesh_hosts": hosts])
+                persistConfigValues(["mesh_hosts": hosts])
                 return (true, ["ok": true, "alias": alias, "url": trimmed, "hosts": hosts])
             case "remove_host":
                 let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let removed = hosts.removeValue(forKey: alias) != nil
-                _ = updateConfigOnDisk(["mesh_hosts": hosts])
+                persistConfigValues(["mesh_hosts": hosts])
                 return (true, ["ok": true, "alias": alias, "removed": removed, "hosts": hosts])
             case "probe_status":
                 let flt = ((args["alias"] as? String) ?? "").lowercased()
@@ -1138,9 +1180,14 @@ final class PixelAgentServer: @unchecked Sendable {
                     "rejected": rejected,
                     "config": buildRedactedConfig()
                 ]
-                if !cfg.agentAllowDeviceConfig && rejected.contains(where: { PixelValidation.isDeviceTargetConfigKey($0) }) {
-                    setResult["hint"] = PixelValidation.deviceConfigHint
+                var hints: [String] = []
+                if rejected.contains(where: { PixelValidation.isUserOnlyConfigKey($0) }) {
+                    hints.append(PixelValidation.guardrailConfigHint)
                 }
+                if !cfg.agentAllowDeviceConfig && rejected.contains(where: { PixelValidation.isDeviceTargetConfigKey($0) }) {
+                    hints.append(PixelValidation.deviceConfigHint)
+                }
+                if !hints.isEmpty { setResult["hint"] = hints.joined(separator: " ") }
                 return (true, setResult)
             }
             return (false, ["ok": false, "error": "invalid_action: \(action)"])
@@ -1223,12 +1270,12 @@ final class PixelAgentServer: @unchecked Sendable {
     }
 
     private func updateConfigOnDisk(_ updates: [String: Any], allowDeviceKeys: Bool = false) -> ([String: Any], [String]) {
-        let path = PixelModel.resolvePrimaryConfigPath()
-        var root = loadRawConfigDict()
         var applied: [String: Any] = [:]
         var rejected: [String] = []
+        var toStore: [String: Any] = [:]
         for (k, v) in updates {
-            guard Self.allowedConfigKeys.contains(k) else {
+            guard PixelValidation.isAgentWritableConfigKey(k) else {
+                // Includes every guardrail: a caller cannot change the settings that constrain it.
                 rejected.append(k)
                 continue
             }
@@ -1237,28 +1284,33 @@ final class PixelAgentServer: @unchecked Sendable {
                 rejected.append(k)
                 continue
             }
-            var v = v
-            if PixelValidation.hasConfigStringRule(k) {
-                // Host/user values reach ssh, adb and HTTP targets: strings only, strict format.
-                guard let sv = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      PixelValidation.isValidConfigString(k, sv) else {
-                    rejected.append(k)
-                    continue
-                }
-                v = sv
+            // Every writable key has a type and format rule; nothing is stored unchecked.
+            guard let clean = PixelValidation.normalizeConfigUpdate(k, v) else {
+                rejected.append(k)
+                continue
             }
-            root[k] = v
-            applied[k] = v
-            if k == "device_serial" { root["usb_serial"] = v }
-            else if k == "usb_serial" { root["device_serial"] = v }
+            toStore[k] = clean
+            applied[k] = clean
+            if k == "device_serial" { toStore["usb_serial"] = clean }
+            else if k == "usb_serial" { toStore["device_serial"] = clean }
         }
+        if !toStore.isEmpty { persistConfigValues(toStore) }
+        return (applied, rejected)
+    }
+
+    /// Merges already-validated values into the config file. Never called while the file is
+    /// invalid: an untrusted file is left for the user to repair, not overwritten.
+    private func persistConfigValues(_ values: [String: Any]) {
+        if model?.currentConfigError() != nil { return }
+        let path = PixelModel.resolvePrimaryConfigPath()
+        var root = loadRawConfigDict()
+        for (k, v) in values { root[k] = v }
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
         model?.loadConfig()
-        return (applied, rejected)
     }
 
     static func redactSecrets(_ obj: Any) -> Any {
@@ -1414,8 +1466,8 @@ final class PixelAgentServer: @unchecked Sendable {
                         "alias": ["type": "string"],
                         "url": ["type": "string"]
                      ], required: ["action"], openWorld: true),
-            toolSpec("pixel_config", "Read or Update ~/.config/pixel/config.json Settings & Guardrails",
-                     "Get configuration (tokens redacted) or update non-secret device endpoints and agent guardrails.",
+            toolSpec("pixel_config", "Read ~/.config/pixel/config.json or Update Device Endpoint Settings",
+                     "Get configuration (tokens redacted) or update device endpoint settings (ports, Termux user, codec, audio device names). Guardrails (agent_*), tokens, unredacted_notifications, transfer_dir and mesh_hosts are user-only and cannot be changed here.",
                      [
                         "action": ["type": "string", "enum": ["get", "set"]],
                         "updates": ["type": "object"]
@@ -1504,8 +1556,10 @@ final class PixelAgentServer: @unchecked Sendable {
                 "bearer_auth_configured": !Self.configuredToken(model: model).isEmpty,
                 "agent_mcp_enabled": cfg.agentMcpEnabled,
                 "agent_allow_input": cfg.agentAllowInput,
-                "agent_allow_shell": cfg.agentAllowShell,
-                "agent_allow_file_transfer": cfg.agentAllowFileTransfer
+                "agent_allow_file_transfer": cfg.agentAllowFileTransfer,
+                "agent_allow_camera": cfg.agentAllowCamera,
+                "agent_allow_connection_changes": cfg.agentAllowConnectionChanges,
+                "config_valid": model?.currentConfigError() == nil
             ]
         ]
     }
@@ -1523,7 +1577,7 @@ final class PixelAgentServer: @unchecked Sendable {
                 "/api/v1/status": ["get": ["summary": "Unified live status"]],
                 "/api/v1/sessions": ["get": ["summary": "Active sessions"], "post": ["summary": "Control mirror/Flex/Webcam/audio sessions"]],
                 "/api/v1/devices": ["get": ["summary": "ADB devices"]],
-                "/api/v1/config": ["get": ["summary": "Redacted config"], "post": ["summary": "Update config & guardrails"]],
+                "/api/v1/config": ["get": ["summary": "Redacted config"], "post": ["summary": "Update device endpoint settings; guardrails are user-only"]],
                 "/api/v1/events": ["get": ["summary": "Live SSE status stream"]],
                 "/api/v1/adb": ["post": ["summary": "Manage ADB connection"]],
                 "/api/v1/notifications": ["post": ["summary": "List/post/dismiss notifications"]],

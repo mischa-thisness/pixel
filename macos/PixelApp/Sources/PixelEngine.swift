@@ -115,8 +115,11 @@ struct PixelBridgeConfig {
     var agentMcpPort: Int = 18434
     var agentRemoteToken: String = ""
     var agentAllowInput: Bool = true
-    var agentAllowShell: Bool = false
     var agentAllowFileTransfer: Bool = true
+    /// User-only: lets pixel_sessions start the phone camera (webcam session). Off by default.
+    var agentAllowCamera: Bool = false
+    /// User-only: lets agents toggle Wi-Fi/Bluetooth and change the ADB transport (connect_wireless, switch_usb, pin_serial).
+    var agentAllowConnectionChanges: Bool = true
     /// User-only: lets pixel_config / pixel_adb_connection change which device is targeted.
     var agentAllowDeviceConfig: Bool = false
     /// User-only: directory pixel_files may read from and write to (default ~/Pixel/Transfers).
@@ -125,6 +128,20 @@ struct PixelBridgeConfig {
 
     var effectiveSerial: String {
         !deviceSerial.isEmpty ? deviceSerial : usbSerial
+    }
+
+    /// Guardrail values used when the config file exists but cannot be trusted (unreadable, not
+    /// valid JSON, or a value of the wrong type). Never fall back to the permissive defaults.
+    static var failClosed: PixelBridgeConfig {
+        var cfg = PixelBridgeConfig()
+        cfg.agentMcpEnabled = false
+        cfg.agentAllowInput = false
+        cfg.agentAllowFileTransfer = false
+        cfg.agentAllowCamera = false
+        cfg.agentAllowConnectionChanges = false
+        cfg.agentAllowDeviceConfig = false
+        cfg.unredactedNotifications = false
+        return cfg
     }
 }
 
@@ -186,6 +203,8 @@ final class PixelModel: ObservableObject {
     private let probeQueue = DispatchQueue(label: "us.thisness.pixelapp.probe", qos: .utility, attributes: .concurrent)
     private let actionQueue = DispatchQueue(label: "us.thisness.pixelapp.action", qos: .userInitiated)
     private let configLock = NSLock()
+    private var _configError: String?
+    private var _reportedConfigError: String?
     private let procLock = NSLock()
     private let refreshLock = NSLock()
     private let shutdownLock = NSLock()
@@ -336,6 +355,14 @@ final class PixelModel: ObservableObject {
         return _config
     }
 
+    /// Why the config file was rejected by the most recent loadConfig() (nil when it is fine).
+    /// While set, currentConfig() holds fail-closed values and the agent API is disabled.
+    func currentConfigError() -> String? {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return _configError
+    }
+
     func currentVideoCodec() -> String {
         configLock.lock()
         defer { configLock.unlock() }
@@ -382,8 +409,27 @@ final class PixelModel: ObservableObject {
         let cfgPath = fm.fileExists(atPath: primaryPath) ? primaryPath : (!hasEnvOverride && fm.fileExists(atPath: legacyPath) ? legacyPath : primaryPath)
 
         var cfg = PixelBridgeConfig()
-        if let data = fm.contents(atPath: cfgPath),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        var configError: String? = nil
+        var parsedObj: [String: Any]? = nil
+        if fm.fileExists(atPath: cfgPath) {
+            // A file that exists but is unreadable, not a JSON object, or holds a known key with the
+            // wrong JSON type is not trusted at all.
+            if let data = fm.contents(atPath: cfgPath),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                if let typeError = PixelValidation.configTypeError(obj) {
+                    configError = "\(cfgPath): \(typeError)"
+                } else {
+                    parsedObj = obj
+                }
+            } else {
+                configError = "\(cfgPath): not readable as a JSON object"
+            }
+        }
+        if configError != nil {
+            // Fail closed: everything agent-facing is off until the user fixes the file.
+            cfg = PixelBridgeConfig.failClosed
+        }
+        if let obj = parsedObj {
             if let s = obj["device_serial"] as? String { cfg.deviceSerial = s }
             if let s = obj["usb_serial"] as? String { cfg.usbSerial = s }
             if let ts = obj["tailscale_ip"] as? String { cfg.tailscaleIP = Self.sanitizeConfigString("tailscale_ip", ts) }
@@ -401,8 +447,9 @@ final class PixelModel: ObservableObject {
             if let mp = obj["agent_mcp_port"] as? Int, mp >= 1024 && mp <= 65535 { cfg.agentMcpPort = mp }
             if let tok = obj["agent_remote_token"] as? String { cfg.agentRemoteToken = tok }
             if let ai = obj["agent_allow_input"] as? Bool { cfg.agentAllowInput = ai }
-            if let ash = obj["agent_allow_shell"] as? Bool { cfg.agentAllowShell = ash }
             if let af = obj["agent_allow_file_transfer"] as? Bool { cfg.agentAllowFileTransfer = af }
+            if let ac = obj["agent_allow_camera"] as? Bool { cfg.agentAllowCamera = ac }
+            if let acc = obj["agent_allow_connection_changes"] as? Bool { cfg.agentAllowConnectionChanges = acc }
             if let ad = obj["agent_allow_device_config"] as? Bool { cfg.agentAllowDeviceConfig = ad }
             if let td = obj["transfer_dir"] as? String { cfg.transferDir = td }
             if let mh = obj["mesh_hosts"] as? [String: Any] {
@@ -429,7 +476,20 @@ final class PixelModel: ObservableObject {
 
         configLock.lock()
         _config = cfg
+        _configError = configError
+        // Called on every request: report a given problem once, not on every load.
+        let errorChanged = (configError != _reportedConfigError)
+        _reportedConfigError = configError
         configLock.unlock()
+
+        if errorChanged {
+            if let configError {
+                Self.log("[config] INVALID CONFIG FILE, agent API disabled until fixed: \(configError)")
+                showBanner("Config file is invalid: agent API disabled until it is fixed (see log)")
+            } else {
+                Self.log("[config] config file is valid again")
+            }
+        }
 
         if Thread.isMainThread {
             self.unredactedNotifications = cfg.unredactedNotifications

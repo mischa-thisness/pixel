@@ -56,6 +56,13 @@ public sealed class PixelEngine : IDisposable
     private bool _disposed;
 
     public PixelBridgeConfig Config { get; private set; } = new();
+
+    /// <summary>
+    /// Why the config file was rejected by the most recent <see cref="LoadConfig"/> (null when it is
+    /// fine). While set, <see cref="Config"/> holds fail-closed values and the agent API is disabled.
+    /// </summary>
+    public string? ConfigError { get; private set; }
+    private string? _reportedConfigError;
     public PixelWinPrefs Prefs { get; private set; } = new();
 
     public string AdbExecutablePath => _adbExePath;
@@ -86,65 +93,107 @@ public sealed class PixelEngine : IDisposable
         return PixelConfigPath;
     }
 
+    /// <summary>
+    /// Guardrail values used when the config file exists but cannot be trusted (unreadable, not
+    /// valid JSON, or a value of the wrong type). Never fall back to the permissive defaults.
+    /// </summary>
+    private static PixelBridgeConfig FailClosedConfig() => new()
+    {
+        AgentMcpEnabled = false,
+        AgentAllowInput = false,
+        AgentAllowFileTransfer = false,
+        AgentAllowCamera = false,
+        AgentAllowConnectionChanges = false,
+        AgentAllowDeviceConfig = false,
+        UnredactedNotifications = false
+    };
+
     public void LoadConfig()
     {
+        var cfg = new PixelBridgeConfig();
+        string? error = null;
+        string? pathToRead = null;
         try
         {
-            var cfg = new PixelBridgeConfig();
             string primary = ResolvePrimaryConfigPath();
             bool hasEnvOverride = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PIXEL_CONFIG_PATH"));
-            string? pathToRead = File.Exists(primary)
+            pathToRead = File.Exists(primary)
                 ? primary
                 : (!hasEnvOverride && File.Exists(BridgeConfigPath) ? BridgeConfigPath : null);
 
             if (pathToRead != null)
             {
                 string raw = File.ReadAllText(pathToRead);
-                var parsed = JsonSerializer.Deserialize<PixelBridgeConfig>(raw);
-                if (parsed != null)
-                {
-                    if (parsed.AdbPort <= 0) parsed.AdbPort = 5555;
-                    if (parsed.TaskerPort <= 0) parsed.TaskerPort = 1821;
-                    if (parsed.PortalHttpPort <= 0) parsed.PortalHttpPort = 8080;
-                    if (parsed.PortalWsPort <= 0) parsed.PortalWsPort = 8081;
-                    if (parsed.TermuxSshPort <= 0) parsed.TermuxSshPort = 8022;
-                    if (parsed.AgentMcpPort < 1024 || parsed.AgentMcpPort > 65535) parsed.AgentMcpPort = 18434;
-                    if (string.IsNullOrWhiteSpace(parsed.DefaultScrcpyCodec)) parsed.DefaultScrcpyCodec = "av1";
-                    parsed.MeshHosts ??= new Dictionary<string, string>();
-                    parsed.LanIp = SanitizeConfigString("lan_ip", parsed.LanIp);
-                    parsed.TailscaleIp = SanitizeConfigString("tailscale_ip", parsed.TailscaleIp);
-                    parsed.TailscaleDns = SanitizeConfigString("tailscale_dns", parsed.TailscaleDns);
-                    parsed.TermuxUser = SanitizeConfigString("termux_user", parsed.TermuxUser);
-                    cfg = parsed;
-                }
+                // Typed deserialization: one value of the wrong JSON type rejects the whole file.
+                var parsed = JsonSerializer.Deserialize<PixelBridgeConfig>(raw)
+                    ?? throw new JsonException("top level must be a JSON object");
+                if (parsed.AdbPort <= 0) parsed.AdbPort = 5555;
+                if (parsed.TaskerPort <= 0) parsed.TaskerPort = 1821;
+                if (parsed.PortalHttpPort <= 0) parsed.PortalHttpPort = 8080;
+                if (parsed.PortalWsPort <= 0) parsed.PortalWsPort = 8081;
+                if (parsed.TermuxSshPort <= 0) parsed.TermuxSshPort = 8022;
+                if (parsed.AgentMcpPort < 1024 || parsed.AgentMcpPort > 65535) parsed.AgentMcpPort = 18434;
+                if (string.IsNullOrWhiteSpace(parsed.DefaultScrcpyCodec)) parsed.DefaultScrcpyCodec = "av1";
+                parsed.DeviceSerial ??= "";
+                parsed.UsbSerial ??= "";
+                parsed.AgentRemoteToken ??= "";
+                parsed.TransferDir ??= "";
+                parsed.WarpkmPeers ??= "";
+                parsed.MeshHosts ??= new Dictionary<string, string>();
+                parsed.LanIp = SanitizeConfigString("lan_ip", parsed.LanIp);
+                parsed.TailscaleIp = SanitizeConfigString("tailscale_ip", parsed.TailscaleIp);
+                parsed.TailscaleDns = SanitizeConfigString("tailscale_dns", parsed.TailscaleDns);
+                parsed.TermuxUser = SanitizeConfigString("termux_user", parsed.TermuxUser);
+                cfg = parsed;
             }
-
-            string? envSerial = Environment.GetEnvironmentVariable("PIXEL_ADB_SERIAL");
-            if (!string.IsNullOrWhiteSpace(envSerial))
-            {
-                cfg.DeviceSerial = envSerial.Trim();
-                cfg.UsbSerial = envSerial.Trim();
-            }
-            else if (!string.IsNullOrWhiteSpace(cfg.DeviceSerial) && string.IsNullOrWhiteSpace(cfg.UsbSerial))
-            {
-                cfg.UsbSerial = cfg.DeviceSerial;
-            }
-            else if (!string.IsNullOrWhiteSpace(cfg.UsbSerial) && string.IsNullOrWhiteSpace(cfg.DeviceSerial))
-            {
-                cfg.DeviceSerial = cfg.UsbSerial;
-            }
-
-            string? envPort = Environment.GetEnvironmentVariable("PIXEL_MCP_PORT");
-            if (int.TryParse(envPort, out int pVal) && pVal >= 1024 && pVal <= 65535)
-                cfg.AgentMcpPort = pVal;
-
-            Config = cfg;
         }
         catch (Exception ex)
         {
-            Log($"[config] load failed: {ex.Message}");
+            // Fail closed: the file exists but cannot be trusted, so everything agent-facing is off.
+            string firstLine = ex.Message.Split('\n')[0].Trim();
+            error = $"{pathToRead ?? ResolvePrimaryConfigPath()}: {ex.GetType().Name}: {firstLine}";
+            cfg = FailClosedConfig();
+        }
+
+        string? envSerial = Environment.GetEnvironmentVariable("PIXEL_ADB_SERIAL");
+        if (!string.IsNullOrWhiteSpace(envSerial))
+        {
+            cfg.DeviceSerial = envSerial.Trim();
+            cfg.UsbSerial = envSerial.Trim();
+        }
+        else if (!string.IsNullOrWhiteSpace(cfg.DeviceSerial) && string.IsNullOrWhiteSpace(cfg.UsbSerial))
+        {
+            cfg.UsbSerial = cfg.DeviceSerial;
+        }
+        else if (!string.IsNullOrWhiteSpace(cfg.UsbSerial) && string.IsNullOrWhiteSpace(cfg.DeviceSerial))
+        {
+            cfg.DeviceSerial = cfg.UsbSerial;
+        }
+
+        string? envPort = Environment.GetEnvironmentVariable("PIXEL_MCP_PORT");
+        if (int.TryParse(envPort, out int pVal) && pVal >= 1024 && pVal <= 65535)
+            cfg.AgentMcpPort = pVal;
+
+        Config = cfg;
+        ConfigError = error;
+
+        // Called on every request: report a given problem once, not on every load.
+        if (error != _reportedConfigError)
+        {
+            _reportedConfigError = error;
+            if (error != null)
+            {
+                Log($"[config] INVALID CONFIG FILE, agent API disabled until fixed: {error}");
+                BannerMessage?.Invoke(ConfigErrorBanner);
+            }
+            else
+            {
+                Log("[config] config file is valid again");
+            }
         }
     }
+
+    public const string ConfigErrorBanner = "Config file is invalid: agent API disabled until it is fixed (see pixelwin.log)";
 
     /// <summary>
     /// Host and user values end up in ssh/adb argument lists and URLs. A value that fails the

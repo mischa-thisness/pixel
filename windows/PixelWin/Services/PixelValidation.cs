@@ -1,4 +1,6 @@
 using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace PixelWin.Services;
@@ -55,6 +57,86 @@ internal static class PixelValidation
 
     public static bool HasConfigStringRule(string key) =>
         key is "lan_ip" or "tailscale_ip" or "tailscale_dns" or "termux_user";
+
+    /// <summary>
+    /// Keys pixel_config may change. Guardrails (agent_*), the token, unredacted_notifications,
+    /// transfer_dir and the mesh keys are deliberately absent: an API caller must not be able to
+    /// change the settings that constrain it. The user changes those by editing the config file.
+    /// </summary>
+    public static bool IsAgentWritableConfigKey(string key) => key is
+        "device_serial" or "usb_serial" or "lan_ip" or "tailscale_ip" or "tailscale_dns"
+        or "adb_port" or "tasker_port" or "portal_http_port" or "portal_ws_port" or "termux_ssh_port"
+        or "termux_user" or "airpods_mac" or "airpods_name" or "studio_mic_name"
+        or "default_scrcpy_codec" or "warpkm_peers";
+
+    public static bool IsUserOnlyConfigKey(string key) => key is
+        "agent_mcp_enabled" or "agent_mcp_port" or "agent_remote_token" or "agent_allow_input"
+        or "agent_allow_file_transfer" or "agent_allow_camera" or "agent_allow_connection_changes"
+        or "agent_allow_device_config" or "unredacted_notifications" or "transfer_dir" or "mesh_hosts";
+
+    public const string GuardrailConfigHint =
+        "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. " +
+        "Ask the user to edit the config file.";
+
+    public const int MaxConfigNameLength = 128;
+    private static readonly Regex SerialRegex = new(@"^[A-Za-z0-9._:-]{1,253}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex MacRegex = new(@"^[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex WarpkmPeersRegex = new(@"^[A-Za-z0-9._:,\[\]-]{0,1024}\z", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Type and format check for one pixel_config update (keep identical to normalize_config_update
+    /// in mcp/pixel_mcp.py and PixelValidation.swift). Returns the value to store on success.
+    /// </summary>
+    public static bool TryNormalizeConfigUpdate(string key, JsonNode? value, out JsonNode? normalized)
+    {
+        normalized = null;
+        if (value is not JsonValue jv) return false;
+        JsonValueKind kind = jv.GetValueKind();
+
+        if (key is "adb_port" or "tasker_port" or "portal_http_port" or "portal_ws_port" or "termux_ssh_port")
+        {
+            // JSON integer only: no booleans, floats or numeric strings.
+            if (kind != JsonValueKind.Number || !jv.TryGetValue<int>(out int port) || port < 1 || port > 65535) return false;
+            normalized = JsonValue.Create(port);
+            return true;
+        }
+
+        if (kind != JsonValueKind.String || !jv.TryGetValue<string>(out string? raw) || raw == null) return false;
+        string v = raw.Trim();
+        bool ok;
+        switch (key)
+        {
+            case "lan_ip" or "tailscale_ip" or "tailscale_dns" or "termux_user":
+                ok = IsValidConfigString(key, v);
+                break;
+            case "device_serial" or "usb_serial":
+                ok = v.Length == 0 || (SerialRegex.IsMatch(v) && !v.StartsWith('-'));
+                break;
+            case "airpods_mac":
+                ok = v.Length == 0 || MacRegex.IsMatch(v);
+                break;
+            case "airpods_name" or "studio_mic_name":
+                ok = v.Length <= MaxConfigNameLength && !v.StartsWith('-');
+                foreach (char ch in v)
+                {
+                    if (ch < 0x20 || ch == 0x7F) { ok = false; break; }
+                }
+                break;
+            case "default_scrcpy_codec":
+                v = v.ToLowerInvariant();
+                ok = v is "av1" or "h265" or "h264";
+                break;
+            case "warpkm_peers":
+                ok = WarpkmPeersRegex.IsMatch(v);
+                break;
+            default:
+                ok = false;
+                break;
+        }
+        if (!ok) return false;
+        normalized = JsonValue.Create(v);
+        return true;
+    }
 
     public const int MaxRemotePathBytes = 1024;
     private static readonly string[] RemotePathRoots = { "/sdcard", "/storage/emulated/0" };

@@ -63,6 +63,8 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         });
         _engine.BeamAudioStateChanged += st => _dispatcher.BeginInvoke(() => ApplyBeamAudio(st, notifyTray: true));
         _engine.BannerMessage += msg => _dispatcher.BeginInvoke(() => BannerText = msg);
+        if (_engine.ConfigError != null)
+            BannerText = PixelEngine.ConfigErrorBanner;
 
         _refreshTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {

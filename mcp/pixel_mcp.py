@@ -253,6 +253,9 @@ def is_valid_config_string(key: str, value: Any) -> bool:
         return is_valid_ssh_user(value)
     return True
 
+# Keys pixel_config may change. Guardrails (agent_*), the token, unredacted_notifications,
+# transfer_dir and the mesh keys are deliberately absent: an API caller must not be able to change
+# the settings that constrain it. The user changes those by editing the config file.
 ALLOWED_CONFIG_KEYS = {
     "device_serial",
     "usb_serial",
@@ -269,15 +272,55 @@ ALLOWED_CONFIG_KEYS = {
     "airpods_name",
     "studio_mic_name",
     "default_scrcpy_codec",
-    "unredacted_notifications",
     "warpkm_peers",
-    "agent_mcp_enabled",
-    "agent_mcp_port",
-    "agent_allow_input",
-    "agent_allow_shell",
-    "agent_allow_file_transfer",
-    "mesh_hosts",
 }
+USER_ONLY_CONFIG_KEYS = frozenset((
+    "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input", "agent_allow_file_transfer",
+    "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config",
+    "unredacted_notifications", "transfer_dir", "mesh_hosts",
+))
+GUARDRAIL_CONFIG_HINT = (
+    "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. "
+    "Ask the user to edit the config file."
+)
+PORT_CONFIG_KEYS = ("adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port")
+SCRCPY_CODECS = ("av1", "h265", "h264")
+SERIAL_RE = re.compile(r"[A-Za-z0-9._:-]{1,253}")
+MAC_RE = re.compile(r"[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}")
+WARPKM_PEERS_RE = re.compile(r"[A-Za-z0-9._:,\[\]-]{0,1024}")
+MAX_CONFIG_NAME_LENGTH = 128
+
+
+def normalize_config_update(key: str, value: Any) -> Tuple[bool, Any]:
+    """
+    Type and format check for one pixel_config update (keep identical to PixelValidation.cs /
+    PixelValidation.swift). Returns (True, value_to_store) or (False, None).
+    """
+    if key in PORT_CONFIG_KEYS:
+        # JSON integer only: no booleans, floats or numeric strings.
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+            return False, None
+        return True, value
+    if not isinstance(value, str):
+        return False, None
+    v = value.strip()
+    if key in STRING_RULE_CONFIG_KEYS:
+        ok = is_valid_config_string(key, v)
+    elif key in ("device_serial", "usb_serial"):
+        ok = v == "" or (bool(SERIAL_RE.fullmatch(v)) and not v.startswith("-"))
+    elif key == "airpods_mac":
+        ok = v == "" or bool(MAC_RE.fullmatch(v))
+    elif key in ("airpods_name", "studio_mic_name"):
+        ok = len(v) <= MAX_CONFIG_NAME_LENGTH and not v.startswith("-") and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in v)
+    elif key == "default_scrcpy_codec":
+        v = v.lower()
+        ok = v in SCRCPY_CODECS
+    elif key == "warpkm_peers":
+        ok = bool(WARPKM_PEERS_RE.fullmatch(v))
+    else:
+        ok = False
+    return (True, v) if ok else (False, None)
+
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "device_serial": "",
@@ -298,11 +341,35 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agent_mcp_port": DEFAULT_MCP_PORT,
     "agent_remote_token": "",
     "agent_allow_input": True,
-    "agent_allow_shell": False,
     "agent_allow_file_transfer": True,
+    "agent_allow_camera": False,
+    "agent_allow_connection_changes": True,
     "agent_allow_device_config": False,
     "transfer_dir": "",
     "mesh_hosts": {},
+}
+
+# JSON type every known key must have. A config file that exists but does not parse, or that holds
+# a known key with another type, is not trusted at all (see load_config).
+CONFIG_KEY_TYPES: Dict[str, type] = {
+    "device_serial": str, "usb_serial": str, "lan_ip": str, "tailscale_ip": str, "tailscale_dns": str,
+    "adb_port": int, "tasker_port": int, "portal_http_port": int, "portal_ws_port": int, "termux_ssh_port": int,
+    "termux_user": str, "default_scrcpy_codec": str, "unredacted_notifications": bool, "warpkm_peers": str,
+    "agent_mcp_enabled": bool, "agent_mcp_port": int, "agent_remote_token": str,
+    "agent_allow_input": bool, "agent_allow_file_transfer": bool, "agent_allow_camera": bool,
+    "agent_allow_connection_changes": bool, "agent_allow_device_config": bool,
+    "transfer_dir": str, "mesh_hosts": dict,
+}
+# What every guardrail is set to when the config file cannot be trusted.
+FAIL_CLOSED_CONFIG: Dict[str, Any] = {
+    "agent_mcp_enabled": False,
+    "agent_allow_input": False,
+    "agent_allow_file_transfer": False,
+    "agent_allow_camera": False,
+    "agent_allow_connection_changes": False,
+    "agent_allow_device_config": False,
+    "unredacted_notifications": False,
+    "agent_remote_token": "",
 }
 
 # Keys that decide which device the tools talk to. pixel_config only changes them when the user
@@ -341,26 +408,68 @@ def mesh_env_path() -> Path:
     return Path.home() / ".config" / "pixel-mesh" / "config.env"
 
 
+_CONFIG_ERROR = ""
+_CONFIG_ERROR_REPORTED = ""
+
+
+def config_error() -> str:
+    """Why the config file was rejected by the most recent load_config() ('' when it is fine)."""
+    return _CONFIG_ERROR
+
+
+def _config_value_has_type(value: Any, expected: type) -> bool:
+    if expected is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected is dict:
+        return isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+    return isinstance(value, expected)
+
+
+def read_config_file(path: Path) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Parse and type-check one config file. Returns (dict, '') or (None, reason)."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as e:
+        return None, f"{path}: not readable as JSON ({e.__class__.__name__})"
+    if not isinstance(raw, dict):
+        return None, f"{path}: top level must be a JSON object"
+    for key, expected in CONFIG_KEY_TYPES.items():
+        if key in raw and not _config_value_has_type(raw[key], expected):
+            wanted = {str: "a string", int: "an integer", bool: "true or false", dict: "an object of strings"}[expected]
+            return None, f'{path}: "{key}" must be {wanted}'
+    return raw, ""
+
+
 def load_config() -> Dict[str, Any]:
+    global _CONFIG_ERROR, _CONFIG_ERROR_REPORTED
     cfg = dict(DEFAULT_CONFIG)
     cfg["mesh_hosts"] = {}
     primary = primary_config_path()
     legacy = legacy_bridge_config_path()
+    error = ""
     # Read legacy bridge config first only when PIXEL_CONFIG_PATH is not isolated
     if not os.environ.get("PIXEL_CONFIG_PATH") and legacy.exists():
-        try:
-            raw = json.loads(legacy.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                cfg.update(raw)
-        except Exception:
-            pass
+        raw, why = read_config_file(legacy)
+        if raw is not None:
+            cfg.update(raw)
+        elif not primary.exists():
+            error = why
     if primary.exists():
-        try:
-            raw = json.loads(primary.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                cfg.update(raw)
-        except Exception:
-            pass
+        raw, why = read_config_file(primary)
+        if raw is not None:
+            cfg.update(raw)
+        else:
+            error = why
+    if error:
+        # Fail closed: a config file that exists but cannot be trusted must not fall back to the
+        # permissive defaults. Everything agent-facing is switched off until the user fixes it.
+        cfg = dict(DEFAULT_CONFIG)
+        cfg["mesh_hosts"] = {}
+        cfg.update(FAIL_CLOSED_CONFIG)
+        if error != _CONFIG_ERROR_REPORTED:
+            _CONFIG_ERROR_REPORTED = error
+            print(f"[pixel-mcp] CONFIG ERROR, agent API disabled until fixed: {error}", file=sys.stderr, flush=True)
+    _CONFIG_ERROR = error
     env_serial = os.environ.get("PIXEL_ADB_SERIAL", "").strip()
     if env_serial:
         cfg["device_serial"] = env_serial
@@ -987,8 +1096,9 @@ def build_status_snapshot(refresh: bool = True, include_notifications: bool = Fa
             "agent_mcp_enabled": bool(cfg.get("agent_mcp_enabled", True)),
             "agent_mcp_port": int(cfg.get("agent_mcp_port") or DEFAULT_MCP_PORT),
             "agent_allow_input": bool(cfg.get("agent_allow_input", True)),
-            "agent_allow_shell": bool(cfg.get("agent_allow_shell", False)),
             "agent_allow_file_transfer": bool(cfg.get("agent_allow_file_transfer", True)),
+            "agent_allow_camera": bool(cfg.get("agent_allow_camera", False)),
+            "agent_allow_connection_changes": bool(cfg.get("agent_allow_connection_changes", True)),
         },
     }
     if include_notifications:
@@ -1194,8 +1304,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     ),
     _tool(
         "pixel_config",
-        "Read or Update ~/.config/pixel/config.json Settings & Guardrails",
-        "Get current configuration (with all secret tokens redacted) or update non-secret device endpoints and agent safety guardrails.",
+        "Read ~/.config/pixel/config.json or Update Device Endpoint Settings",
+        "Get current configuration (with all secret tokens redacted) or update device endpoint settings (ports, Termux user, codec, audio device names). Guardrails (agent_*), tokens, unredacted_notifications, transfer_dir and mesh_hosts are user-only and cannot be changed here.",
         {
             "action": {"type": "string", "enum": ["get", "set"]},
             "updates": {"type": "object", "description": "Key-value pairs to update in ~/.config/pixel/config.json (for set)."},
@@ -1423,10 +1533,54 @@ def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
     return False, {"ok": False, "error": "clipboard_get_failed", "hint": "Device offline or Android background clipboard read requires Tasker/Portal."}
 
 
+CONFIG_FILE_HINT = "in ~/.config/pixel/config.json (user-only; not changeable through pixel_config)."
+
+
+def api_disabled_error(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Kill switch and fail-closed config check shared by every transport (HTTP, stdio proxy fallback)."""
+    if config_error():
+        return {
+            "ok": False,
+            "error": "agent_config_invalid",
+            "detail": config_error(),
+            "hint": "The config file exists but is not valid, so the agent API is disabled. Ask the user to fix or remove it.",
+        }
+    if not bool(cfg.get("agent_mcp_enabled", True)):
+        return {"ok": False, "error": "agent_mcp_disabled", "hint": "The user must set agent_mcp_enabled=true " + CONFIG_FILE_HINT}
+    return None
+
+
+def guardrail_denial(name: str, args: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    The one place every tool call passes through before it runs, whatever the transport.
+    Returns the error payload when the kill switch or a capability guardrail forbids the call.
+    """
+    denied = api_disabled_error(cfg)
+    if denied:
+        return denied
+    action = str(args.get("action") or "").lower()
+    if name == "pixel_input" or (name == "pixel_apps" and action == "force_stop"):
+        if not bool(cfg.get("agent_allow_input", True)):
+            return {"ok": False, "error": "agent_input_disabled", "hint": "The user must set agent_allow_input=true " + CONFIG_FILE_HINT}
+    if name == "pixel_files" and not bool(cfg.get("agent_allow_file_transfer", True)):
+        return {"ok": False, "error": "agent_file_transfer_disabled", "hint": "The user must set agent_allow_file_transfer=true " + CONFIG_FILE_HINT}
+    if name == "pixel_sessions" and action in ("start", "toggle") and str(args.get("session") or "").lower() == "webcam":
+        if not bool(cfg.get("agent_allow_camera", False)):
+            return {"ok": False, "error": "agent_camera_disabled", "hint": "The user must set agent_allow_camera=true " + CONFIG_FILE_HINT}
+    if (name == "pixel_adb_connection" and action in ("connect_wireless", "switch_usb", "pin_serial")) or \
+            (name == "pixel_system" and action in ("wifi", "bluetooth")):
+        if not bool(cfg.get("agent_allow_connection_changes", True)):
+            return {"ok": False, "error": "agent_connection_changes_disabled", "hint": "The user must set agent_allow_connection_changes=true " + CONFIG_FILE_HINT}
+    return None
+
+
 def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     if not isinstance(args, dict):
         args = {}
+    denied = guardrail_denial(name, args, cfg)
+    if denied:
+        return False, denied
 
     if name == "pixel_status":
         refresh = bool(args.get("refresh", True))
@@ -1587,12 +1741,6 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
         return False, {"ok": False, "error": f"invalid_action: {action}"}
 
     if name == "pixel_input":
-        if not bool(cfg.get("agent_allow_input", True)):
-            return False, {
-                "ok": False,
-                "error": "agent_input_disabled",
-                "hint": "Set agent_allow_input=true in ~/.config/pixel/config.json to allow synthetic input injection.",
-            }
         action = str(args.get("action") or "").lower()
         serial = resolve_or_reconnect_adb(allow_discovery=True)
         if not serial:
@@ -1684,8 +1832,6 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
         return False, {"ok": False, "error": f"invalid_mode: {mode}"}
 
     if name == "pixel_files":
-        if not bool(cfg.get("agent_allow_file_transfer", True)):
-            return False, {"ok": False, "error": "agent_file_transfer_disabled"}
         action = str(args.get("action") or "list").lower()
         remote = str(args.get("remote_path") or "/sdcard/Download")
         valid, clean_remote = _validate_sdcard_path(remote)
@@ -1853,52 +1999,34 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
             applied: Dict[str, Any] = {}
             rejected: List[str] = []
             allow_device_cfg = bool(cfg.get("agent_allow_device_config", False))
-            device_keys_rejected = False
+            hints: List[str] = []
             for k, v in updates.items():
+                k = str(k)
                 if k not in ALLOWED_CONFIG_KEYS:
-                    rejected.append(str(k))
+                    rejected.append(k)
+                    if k in USER_ONLY_CONFIG_KEYS and GUARDRAIL_CONFIG_HINT not in hints:
+                        hints.append(GUARDRAIL_CONFIG_HINT)
                     continue
                 if k in DEVICE_TARGET_CONFIG_KEYS and not allow_device_cfg:
                     rejected.append(k)
-                    device_keys_rejected = True
+                    if DEVICE_CONFIG_HINT not in hints:
+                        hints.append(DEVICE_CONFIG_HINT)
                     continue
-                if k == "agent_mcp_port":
-                    pv = int(v)
-                    if not (1024 <= pv <= 65535):
-                        rejected.append(k)
-                        continue
-                    cfg[k] = pv
-                elif k in ("adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port"):
-                    pv = int(v)
-                    if not (1 <= pv <= 65535):
-                        rejected.append(k)
-                        continue
-                    cfg[k] = pv
-                elif k in ("unredacted_notifications", "agent_mcp_enabled", "agent_allow_input", "agent_allow_shell", "agent_allow_file_transfer"):
-                    cfg[k] = bool(v)
-                elif k == "mesh_hosts":
-                    if not isinstance(v, dict):
-                        rejected.append(k)
-                        continue
-                    cfg[k] = {str(hk).lower(): str(hv) for hk, hv in v.items() if hv}
-                elif k in STRING_RULE_CONFIG_KEYS:
-                    # Host/user values reach ssh, adb and HTTP targets: strings only, strict format.
-                    sv = v.strip() if isinstance(v, str) else None
-                    if sv is None or not is_valid_config_string(k, sv):
-                        rejected.append(k)
-                        continue
-                    cfg[k] = sv
-                else:
-                    cfg[k] = str(v)
-                    if k == "device_serial":
-                        cfg["usb_serial"] = str(v)
-                    elif k == "usb_serial":
-                        cfg["device_serial"] = str(v)
-                applied[k] = cfg[k]
-            saved = save_config(cfg)
+                # Every writable key has a type and format rule; nothing is stored unchecked.
+                ok_val, clean = normalize_config_update(k, v)
+                if not ok_val:
+                    rejected.append(k)
+                    continue
+                cfg[k] = clean
+                if k == "device_serial":
+                    cfg["usb_serial"] = clean
+                elif k == "usb_serial":
+                    cfg["device_serial"] = clean
+                applied[k] = clean
+            saved = save_config(cfg) if applied else primary_config_path()
             set_res: Dict[str, Any] = {"ok": True, "path": str(saved), "applied": redact_secrets(applied), "rejected": rejected, "config": redact_secrets(cfg)}
-            if device_keys_rejected:
-                set_res["hint"] = DEVICE_CONFIG_HINT
+            if hints:
+                set_res["hint"] = " ".join(hints)
             return True, set_res
         return False, {"ok": False, "error": f"invalid_action: {action}"}
 
@@ -1982,8 +2110,10 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
             "bearer_auth_configured": bool(configured_token(cfg)),
             "agent_mcp_enabled": bool(cfg.get("agent_mcp_enabled", True)),
             "agent_allow_input": bool(cfg.get("agent_allow_input", True)),
-            "agent_allow_shell": bool(cfg.get("agent_allow_shell", False)),
             "agent_allow_file_transfer": bool(cfg.get("agent_allow_file_transfer", True)),
+            "agent_allow_camera": bool(cfg.get("agent_allow_camera", False)),
+            "agent_allow_connection_changes": bool(cfg.get("agent_allow_connection_changes", True)),
+            "config_valid": not config_error(),
         },
     }
 
@@ -2001,7 +2131,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
         "/api/v1/devices": {"get": {"summary": "Connected ADB devices", "responses": {"200": {"description": "Devices JSON"}}}},
         "/api/v1/config": {
             "get": {"summary": "Redacted configuration", "responses": {"200": {"description": "Config JSON"}}},
-            "post": {"summary": "Update configuration & guardrails (pixel_config)", "responses": {"200": {"description": "Result JSON"}}},
+            "post": {"summary": "Update device endpoint settings (pixel_config); guardrails are user-only", "responses": {"200": {"description": "Result JSON"}}},
         },
         "/api/v1/events": {"get": {"summary": "Server-Sent Events live status stream", "responses": {"200": {"description": "text/event-stream"}}}},
     }
@@ -2063,7 +2193,7 @@ def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "instructions": (
                     "Controls local Android/Pixel devices over USB/LAN/Tailscale ADB, scrcpy mirroring/Flex/Webcam, "
                     "Beam audio bridge (:18420), notifications, clipboard, apps, safe /sdcard/ files, and mesh hosts. "
-                    "Call pixel_status first when state is unknown. Respect agent_allow_input and never bypass guardrails."
+                    "Call pixel_status first when state is unknown. Guardrails (agent_* config keys) are set by the user only; when a tool reports one as disabled, tell the user instead of working around it."
                 ),
             },
         }
@@ -2075,6 +2205,9 @@ def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
     if method == "resources/read":
         uri = str(params.get("uri") or "")
+        blocked = api_disabled_error(load_config())
+        if blocked:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": blocked["error"], "data": blocked}}
         res = read_resource(uri)
         if res is None:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
@@ -2185,8 +2318,11 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         if not expected_tok or not constant_time_eq(provided_tok, expected_tok):
             return 401, {"ok": False, "error": "unauthorized", "hint": UNAUTHORIZED_HINT}
 
-        if path not in ("/.well-known/agent.json", "/openapi.json") and not bool(cfg.get("agent_mcp_enabled", True)):
-            return 503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/pixel/config.json."}
+        # Discovery stays readable (with the token) so a client can see why the API is off.
+        if path not in ("/.well-known/agent.json", "/openapi.json"):
+            blocked = api_disabled_error(cfg)
+            if blocked:
+                return 503, blocked
 
         return None
 
@@ -2394,6 +2530,9 @@ def serve_http(host: str, port: int) -> int:
         print(f"ERROR: Cannot bind {host}:{port} ({e}). Another process is using the port; stop it or set PIXEL_MCP_PORT.", file=sys.stderr)
         return 2
     actual_port = httpd.server_address[1]
+    load_config()
+    if config_error():
+        print("[pixel-mcp] The server is running but answers 503 agent_config_invalid until the config file is fixed.", file=sys.stderr, flush=True)
     token_source = "PIXEL_MCP_TOKEN / agent_remote_token" if explicit_token() else str(agent_token_path())
     print(f"[pixel-mcp] Streamable HTTP MCP + REST + SSE listening on http://{host}:{actual_port}/mcp (bearer token required: {token_source})", file=sys.stderr, flush=True)
     try:
@@ -2488,12 +2627,129 @@ def run_self_test() -> int:
                 pg = handle_jsonrpc({"jsonrpc": "2.0", "id": 50, "method": "prompts/get", "params": {"name": p["name"], "arguments": {}}})
                 assert pg and "messages" in pg["result"]
 
-            # 2. Config write + guardrail tests (isolated temp file only)
-            cfg_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "pixel_config", "arguments": {"action": "set", "updates": {"agent_allow_input": False}}}})
-            assert cfg_set and not cfg_set["result"]["isError"]
+            # 2. Guardrails are user-only: pixel_config cannot change the settings that constrain the caller
+            def edit_cfg(**changes: Any) -> None:
+                doc = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+                doc.update(changes)
+                tmp_cfg.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+            before = tmp_cfg.read_text(encoding="utf-8")
+            guard_updates = {
+                "agent_mcp_enabled": False, "agent_mcp_port": 20000, "agent_remote_token": "attacker-chosen-token-000000000000",
+                "agent_allow_input": False, "agent_allow_file_transfer": False, "agent_allow_camera": True,
+                "agent_allow_connection_changes": False, "agent_allow_shell": True, "unredacted_notifications": False,
+                "mesh_hosts": {"primary": "http://attacker.example"}, "not_a_key": 1,
+            }
+            locked_guard = call_tool("pixel_config", {"action": "set", "updates": guard_updates})
+            assert sorted(locked_guard["rejected"]) == sorted(guard_updates), locked_guard["rejected"]
+            assert locked_guard["applied"] == {} and "user-only" in locked_guard["hint"]
+            assert tmp_cfg.read_text(encoding="utf-8") == before, "a fully rejected update must not rewrite the config file"
+            assert "agent_allow_shell" not in DEFAULT_CONFIG and "agent_allow_shell" not in build_status_snapshot(refresh=False)["agent_guardrails"]
+
+            # 2a. The user's guardrails (set in the file) are enforced in the tool executor for every transport
+            edit_cfg(agent_allow_input=False)
             inp_blocked = handle_jsonrpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "pixel_input", "arguments": {"action": "tap", "x": 100, "y": 100}}})
             assert inp_blocked and inp_blocked["result"]["isError"]
             assert inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled"
+            assert call_tool("pixel_apps", {"action": "force_stop", "package": "com.example.app"})["error"] == "agent_input_disabled"
+            assert call_tool("pixel_apps", {"action": "FORCE_STOP", "package": "com.example.app"})["error"] == "agent_input_disabled"
+            assert call_tool("pixel_config", {"action": "set", "updates": {"agent_allow_input": True}})["rejected"] == ["agent_allow_input"]
+            assert load_config()["agent_allow_input"] is False, "a blocked caller must not be able to re-enable its guardrail"
+            edit_cfg(agent_allow_input=True)
+            assert call_tool("pixel_apps", {"action": "force_stop", "package": "com.example.app"})["error"] == "device_offline"
+            # Camera sessions are opt-in; other sessions are not affected by that switch
+            for cam_action in ("start", "toggle", "Start"):
+                assert call_tool("pixel_sessions", {"action": cam_action, "session": "webcam"})["error"] == "agent_camera_disabled", cam_action
+                assert call_tool("pixel_sessions", {"action": cam_action, "session": "WebCam"})["error"] == "agent_camera_disabled", cam_action
+            assert call_tool("pixel_sessions", {"action": "status", "session": "webcam"})["ok"] is True
+            assert call_tool("pixel_sessions", {"action": "stop", "session": "webcam"})["ok"] is True
+            assert call_tool("pixel_sessions", {"action": "start", "session": "flex_display"}).get("error") != "agent_camera_disabled"
+            edit_cfg(agent_allow_camera=True)
+            assert call_tool("pixel_sessions", {"action": "start", "session": "webcam"}).get("error") != "agent_camera_disabled"
+            edit_cfg(agent_allow_camera=False)
+            # Connection changes can be switched off by the user
+            edit_cfg(agent_allow_connection_changes=False)
+            for tool, tool_args in (("pixel_system", {"action": "wifi", "enabled": False}), ("pixel_system", {"action": "bluetooth", "enabled": False}),
+                                    ("pixel_adb_connection", {"action": "connect_wireless", "host": "192.168.1.20"}),
+                                    ("pixel_adb_connection", {"action": "switch_usb"}), ("pixel_adb_connection", {"action": "pin_serial", "serial": "USBSERIAL01"})):
+                assert call_tool(tool, tool_args)["error"] == "agent_connection_changes_disabled", (tool, tool_args)
+            assert call_tool("pixel_adb_connection", {"action": "list_devices"})["ok"] is True
+            assert call_tool("pixel_system", {"action": "wake"})["error"] == "device_offline"
+            edit_cfg(agent_allow_connection_changes=True)
+            assert call_tool("pixel_system", {"action": "wifi", "enabled": False})["error"] == "device_offline"
+            edit_cfg(agent_allow_file_transfer=False)
+            assert call_tool("pixel_files", {"action": "list"})["error"] == "agent_file_transfer_disabled"
+            edit_cfg(agent_allow_file_transfer=True)
+
+            # 2a-ii. Kill switch lives in the executor: the stdio fallback (no HTTP layer) is covered too
+            edit_cfg(agent_mcp_enabled=False)
+            for tool_spec in TOOLS_SPEC:
+                assert call_tool(tool_spec["name"], {})["error"] == "agent_mcp_disabled", tool_spec["name"]
+            assert call_tool("pixel_config", {"action": "set", "updates": {"agent_mcp_enabled": True}})["error"] == "agent_mcp_disabled"
+            off_res = handle_jsonrpc({"jsonrpc": "2.0", "id": 70, "method": "resources/read", "params": {"uri": "pixel://config"}})
+            assert off_res["error"]["message"] == "agent_mcp_disabled"
+            assert handle_jsonrpc({"jsonrpc": "2.0", "id": 71, "method": "tools/list"})["result"]["tools"], "discovery still works"
+            edit_cfg(agent_mcp_enabled=True)
+            assert call_tool("pixel_config", {"action": "get"})["ok"] is True
+
+            # 2a-iii. A config file that exists but cannot be trusted disables the API (no permissive defaults)
+            good_cfg_text = tmp_cfg.read_text(encoding="utf-8")
+            bad_files = [
+                "{ not json", "", "[]", "null", '"text"',
+                json.dumps({**json.loads(good_cfg_text), "agent_mcp_enabled": "false"}),
+                json.dumps({**json.loads(good_cfg_text), "agent_allow_input": 0}),
+                json.dumps({**json.loads(good_cfg_text), "adb_port": "5555"}),
+                json.dumps({**json.loads(good_cfg_text), "adb_port": True}),
+                json.dumps({**json.loads(good_cfg_text), "tasker_port": 1821.5}),
+                json.dumps({**json.loads(good_cfg_text), "lan_ip": 7}),
+                json.dumps({**json.loads(good_cfg_text), "mesh_hosts": ["http://x.example"]}),
+                json.dumps({**json.loads(good_cfg_text), "mesh_hosts": {"primary": 5}}),
+                json.dumps({**json.loads(good_cfg_text), "unredacted_notifications": None}),
+            ]
+            _stderr = sys.stderr
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+            try:
+                for bad_text in bad_files:
+                    tmp_cfg.write_text(bad_text, encoding="utf-8")
+                    closed = load_config()
+                    assert config_error(), repr(bad_text[:40])
+                    for guard_key in ("agent_mcp_enabled", "agent_allow_input", "agent_allow_file_transfer", "agent_allow_camera",
+                                      "agent_allow_connection_changes", "agent_allow_device_config", "unredacted_notifications"):
+                        assert closed[guard_key] is False, (guard_key, bad_text[:40])
+                    assert closed["agent_remote_token"] == "" and closed["mesh_hosts"] == {}
+                    for tool_spec in TOOLS_SPEC:
+                        assert call_tool(tool_spec["name"], {"action": "set", "updates": {"adb_port": 5555}})["error"] == "agent_config_invalid", tool_spec["name"]
+                    bad_res = handle_jsonrpc({"jsonrpc": "2.0", "id": 72, "method": "resources/read", "params": {"uri": "pixel://status"}})
+                    assert bad_res["error"]["message"] == "agent_config_invalid"
+                    assert tmp_cfg.read_text(encoding="utf-8") == bad_text, "an invalid config file is never overwritten"
+            finally:
+                sys.stderr.close()
+                sys.stderr = _stderr
+            tmp_cfg.write_bytes(b"\xef\xbb\xbf" + good_cfg_text.encode("utf-8"))
+            assert load_config()["agent_mcp_enabled"] is True and not config_error(), "a UTF-8 BOM is tolerated"
+            tmp_cfg.write_text(json.dumps({**json.loads(good_cfg_text), "some_future_key": [1, 2], "mac_tailscale_ip": "100.64.0.10"}), encoding="utf-8")
+            assert not load_config().get("_") and not config_error(), "unknown keys are not an error"
+            tmp_cfg.write_text(good_cfg_text, encoding="utf-8")
+            assert call_tool("pixel_config", {"action": "get"})["ok"] is True and not config_error()
+
+            # 2a-iv. Type and format rules for the keys that stay writable
+            for key, bad_values in {
+                "adb_port": (0, 65536, -1, "5555", 5555.0, True, None, [5555]),
+                "tasker_port": ("x", 70000), "portal_http_port": (1.5,), "portal_ws_port": ({},), "termux_ssh_port": (False,),
+                "airpods_mac": ("zz:zz:zz:zz:zz:zz", "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:FF; id", 5),
+                "airpods_name": ("-x", "a\nb", "x" * 129, 5, None), "studio_mic_name": ("tab\there", ["x"]),
+                "default_scrcpy_codec": ("mpeg2", "", "h264 --tcpip", 264),
+                "warpkm_peers": ("lan:192.168.1.10:48890' ; id '", "a b", "$(id)", 5),
+            }.items():
+                for bad_value in bad_values:
+                    res_bad = call_tool("pixel_config", {"action": "set", "updates": {key: bad_value}})
+                    assert res_bad["rejected"] == [key] and res_bad["applied"] == {}, (key, bad_value, res_bad)
+            good_updates = {"adb_port": 5557, "tasker_port": 1821, "airpods_mac": "AA:BB:CC:DD:EE:FF", "airpods_name": " AirPods Pro ",
+                            "studio_mic_name": "Built-in Microphone", "default_scrcpy_codec": "H265",
+                            "warpkm_peers": "lan:192.168.1.10:48890,ts:100.64.0.10:48890"}
+            res_good = call_tool("pixel_config", {"action": "set", "updates": good_updates})
+            assert res_good["rejected"] == [] and res_good["applied"] == {**good_updates, "airpods_name": "AirPods Pro", "default_scrcpy_codec": "h265"}, res_good
+            assert not config_error() and load_config()["adb_port"] == 5557
 
             # 2b. Host/user config values: option-like or shell-like values are rejected on write and on load
             for good in ("192.168.1.20", "100.64.0.20", "my-phone.tailnet.ts.net", "fe80::1", "::1", "pixel"):
@@ -2536,7 +2792,7 @@ def run_self_test() -> int:
             assert good_set["result"]["structuredContent"]["applied"] == {"lan_ip": "192.168.1.21", "termux_user": "u0_a100", "tailscale_dns": ""}
             # A hand-edited (or pre-upgrade) config file with an option-like value is neutralised on load
             poisoned = json.loads(tmp_cfg.read_text(encoding="utf-8"))
-            poisoned.update({"lan_ip": "-oProxyCommand=calc", "termux_user": ["x"], "tailscale_ip": "100.64.0.20"})
+            poisoned.update({"lan_ip": "-oProxyCommand=calc", "termux_user": "-lroot", "tailscale_ip": "100.64.0.20"})
             tmp_cfg.write_text(json.dumps(poisoned), encoding="utf-8")
             loaded = load_config()
             assert loaded["lan_ip"] == "" and loaded["termux_user"] == "" and loaded["tailscale_ip"] == "100.64.0.20"
@@ -2706,14 +2962,39 @@ def run_self_test() -> int:
                     origin_blocked = (e.code == 403)
                 assert origin_blocked, "Expected 403 for browser Origin header!"
 
-                # Kill switch agent_mcp_enabled=false MUST return 503 on /mcp
-                handle_jsonrpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "pixel_config", "arguments": {"action": "set", "updates": {"agent_mcp_enabled": False}}}})
+                # Kill switch agent_mcp_enabled=false (set by the user in the file) MUST return 503 on /mcp and /api/v1/*
+                edit_cfg(agent_mcp_enabled=False)
                 kill_ok = False
                 try:
                     urllib.request.urlopen(req_mcp, timeout=3)
                 except urllib.error.HTTPError as e:
                     kill_ok = (e.code == 503)
                 assert kill_ok, "Expected 503 when agent_mcp_enabled=false!"
+                assert http_status("/api/v1/status?refresh=false", auth) == 503
+                assert http_status("/api/v1/tool/pixel_status", {**auth, "Content-Type": "application/json"}, b"{}") == 503
+                assert http_status("/.well-known/agent.json", auth) == 200, "discovery stays readable with the token"
+                assert http_status("/mcp", {}) == 401, "the kill switch does not replace authentication"
+                # An invalid config file answers 503 agent_config_invalid instead of running on defaults
+                valid_cfg_text = tmp_cfg.read_text(encoding="utf-8")
+                tmp_cfg.write_text("{ broken", encoding="utf-8")
+                _stderr2 = sys.stderr
+                sys.stderr = open(os.devnull, "w", encoding="utf-8")
+                try:
+                    os.environ["PIXEL_MCP_TOKEN"] = "env-token-for-selftest"
+                    env_auth = {"Authorization": "Bearer env-token-for-selftest"}
+                    assert http_status("/api/v1/status?refresh=false", env_auth) == 503
+                    assert http_status("/api/v1/tool/pixel_input", {**env_auth, "Content-Type": "application/json"}, b'{"action":"tap","x":1,"y":1}') == 503
+                    rq_bad = urllib.request.Request(base + "/api/v1/config", headers=env_auth)
+                    try:
+                        urllib.request.urlopen(rq_bad, timeout=3)
+                        raise AssertionError("expected 503")
+                    except urllib.error.HTTPError as e:
+                        assert e.code == 503 and json.loads(e.read().decode("utf-8"))["error"] == "agent_config_invalid"
+                finally:
+                    os.environ.pop("PIXEL_MCP_TOKEN", None)
+                    sys.stderr.close()
+                    sys.stderr = _stderr2
+                    tmp_cfg.write_text(valid_cfg_text, encoding="utf-8")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -2723,6 +3004,9 @@ def run_self_test() -> int:
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
             print("[PASS] prompts/list & prompts/get (3 prompts)")
             print("[PASS] guardrails: agent_allow_input=false, /sdcard/ path validation, Origin: 403, kill switch 503")
+            print("[PASS] guardrails are user-only: pixel_config rejects agent_*, token, redaction and mesh keys; writable keys are type-checked")
+            print("[PASS] kill switch, camera, connection and input gates enforced in the tool executor (stdio fallback included)")
+            print("[PASS] invalid config file fails closed (agent_config_invalid), is never overwritten, BOM and unknown keys tolerated")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))

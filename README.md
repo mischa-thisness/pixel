@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Standalone HTTP MCP:** Zero-dependency Python 3.9+ stdlib server (`mcp/pixel_mcp.py`, macOS/Windows/Linux, proxying live `:18434/mcp` with full standalone ADB/scrcpy/Beam/config fallback) + native zero-Python `PixelWin.exe --mcp` (Windows) and `pixel mcp` (macOS).
   - **12 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over ADB connections, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, 3-tier clipboard sync, apps/URLs, guarded touch/key input, screenshots/UI XML capture, sandboxed `/sdcard/` file transfers, device system toggles, peer mesh hosts, and config guardrails.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/pixel/SKILL.md](skills/pixel/SKILL.md).
-  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF blocking (`403`), `Cache-Control: no-store`, mandatory constant-time Bearer token on every route (generated on first run, `~/.config/pixel/agent-token`), master kill switch (`agent_mcp_enabled`), `agent_allow_input` / `agent_allow_shell` (default `false`) / `/sdcard/` sandbox, and automatic secret redaction.
+  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF blocking (`403`), `Cache-Control: no-store`, mandatory constant-time Bearer token on every route (generated on first run, `~/.config/pixel/agent-token`), user-only guardrails that the API itself cannot change (kill switch `agent_mcp_enabled`, `agent_allow_input`, `agent_allow_file_transfer`, `agent_allow_camera`, `agent_allow_connection_changes`), `/sdcard/` sandbox, and automatic secret redaction.
 
 - **1:1 Cross-OS Desktop Control Center (macOS `Pixel.app` + Windows `PixelWin`):**
   - Unified 400×708 dark-glass popover/flyout and 4-state SF Symbol menu bar / system tray icons across macOS and Windows 11.
@@ -103,7 +103,7 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http
 | `pixel_files` | No | Safe `list`, `push`, `pull` strictly inside `/sdcard/` or `/storage/emulated/0/`; local files only inside `~/Pixel/Transfers` (`transfer_dir`) |
 | `pixel_system` | No | `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume` |
 | `pixel_mesh_command` | No | `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts |
-| `pixel_config` | No | `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails |
+| `pixel_config` | No | `get` (secrets redacted) or `set` device endpoint settings in `~/.config/pixel/config.json` (ports, Termux user, codec, audio device names). Guardrails, tokens and mesh hosts are user-only and cannot be set here |
 
 - **4 Live Resources (`resources/read`):** `pixel://status`, `pixel://sessions`, `pixel://devices`, `pixel://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `start-flex-workspace`, `diagnose-adb-and-scrcpy`, `capture-and-triage-phone`.
@@ -114,7 +114,7 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http
 - **Launch a Flex Virtual Display + Beam audio bridge (Write):** *"Start a 1280×960 Flex Display virtual workspace using H.264, launch my messaging app inside it, and route phone audio through Sonos Beam."* → calls `pixel_sessions(action="start", session="flex_display", ...)`, `pixel_apps(action="launch", ...)`, and `pixel_sessions(action="start", session="audio_bridge")`.
 - **Triage notifications, clipboard & screen state (Read + Write):** *"List my unread notifications, capture a screenshot and UI XML tree of the current screen, and push this link to my Android clipboard."* → calls `pixel_notifications(action="list")`, `pixel_capture`, and `pixel_clipboard(action="set", ...)`.
 - **Transfer files safely inside `/sdcard/` (Write + Guardrail):** *"Pull my latest voice memo from `/sdcard/Recordings/` or push a PDF into `/sdcard/Download/`."* → calls `pixel_files` (strict path sandbox rejects any access outside `/sdcard/` or `/storage/emulated/0/` on the phone, and outside `~/Pixel/Transfers` on the computer).
-- **Adjust device settings with strict execution guardrails (Write + Guardrail):** *"Enable Do Not Disturb and lower screen brightness to 30%."* → calls `pixel_system`, while raw shell access stays off by default (`agent_allow_shell: false`) and touch/key automation respects `agent_allow_input`.
+- **Adjust device settings with strict execution guardrails (Write + Guardrail):** *"Enable Do Not Disturb and lower screen brightness to 30%."* → calls `pixel_system`, using validated, parameterised commands only (there is no raw shell tool), while touch/key automation respects `agent_allow_input`.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -259,15 +259,17 @@ Both `Pixel.app`, `PixelWin.exe`, and `mcp/pixel_mcp.py` share the exact same co
 
 1. **Zero-Config USB Auto-Detect:** Leave `"device_serial": ""` (default) to automatically select the first online USB device (or set `PIXEL_ADB_SERIAL` / `"device_serial"` to pin a specific device).
 2. **Wireless LAN & Tailscale ADB:** Set `"lan_ip"` (e.g. `"192.168.1.20"`) and/or `"tailscale_ip"` (e.g. `"100.64.0.20"`) for automatic rotating-port `adb mdns services` and WAN Tailscale reconnection.
-3. **AI Agent & MCP Guardrails:**
-   - `"agent_mcp_enabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
+3. **AI Agent & MCP Guardrails** (user-only: none of the `agent_*` keys, `unredacted_notifications`, `transfer_dir` or `mesh_hosts` can be changed through `pixel_config` or any other API call; edit the file yourself):
+   - `"agent_mcp_enabled"` (default `true`): Master kill switch. When `false`, `/mcp` and `/api/v1/*` answer `503 agent_mcp_disabled` and the stdio servers refuse every tool call, also when the desktop app is not running.
    - `"agent_mcp_port"` (default `18434`, env `PIXEL_MCP_PORT`): Loopback HTTP MCP/REST/SSE port. If the port is already in use the server does not start (it never moves to another port); the reason is written to the app log.
    - `"agent_remote_token"` (default `""`, env `PIXEL_MCP_TOKEN`): Bearer token required on every request, loopback included. Leave blank to use the generated token in `~/.config/pixel/agent-token` (created on first start, readable only by you), or set your own strong secret. Binding to a non-loopback address (`PIXEL_MCP_HOST=0.0.0.0`) additionally requires that you set this key or `PIXEL_MCP_TOKEN` yourself.
-   - `"agent_allow_input"` (default `true`): Enable or block `pixel_input` tap/swipe/text/keyevent injection.
-   - `"agent_allow_shell"` (default `false`): Raw shell execution remains disabled by default.
+   - `"agent_allow_input"` (default `true`): Enable or block `pixel_input` tap/swipe/text/keyevent injection and `pixel_apps` `force_stop`.
+   - `"agent_allow_camera"` (default `false`): Must be `true` before an agent can start the `webcam` session (phone camera) through `pixel_sessions`. The tray/menu-bar and CLI controls are not affected.
+   - `"agent_allow_connection_changes"` (default `true`): Set to `false` to stop agents from toggling Wi-Fi/Bluetooth (`pixel_system`) and from changing the ADB transport (`pixel_adb_connection` `connect_wireless`, `switch_usb`, `pin_serial`). `reconnect` and `list_devices` stay available.
    - `"agent_allow_file_transfer"` (default `true`): Controls `pixel_files` (strictly confined to `/sdcard/` and `/storage/emulated/0/` on the phone, and to the transfer directory on the computer).
    - `"transfer_dir"` (default `""` = `~/Pixel/Transfers`, env `PIXEL_TRANSFER_DIR`): The only local directory `pixel_files` may push from or pull into (plus `<temp>/pixel-captures` for captures). Put files there before asking an agent to push them. Not changeable through `pixel_config`.
    - `"agent_allow_device_config"` (default `false`): When `false`, agents cannot change `device_serial`, `usb_serial`, `lan_ip`, `tailscale_ip` or `tailscale_dns` through `pixel_config`, and `connect_wireless` / `pin_serial` only accept the addresses already in this file. Not changeable through `pixel_config`.
+   - **Invalid config file = API off:** if the config file exists but is not valid JSON, or a known key has the wrong type (for example `"agent_mcp_enabled": "false"` or `"adb_port": "5555"`), the agent API is disabled (`503 agent_config_invalid`) and every guardrail is treated as off until you fix the file. The reason is written to the app log and shown as a banner; nothing falls back to the permissive defaults. The former `"agent_allow_shell"` key has been removed (it never gated anything; there is no raw shell tool) and is ignored if still present.
 4. **Termux Peer Mesh (`~/.config/pixel-mesh/config.env`):** Copy [config/pixel-mesh.env.example](config/pixel-mesh.env.example) and set `PIXEL_PRIMARY_URL`, `PIXEL_SECONDARY_URL`, `PIXEL_BOOKCAST_URL`, and `PIXEL_APOLLO_URL` for your own hosts.
 
 ---
@@ -276,7 +278,7 @@ Both `Pixel.app`, `PixelWin.exe`, and `mcp/pixel_mcp.py` share the exact same co
 
 - **Zero Cloud:** All ADB, `scrcpy`, Tasker/Termux, and MCP/REST/SSE traffic stays strictly on USB, your local LAN, or your private Tailscale mesh.
 - **Loopback-Only Default, Mandatory Token & CSRF Defense:** All HTTP endpoints bind to `127.0.0.1` by default, require `Authorization: Bearer <token>` on every route from every caller (`401 unauthorized` otherwise), reject browser `Origin:` headers (`403 browser_origin_forbidden`), and send `Cache-Control: no-store`.
-- **Least-Privilege Guardrails & Secret Redaction:** `pixel_files` enforces strict `/sdcard/` sandboxing with traversal checks and confines local files to the transfer directory (`~/Pixel/Transfers`), `pixel_input` is gated by `agent_allow_input`, and `pixel://config` / `GET /api/v1/config` automatically redact secret tokens.
+- **Least-Privilege Guardrails & Secret Redaction:** `pixel_files` enforces strict `/sdcard/` sandboxing with traversal checks and confines local files to the transfer directory (`~/Pixel/Transfers`), `pixel_input` is gated by `agent_allow_input`, guardrails are enforced inside the tool executor for every transport and cannot be changed through the API, and `pixel://config` / `GET /api/v1/config` automatically redact secret tokens.
 - **User-Isolated IPC:** macOS uses a `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`); Windows uses a user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`).
 
 See [SECURITY.md](SECURITY.md) for full details.

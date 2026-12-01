@@ -35,6 +35,115 @@ enum PixelValidation {
         key == "lan_ip" || key == "tailscale_ip" || key == "tailscale_dns" || key == "termux_user"
     }
 
+    // MARK: Config file types and pixel_config updates
+
+    private static let configPortKeys: Set<String> = ["adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port"]
+
+    /// Keys pixel_config may change. Guardrails (agent_*), the token, unredacted_notifications,
+    /// transfer_dir and the mesh keys are deliberately absent: an API caller must not be able to
+    /// change the settings that constrain it. The user changes those by editing the config file.
+    private static let agentWritableConfigKeys: Set<String> = [
+        "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns",
+        "adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port",
+        "termux_user", "airpods_mac", "airpods_name", "studio_mic_name",
+        "default_scrcpy_codec", "warpkm_peers"
+    ]
+
+    private static let userOnlyConfigKeys: Set<String> = [
+        "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input",
+        "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
+        "agent_allow_device_config", "unredacted_notifications", "transfer_dir", "mesh_hosts"
+    ]
+
+    static func isAgentWritableConfigKey(_ key: String) -> Bool { agentWritableConfigKeys.contains(key) }
+    static func isUserOnlyConfigKey(_ key: String) -> Bool { userOnlyConfigKeys.contains(key) }
+
+    static let guardrailConfigHint =
+        "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. "
+        + "Ask the user to edit the config file."
+
+    /// True only for a JSON true/false (JSONSerialization also bridges the numbers 0 and 1 to Bool).
+    static func isJSONBool(_ value: Any) -> Bool {
+        guard let n = value as? NSNumber else { return false }
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+    }
+
+    /// True only for a JSON integer: not a boolean, not a float, not a numeric string.
+    static func isJSONInt(_ value: Any) -> Bool {
+        guard let n = value as? NSNumber, !isJSONBool(value) else { return false }
+        return !CFNumberIsFloatType(n as CFNumber)
+    }
+
+    private static let configStringTypeKeys = [
+        "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns", "termux_user",
+        "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir"
+    ]
+    private static let configIntTypeKeys = [
+        "adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port", "agent_mcp_port"
+    ]
+    private static let configBoolTypeKeys = [
+        "unredacted_notifications", "agent_mcp_enabled", "agent_allow_input", "agent_allow_file_transfer",
+        "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config"
+    ]
+
+    /// Checks the JSON type of every known key in a parsed config file. Returns nil when all are
+    /// fine, otherwise a short reason. Unknown keys are ignored.
+    static func configTypeError(_ obj: [String: Any]) -> String? {
+        for key in configStringTypeKeys {
+            if let v = obj[key], !(v is String) { return "\"\(key)\" must be a string" }
+        }
+        for key in configIntTypeKeys {
+            if let v = obj[key], !isJSONInt(v) { return "\"\(key)\" must be an integer" }
+        }
+        for key in configBoolTypeKeys {
+            if let v = obj[key], !isJSONBool(v) { return "\"\(key)\" must be true or false" }
+        }
+        if let v = obj["mesh_hosts"] {
+            guard let dict = v as? [String: Any], dict.values.allSatisfy({ $0 is String }) else {
+                return "\"mesh_hosts\" must be an object of strings"
+            }
+        }
+        return nil
+    }
+
+    static let maxConfigNameLength = 128
+    private static let serialPattern = #"^[A-Za-z0-9._:-]{1,253}\z"#
+    private static let macPattern = #"^[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\z"#
+    private static let warpkmPeersPattern = #"^[A-Za-z0-9._:,\[\]-]{0,1024}\z"#
+
+    /// Type and format check for one pixel_config update (keep identical to normalize_config_update
+    /// in mcp/pixel_mcp.py and PixelValidation.cs). Returns the value to store, or nil when rejected.
+    static func normalizeConfigUpdate(_ key: String, _ value: Any) -> Any? {
+        if configPortKeys.contains(key) {
+            // JSON integer only: no booleans, floats or numeric strings.
+            guard isJSONInt(value), let n = value as? NSNumber else { return nil }
+            let port = n.intValue
+            return (1...65535).contains(port) ? port : nil
+        }
+        guard let raw = value as? String else { return nil }
+        var v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok: Bool
+        switch key {
+        case "lan_ip", "tailscale_ip", "tailscale_dns", "termux_user":
+            ok = isValidConfigString(key, v)
+        case "device_serial", "usb_serial":
+            ok = v.isEmpty || (matches(v, serialPattern) && !v.hasPrefix("-"))
+        case "airpods_mac":
+            ok = v.isEmpty || matches(v, macPattern)
+        case "airpods_name", "studio_mic_name":
+            ok = v.utf16.count <= maxConfigNameLength && !v.hasPrefix("-")
+                && !v.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        case "default_scrcpy_codec":
+            v = v.lowercased()
+            ok = v == "av1" || v == "h265" || v == "h264"
+        case "warpkm_peers":
+            ok = matches(v, warpkmPeersPattern)
+        default:
+            ok = false
+        }
+        return ok ? v : nil
+    }
+
     static let maxRemotePathBytes = 1024
     private static let remotePathRoots = ["/sdcard", "/storage/emulated/0"]
 

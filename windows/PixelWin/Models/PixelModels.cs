@@ -163,11 +163,16 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("agent_allow_input")]
     public bool AgentAllowInput { get; set; } = true;
 
-    [JsonPropertyName("agent_allow_shell")]
-    public bool AgentAllowShell { get; set; } = false;
-
     [JsonPropertyName("agent_allow_file_transfer")]
     public bool AgentAllowFileTransfer { get; set; } = true;
+
+    /// <summary>User-only: lets pixel_sessions start the phone camera (webcam session). Off by default.</summary>
+    [JsonPropertyName("agent_allow_camera")]
+    public bool AgentAllowCamera { get; set; } = false;
+
+    /// <summary>User-only: lets agents toggle Wi-Fi/Bluetooth and change the ADB transport (connect_wireless, switch_usb, pin_serial).</summary>
+    [JsonPropertyName("agent_allow_connection_changes")]
+    public bool AgentAllowConnectionChanges { get; set; } = true;
 
     /// <summary>User-only: lets pixel_config / pixel_adb_connection change which device is targeted.</summary>
     [JsonPropertyName("agent_allow_device_config")]

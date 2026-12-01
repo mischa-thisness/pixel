@@ -38,16 +38,6 @@ public sealed class PixelAgentServer : IDisposable
 
     private static readonly string[] SecretMarkers = { "token", "secret", "password", "passwd", "api_key", "apikey", "private_key" };
 
-    private static readonly HashSet<string> AllowedConfigKeys = new(StringComparer.Ordinal)
-    {
-        "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns",
-        "adb_port", "tasker_port", "portal_http_port", "portal_ws_port",
-        "termux_ssh_port", "termux_user", "airpods_mac", "airpods_name", "studio_mic_name",
-        "default_scrcpy_codec", "unredacted_notifications", "warpkm_peers",
-        "agent_mcp_enabled", "agent_mcp_port", "agent_allow_input",
-        "agent_allow_shell", "agent_allow_file_transfer", "mesh_hosts"
-    };
-
     private static readonly Regex PkgRegex = new(@"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+$", RegexOptions.Compiled);
     private static readonly Regex KeycodeRegex = new(@"^(?:[0-9]{1,3}|KEYCODE_[A-Z0-9_]+)$", RegexOptions.Compiled);
     private static readonly Regex SafeTagRegex = new(@"^[a-zA-Z0-9._-]{1,64}$", RegexOptions.Compiled);
@@ -268,15 +258,10 @@ public sealed class PixelAgentServer : IDisposable
                 return;
             }
 
-            // Master kill switch
-            if (!_engine.Config.AgentMcpEnabled)
+            // Master kill switch / invalid config file (also enforced again inside the tool executor)
+            if (ApiDisabledError() is { } disabled)
             {
-                await WriteJsonAsync(stream, 503, new
-                {
-                    ok = false,
-                    error = "agent_mcp_disabled",
-                    hint = "Set agent_mcp_enabled=true in ~/.config/pixel/config.json to re-enable MCP/REST control."
-                }, null, method == "HEAD", ct).ConfigureAwait(false);
+                await WriteJsonAsync(stream, 503, disabled.Payload, null, method == "HEAD", ct).ConfigureAwait(false);
                 return;
             }
 
@@ -474,7 +459,8 @@ public sealed class PixelAgentServer : IDisposable
                         ["instructions"] =
                             "Controls local Android/Pixel devices over USB/LAN/Tailscale ADB, scrcpy mirroring/Flex/Webcam, " +
                             "Beam audio bridge (:18420), notifications, clipboard, apps, safe /sdcard/ files, and mesh hosts. " +
-                            "Call pixel_status first when state is unknown."
+                            "Call pixel_status first when state is unknown. Guardrails (agent_* config keys) are set by the user only; " +
+                            "when a tool reports one as disabled, tell the user instead of working around it."
                     });
                 }
                 case "ping":
@@ -489,6 +475,13 @@ public sealed class PixelAgentServer : IDisposable
                 case "resources/read":
                 {
                     string uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    _engine.LoadConfig();
+                    if (ApiDisabledError() is { } blocked)
+                    {
+                        var rpcErr = JsonRpcError(idNode, -32000, blocked.Error);
+                        rpcErr["error"]!["data"] = JsonSerializer.SerializeToNode(blocked.Payload, CompactJson);
+                        return rpcErr;
+                    }
                     var res = await ReadResourceAsync(uri).ConfigureAwait(false);
                     if (res == null)
                         return JsonRpcError(idNode, -32602, $"Unknown resource URI: {uri}");
@@ -599,8 +592,9 @@ public sealed class PixelAgentServer : IDisposable
                 agent_mcp_enabled = cfg.AgentMcpEnabled,
                 agent_mcp_port = Port,
                 agent_allow_input = cfg.AgentAllowInput,
-                agent_allow_shell = cfg.AgentAllowShell,
-                agent_allow_file_transfer = cfg.AgentAllowFileTransfer
+                agent_allow_file_transfer = cfg.AgentAllowFileTransfer,
+                agent_allow_camera = cfg.AgentAllowCamera,
+                agent_allow_connection_changes = cfg.AgentAllowConnectionChanges
             }
         };
         if (includeNotifications)
@@ -608,10 +602,60 @@ public sealed class PixelAgentServer : IDisposable
         return dict;
     }
 
+    private const string ConfigFileHint = "in ~/.config/pixel/config.json (user-only; not changeable through pixel_config).";
+
+    /// <summary>Kill switch and fail-closed config check shared by every transport (HTTP, stdio fallback).</summary>
+    private (string Error, object Payload)? ApiDisabledError()
+    {
+        if (_engine.ConfigError is string cfgErr)
+        {
+            return ("agent_config_invalid", new
+            {
+                ok = false,
+                error = "agent_config_invalid",
+                detail = cfgErr,
+                hint = "The config file exists but is not valid, so the agent API is disabled. Ask the user to fix or remove it."
+            });
+        }
+        if (!_engine.Config.AgentMcpEnabled)
+            return ("agent_mcp_disabled", new { ok = false, error = "agent_mcp_disabled", hint = "The user must set agent_mcp_enabled=true " + ConfigFileHint });
+        return null;
+    }
+
+    private static string LowerStringArg(JsonObject args, string key) =>
+        args.TryGetPropertyValue(key, out var n) && n is JsonValue v && v.TryGetValue<string>(out string? s) && s != null
+            ? s.ToLowerInvariant()
+            : "";
+
+    /// <summary>
+    /// The one place every tool call passes through before it runs, whatever the transport.
+    /// Returns the error payload when the kill switch or a capability guardrail forbids the call.
+    /// </summary>
+    private object? GuardrailDenial(string name, JsonObject args, PixelBridgeConfig cfg)
+    {
+        if (ApiDisabledError() is { } disabled) return disabled.Payload;
+
+        string action = LowerStringArg(args, "action");
+        if ((name == "pixel_input" || (name == "pixel_apps" && action == "force_stop")) && !cfg.AgentAllowInput)
+            return new { ok = false, error = "agent_input_disabled", hint = "The user must set agent_allow_input=true " + ConfigFileHint };
+        if (name == "pixel_files" && !cfg.AgentAllowFileTransfer)
+            return new { ok = false, error = "agent_file_transfer_disabled", hint = "The user must set agent_allow_file_transfer=true " + ConfigFileHint };
+        if (name == "pixel_sessions" && action is "start" or "toggle" && LowerStringArg(args, "session") == "webcam" && !cfg.AgentAllowCamera)
+            return new { ok = false, error = "agent_camera_disabled", hint = "The user must set agent_allow_camera=true " + ConfigFileHint };
+        bool connectionChange =
+            (name == "pixel_adb_connection" && action is "connect_wireless" or "switch_usb" or "pin_serial")
+            || (name == "pixel_system" && action is "wifi" or "bluetooth");
+        if (connectionChange && !cfg.AgentAllowConnectionChanges)
+            return new { ok = false, error = "agent_connection_changes_disabled", hint = "The user must set agent_allow_connection_changes=true " + ConfigFileHint };
+        return null;
+    }
+
     public async Task<(bool Ok, object Result)> ExecuteToolAsync(string name, JsonObject args)
     {
         _engine.LoadConfig();
         var cfg = _engine.Config;
+        if (GuardrailDenial(name, args, cfg) is { } denied)
+            return (false, denied);
 
         switch (name)
         {
@@ -1143,7 +1187,7 @@ public sealed class PixelAgentServer : IDisposable
                     hosts[alias] = url.TrimEnd('/');
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
-                    UpdateConfigOnDisk(new JsonObject { ["mesh_hosts"] = mhNode });
+                    PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
                     return (true, new { ok = true, alias, url = hosts[alias], hosts });
                 }
                 if (action == "remove_host")
@@ -1152,7 +1196,7 @@ public sealed class PixelAgentServer : IDisposable
                     bool removed = hosts.Remove(alias);
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
-                    UpdateConfigOnDisk(new JsonObject { ["mesh_hosts"] = mhNode });
+                    PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
                     return (true, new { ok = true, alias, removed, hosts });
                 }
                 if (action == "probe_status")
@@ -1197,14 +1241,16 @@ public sealed class PixelAgentServer : IDisposable
                     if (args["updates"] is not JsonObject updates || updates.Count == 0)
                         return (false, new { ok = false, error = "updates object is required" });
                     var (applied, rejected) = UpdateConfigOnDisk(updates, allowDeviceKeys: cfg.AgentAllowDeviceConfig);
-                    bool deviceKeysRejected = !cfg.AgentAllowDeviceConfig && rejected.Any(PixelValidation.IsDeviceTargetConfigKey);
+                    var hints = new List<string>();
+                    if (rejected.Any(PixelValidation.IsUserOnlyConfigKey)) hints.Add(PixelValidation.GuardrailConfigHint);
+                    if (!cfg.AgentAllowDeviceConfig && rejected.Any(PixelValidation.IsDeviceTargetConfigKey)) hints.Add(PixelValidation.DeviceConfigHint);
                     return (true, new
                     {
                         ok = true,
                         path = PixelEngine.ResolvePrimaryConfigPath(),
                         applied = RedactNode(applied),
                         rejected,
-                        hint = deviceKeysRejected ? PixelValidation.DeviceConfigHint : null,
+                        hint = hints.Count > 0 ? string.Join(" ", hints) : null,
                         config = BuildRedactedConfigNode()
                     });
                 }
@@ -1283,15 +1329,15 @@ public sealed class PixelAgentServer : IDisposable
 
     private (JsonObject Applied, List<string> Rejected) UpdateConfigOnDisk(JsonObject updates, bool allowDeviceKeys = false)
     {
-        string path = PixelEngine.ResolvePrimaryConfigPath();
-        JsonObject root = LoadRawConfigObject(path);
         var applied = new JsonObject();
         var rejected = new List<string>();
+        var toStore = new JsonObject();
 
         foreach (var kv in updates)
         {
-            if (!AllowedConfigKeys.Contains(kv.Key))
+            if (!PixelValidation.IsAgentWritableConfigKey(kv.Key))
             {
+                // Includes every guardrail: a caller cannot change the settings that constrain it.
                 rejected.Add(kv.Key);
                 continue;
             }
@@ -1301,30 +1347,39 @@ public sealed class PixelAgentServer : IDisposable
                 rejected.Add(kv.Key);
                 continue;
             }
-            var cloned = kv.Value?.DeepClone();
-            if (PixelValidation.HasConfigStringRule(kv.Key))
+            // Every writable key has a type and format rule; nothing is stored unchecked.
+            if (!PixelValidation.TryNormalizeConfigUpdate(kv.Key, kv.Value, out JsonNode? clean) || clean == null)
             {
-                // Host/user values reach ssh, adb and HTTP targets: strings only, strict format.
-                if (kv.Value is not JsonValue jv || !jv.TryGetValue<string>(out string? sv) || sv == null
-                    || !PixelValidation.IsValidConfigString(kv.Key, sv.Trim()))
-                {
-                    rejected.Add(kv.Key);
-                    continue;
-                }
-                cloned = JsonValue.Create(sv.Trim());
+                rejected.Add(kv.Key);
+                continue;
             }
-            root[kv.Key] = cloned;
-            applied[kv.Key] = cloned?.DeepClone();
-            if (kv.Key == "device_serial") root["usb_serial"] = cloned?.DeepClone();
-            else if (kv.Key == "usb_serial") root["device_serial"] = cloned?.DeepClone();
+            toStore[kv.Key] = clean;
+            applied[kv.Key] = clean.DeepClone();
+            if (kv.Key == "device_serial") toStore["usb_serial"] = clean.DeepClone();
+            else if (kv.Key == "usb_serial") toStore["device_serial"] = clean.DeepClone();
         }
+
+        if (toStore.Count > 0) PersistConfigValues(toStore);
+        return (applied, rejected);
+    }
+
+    /// <summary>
+    /// Merges already-validated values into the config file. Never called while the file is
+    /// invalid: an untrusted file is left for the user to repair, not overwritten.
+    /// </summary>
+    private void PersistConfigValues(JsonObject values)
+    {
+        if (_engine.ConfigError != null) return;
+        string path = PixelEngine.ResolvePrimaryConfigPath();
+        JsonObject root = LoadRawConfigObject(path);
+        foreach (var kv in values)
+            root[kv.Key] = kv.Value?.DeepClone();
 
         Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
         string tmp = path + ".tmp";
         File.WriteAllText(tmp, root.ToJsonString(PrettyJson) + "\n", Utf8NoBom);
         File.Move(tmp, path, overwrite: true);
         _engine.LoadConfig();
-        return (applied, rejected);
     }
 
     private JsonObject LoadRawConfigObject(string path)
@@ -1558,8 +1613,8 @@ public sealed class PixelAgentServer : IDisposable
                 ["url"] = new JsonObject { ["type"] = "string" }
             }, new[] { "action" }, ro: false, idem: true, openWorld: true);
 
-        Add("pixel_config", "Read or Update ~/.config/pixel/config.json Settings & Guardrails",
-            "Get configuration (tokens redacted) or update non-secret device endpoints and agent guardrails.",
+        Add("pixel_config", "Read ~/.config/pixel/config.json or Update Device Endpoint Settings",
+            "Get configuration (tokens redacted) or update device endpoint settings (ports, Termux user, codec, audio device names). Guardrails (agent_*), tokens, unredacted_notifications, transfer_dir and mesh_hosts are user-only and cannot be changed here.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
@@ -1670,8 +1725,10 @@ public sealed class PixelAgentServer : IDisposable
                 bearer_auth_configured = !string.IsNullOrEmpty(ConfiguredToken(_engine)),
                 agent_mcp_enabled = cfg.AgentMcpEnabled,
                 agent_allow_input = cfg.AgentAllowInput,
-                agent_allow_shell = cfg.AgentAllowShell,
-                agent_allow_file_transfer = cfg.AgentAllowFileTransfer
+                agent_allow_file_transfer = cfg.AgentAllowFileTransfer,
+                agent_allow_camera = cfg.AgentAllowCamera,
+                agent_allow_connection_changes = cfg.AgentAllowConnectionChanges,
+                config_valid = _engine.ConfigError == null
             }
         };
     }
@@ -1692,7 +1749,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["/api/v1/status"] = new { get = new { summary = "Unified live status" } },
                 ["/api/v1/sessions"] = new { get = new { summary = "Active sessions" }, post = new { summary = "Control mirror/Flex/Webcam/audio sessions" } },
                 ["/api/v1/devices"] = new { get = new { summary = "ADB devices" } },
-                ["/api/v1/config"] = new { get = new { summary = "Redacted config" }, post = new { summary = "Update config & guardrails" } },
+                ["/api/v1/config"] = new { get = new { summary = "Redacted config" }, post = new { summary = "Update device endpoint settings; guardrails are user-only" } },
                 ["/api/v1/events"] = new { get = new { summary = "Live SSE status stream" } },
                 ["/api/v1/adb"] = new { post = new { summary = "Manage ADB connection" } },
                 ["/api/v1/notifications"] = new { post = new { summary = "List/post/dismiss notifications" } },
