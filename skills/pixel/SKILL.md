@@ -34,5 +34,6 @@ Use this skill whenever the user wants to inspect or control a connected Android
 
 - **Respect `agent_allow_input` and `agent_mcp_enabled`:** If a tool returns `agent_input_disabled` or `agent_mcp_disabled`, inform the user rather than modifying security settings without permission.
 - **No Secrets Leakage:** Never expose `agent_remote_token`, `tasker_token`, or mesh bearer tokens; `pixel://config` automatically redacts them.
-- **Safe Storage Boundaries:** `pixel_files` only operates inside `/sdcard/` and `/storage/emulated/0/`.
+- **Safe Storage Boundaries:** `pixel_files` only operates inside `/sdcard/` and `/storage/emulated/0/` on the phone. On the computer, `local_path` (and `pixel_capture` `output_path`) must be inside the transfer directory (default `~/Pixel/Transfers`) or the captures directory; relative paths are resolved there. If a tool returns `local_path_not_allowed`, ask the user to move the file into one of the `allowed_roots` instead of trying other paths. Existing files are only replaced with `overwrite: true`.
+- **Device Targeting Is the User's Choice:** If `pixel_config` rejects `lan_ip`, `tailscale_ip`, `tailscale_dns`, `device_serial` or `usb_serial`, or `pixel_adb_connection` returns `host_not_configured`, ask the user to edit `~/.config/pixel/config.json` themselves.
 - **Self-Recovery:** If a tool returns `"error": "device_offline"`, run `pixel_adb_connection(action="reconnect")` once before asking the user to check USB or Wireless Debugging.

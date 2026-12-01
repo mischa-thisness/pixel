@@ -28,6 +28,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -115,6 +116,128 @@ def sh_single_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+LOCAL_LINK_REASON = "symbolic links and junctions are not allowed inside the transfer and capture directories"
+LOCAL_OUTSIDE_REASON = "path is outside the transfer and capture directories"
+
+
+def expand_home(text: str) -> str:
+    """Expand a leading '~' or '~/' only (no '~user'), identically on every platform."""
+    if text == "~":
+        return str(Path.home())
+    if text.startswith("~/") or text.startswith("~\\"):
+        return os.path.join(str(Path.home()), text[2:])
+    return text
+
+
+def captures_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "pixel-captures"
+
+
+def transfer_dir(cfg: Optional[Dict[str, Any]] = None) -> Path:
+    """Directory pixel_files may read from and write to (PIXEL_TRANSFER_DIR > config transfer_dir > default)."""
+    c = cfg if cfg is not None else load_config()
+    raw = os.environ.get("PIXEL_TRANSFER_DIR", "").strip() or str(c.get("transfer_dir") or "").strip()
+    if raw:
+        expanded = expand_home(raw)
+        if os.path.isabs(expanded):
+            return Path(os.path.abspath(expanded))
+    return Path.home() / "Pixel" / "Transfers"
+
+
+def local_roots(cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
+    return [transfer_dir(cfg), captures_dir()]
+
+
+def is_link(path: str) -> bool:
+    """True for a symlink or (Windows) junction. Does not follow the final component."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    tag = getattr(st, "st_reparse_tag", 0)
+    if getattr(st, "st_file_attributes", 0) & reparse:
+        # Name-surrogate tags only (symlink, mount point); cloud placeholder files are not links.
+        return tag in (0xA000000C, 0xA0000003) or tag == 0
+    return False
+
+
+def resolve_sandboxed_local_path(raw: Any, default_root: Path, roots: List[Path]) -> Tuple[Optional[str], str]:
+    """
+    Map a caller-supplied local path into one of the allowed roots. Relative paths are taken
+    relative to default_root. The path is normalised lexically, must end up strictly inside a root,
+    and no existing component below the root may be a symlink or junction.
+    Returns (absolute_path, "") or (None, reason).
+    """
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or "\x00" in text:
+        return None, "path is empty or invalid"
+    text = expand_home(text)
+    if not os.path.isabs(text):
+        text = os.path.join(str(default_root), text)
+    full = os.path.abspath(text)
+    for root in roots:
+        root_abs = os.path.abspath(str(root)).rstrip("\\/") or os.sep
+        n_full, n_root = os.path.normcase(full), os.path.normcase(root_abs)
+        if n_full == n_root:
+            return None, "path must name a file inside the directory, not the directory itself"
+        if not n_full.startswith(n_root + os.sep):
+            continue
+        cur = root_abs
+        for part in full[len(root_abs) + 1:].split(os.sep):
+            if not part:
+                continue
+            cur = os.path.join(cur, part)
+            if is_link(cur):
+                return None, LOCAL_LINK_REASON
+        return full, ""
+    return None, LOCAL_OUTSIDE_REASON
+
+
+def _local_path_error(field: str, reason: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "local_path_not_allowed",
+        "field": field,
+        "detail": reason,
+        "allowed_roots": [str(p) for p in local_roots(cfg)],
+    }
+
+
+def resolve_local_destination(
+    requested: Any, field: str, default_root: Path, cfg: Dict[str, Any], overwrite: bool, child_name: Optional[str]
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Sandbox check for a file the server is about to write. Has no side effects."""
+    dest, reason = resolve_sandboxed_local_path(requested, default_root, local_roots(cfg))
+    if dest is None:
+        return None, _local_path_error(field, reason, cfg)
+    if os.path.isdir(dest):
+        if not child_name:
+            return None, _local_path_error(field, "path is an existing directory; name a file", cfg)
+        dest = os.path.join(dest, child_name)
+        if is_link(dest):
+            return None, _local_path_error(field, LOCAL_LINK_REASON, cfg)
+    if os.path.lexists(dest) and not overwrite:
+        return None, {"ok": False, "error": "local_path_exists", "field": field, "path": dest, "hint": "Pass overwrite=true to replace it."}
+    return dest, None
+
+
+def host_of_endpoint(endpoint: str) -> str:
+    """'host:port' -> 'host'; bare hosts and bare IPv6 literals are returned unchanged."""
+    if endpoint.count(":") == 1:
+        return endpoint.split(":", 1)[0]
+    return endpoint
+
+
+def is_configured_device_host(host: str, cfg: Dict[str, Any]) -> bool:
+    wanted = host.strip().lower()
+    if not wanted:
+        return False
+    return any(wanted == str(cfg.get(k) or "").strip().lower() for k in HOST_CONFIG_KEYS if cfg.get(k))
+
+
 def is_valid_config_string(key: str, value: Any) -> bool:
     """Format rule for string config keys that end up in ssh/adb/HTTP targets ('' = not configured)."""
     if not isinstance(value, str):
@@ -174,8 +297,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agent_allow_input": True,
     "agent_allow_shell": False,
     "agent_allow_file_transfer": True,
+    "agent_allow_device_config": False,
+    "transfer_dir": "",
     "mesh_hosts": {},
 }
+
+# Keys that decide which device the tools talk to. pixel_config only changes them when the user
+# has set "agent_allow_device_config": true in the config file (that key is not agent-writable).
+DEVICE_TARGET_CONFIG_KEYS = ("device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns")
+DEVICE_CONFIG_HINT = (
+    "Device address and serial keys are user-only by default. Ask the user to edit the config file, "
+    "or to set \"agent_allow_device_config\": true there."
+)
 
 _SESSION_LOCK = threading.Lock()
 _SCRCPY_PROC: Optional[subprocess.Popen] = None
@@ -845,7 +978,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "List connected ADB devices, connect over wireless LAN/Tailscale, switch to USB, run auto-reconnect discovery, or pin device_serial in config.",
         {
             "action": {"type": "string", "enum": ["list_devices", "connect_wireless", "switch_usb", "reconnect", "pin_serial"]},
-            "host": {"type": "string", "description": "IP or hostname for connect_wireless (defaults to configured lan_ip/tailscale_ip)."},
+            "host": {"type": "string", "description": "IP or hostname for connect_wireless (defaults to configured lan_ip/tailscale_ip). Must be one of the configured lan_ip/tailscale_ip/tailscale_dns unless the user enabled agent_allow_device_config."},
             "port": {"type": "integer", "minimum": 1, "maximum": 65535},
             "serial": {"type": "string", "description": "Device serial for pin_serial or switch_usb."},
         },
@@ -922,8 +1055,9 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "Capture a PNG screenshot via screencap or dump the live UI accessibility tree XML via uiautomator dump.",
         {
             "mode": {"type": "string", "enum": ["screenshot", "ui_xml"]},
-            "output_path": {"type": "string", "description": "Optional local destination file path (defaults to temp directory)."},
+            "output_path": {"type": "string", "description": "Optional local destination file. Must be inside the captures directory or the transfer directory; relative paths are placed in the captures directory."},
             "include_xml": {"type": "boolean", "description": "Include XML content inline for ui_xml mode (default true, capped at 32 KB)."},
+            "overwrite": {"type": "boolean", "description": "Replace output_path if it already exists (default false)."},
         },
         required=["mode"],
         read_only=True,
@@ -932,11 +1066,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "pixel_files",
         "List, Push & Pull Files on /sdcard/",
-        "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/ (rejects path traversal and unsafe characters).",
+        "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/ (rejects path traversal and unsafe characters). Local files are confined to the transfer directory (default ~/Pixel/Transfers) and the captures directory.",
         {
             "action": {"type": "string", "enum": ["list", "push", "pull"]},
             "remote_path": {"type": "string", "description": "Android path under /sdcard/ or /storage/emulated/0/."},
-            "local_path": {"type": "string", "description": "Local file path (required for push; optional for pull)."},
+            "local_path": {"type": "string", "description": "Local file inside the transfer or captures directory (required for push; optional for pull). Relative paths are placed in the transfer directory. Symlinks are rejected."},
+            "overwrite": {"type": "boolean", "description": "pull: replace local_path if it already exists (default false)."},
         },
         required=["action"],
         read_only=False,
@@ -1246,8 +1381,10 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
         if action == "connect_wireless":
             host = str(args.get("host") or cfg.get("lan_ip") or cfg.get("tailscale_ip") or "").strip()
             port = int(args.get("port") or cfg.get("adb_port") or 5555)
-            if not host or not SAFE_HOST_RE.match(host):
+            if not host or not SAFE_HOST_RE.fullmatch(host) or host.startswith("-"):
                 return False, {"ok": False, "error": "invalid_or_missing_host"}
+            if not bool(cfg.get("agent_allow_device_config", False)) and not is_configured_device_host(host_of_endpoint(host), cfg):
+                return False, {"ok": False, "error": "host_not_configured", "hint": "connect_wireless only connects to the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + DEVICE_CONFIG_HINT}
             target = host if ":" in host else f"{host}:{port}"
             rc, out, err = run_adb(["connect", target], timeout=5.0)
             ok = rc == 0 and ("connected" in out.lower())
@@ -1260,8 +1397,10 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
             return rc == 0, {"ok": rc == 0, "serial": serial, "stdout": out, "stderr": err}
         if action == "pin_serial":
             serial = str(args.get("serial") or "").strip()
-            if serial and not SAFE_HOST_RE.match(serial):
+            if serial and (not SAFE_HOST_RE.fullmatch(serial) or serial.startswith("-")):
                 return False, {"ok": False, "error": "invalid_serial"}
+            if ":" in serial and not bool(cfg.get("agent_allow_device_config", False)) and not is_configured_device_host(host_of_endpoint(serial), cfg):
+                return False, {"ok": False, "error": "serial_host_not_configured", "hint": "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + DEVICE_CONFIG_HINT}
             cfg["device_serial"] = serial
             cfg["usb_serial"] = serial
             save_config(cfg)
@@ -1409,15 +1548,24 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
 
     if name == "pixel_capture":
         mode = str(args.get("mode") or "screenshot").lower()
+        if mode not in ("screenshot", "ui_xml"):
+            return False, {"ok": False, "error": f"invalid_mode: {mode}"}
+        out_dir = captures_dir()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        default_name = f"pixel-{stamp}.png" if mode == "screenshot" else f"pixel-ui-{stamp}.xml"
+        # Local destination is confined to the captures/transfer directories (checked before any device I/O).
+        if args.get("output_path"):
+            dest_str, dest_err = resolve_local_destination(args.get("output_path"), "output_path", out_dir, cfg, bool(args.get("overwrite", False)), None)
+            if dest_err is not None:
+                return False, dest_err
+            dest = Path(str(dest_str))
+        else:
+            dest = out_dir / default_name
         serial = resolve_or_reconnect_adb(allow_discovery=True)
         if not serial:
             return False, {"ok": False, "error": "device_offline"}
-        out_dir = Path(tempfile.gettempdir()) / "pixel-captures"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if mode == "screenshot":
-            dest = Path(str(args.get("output_path") or (out_dir / f"pixel-{stamp}.png"))).expanduser()
-            dest.parent.mkdir(parents=True, exist_ok=True)
             remote_tmp = "/data/local/tmp/pixel_mcp_cap.png"
             rc1, _, err1 = run_adb(["-s", serial, "shell", "screencap", "-p", remote_tmp], timeout=8.0)
             if rc1 != 0:
@@ -1432,8 +1580,6 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
                 w, h = struct.unpack(">II", raw_bytes[16:24])
             return True, {"ok": True, "mode": "screenshot", "path": str(dest), "bytes": len(raw_bytes), "width": w, "height": h}
         if mode == "ui_xml":
-            dest = Path(str(args.get("output_path") or (out_dir / f"pixel-ui-{stamp}.xml"))).expanduser()
-            dest.parent.mkdir(parents=True, exist_ok=True)
             remote_tmp = "/data/local/tmp/pixel_mcp_ui.xml"
             rc1, _, err1 = run_adb(["-s", serial, "shell", "uiautomator", "dump", remote_tmp], timeout=12.0)
             if rc1 != 0:
@@ -1459,6 +1605,28 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
         valid, clean_remote = _validate_sdcard_path(remote)
         if not valid:
             return False, {"ok": False, "error": "invalid_remote_path", "detail": clean_remote}
+        if action not in ("list", "push", "pull"):
+            return False, {"ok": False, "error": f"invalid_action: {action}"}
+        # Local paths are confined to the transfer/captures directories (checked before any device I/O).
+        t_dir = transfer_dir(cfg)
+        local_src: Optional[str] = None
+        local_dest: Optional[str] = None
+        if action == "push":
+            if not str(args.get("local_path") or "").strip():
+                return False, {"ok": False, "error": "local_path does not exist"}
+            local_src, reason = resolve_sandboxed_local_path(args.get("local_path"), t_dir, local_roots(cfg))
+            if local_src is None:
+                return False, _local_path_error("local_path", reason, cfg)
+            if os.path.isdir(local_src):
+                return False, {"ok": False, "error": "local_path must be a regular file"}
+            if not os.path.isfile(local_src):
+                return False, {"ok": False, "error": "local_path does not exist"}
+        elif action == "pull":
+            remote_name = [seg for seg in clean_remote.split("/") if seg][-1]
+            local_dest, dest_err = resolve_local_destination(
+                args.get("local_path") or remote_name, "local_path", t_dir, cfg, bool(args.get("overwrite", False)), remote_name)
+            if dest_err is not None:
+                return False, dest_err
         serial = resolve_or_reconnect_adb(allow_discovery=True)
         if not serial:
             return False, {"ok": False, "error": "device_offline"}
@@ -1468,18 +1636,11 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
             entries = [ln for ln in out.splitlines() if ln.strip()][:200]
             return rc == 0, {"ok": rc == 0, "remote_path": clean_remote, "entries": entries, "stderr": err}
         if action == "push":
-            local = str(args.get("local_path") or "").strip()
-            if not local or not Path(local).expanduser().exists():
-                return False, {"ok": False, "error": "local_path does not exist"}
-            rc, out, err = run_adb(["-s", serial, "push", str(Path(local).expanduser()), clean_remote], timeout=30.0)
-            return rc == 0, {"ok": rc == 0, "local_path": local, "remote_path": clean_remote, "stdout": out, "stderr": err}
-        if action == "pull":
-            local = str(args.get("local_path") or (Path(tempfile.gettempdir()) / Path(clean_remote).name)).strip()
-            dest = Path(local).expanduser()
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            rc, out, err = run_adb(["-s", serial, "pull", clean_remote, str(dest)], timeout=30.0)
-            return rc == 0, {"ok": rc == 0, "remote_path": clean_remote, "local_path": str(dest), "stdout": out, "stderr": err}
-        return False, {"ok": False, "error": f"invalid_action: {action}"}
+            rc, out, err = run_adb(["-s", serial, "push", str(local_src), clean_remote], timeout=30.0)
+            return rc == 0, {"ok": rc == 0, "local_path": str(local_src), "remote_path": clean_remote, "stdout": out, "stderr": err}
+        os.makedirs(os.path.dirname(str(local_dest)), mode=0o700, exist_ok=True)
+        rc, out, err = run_adb(["-s", serial, "pull", clean_remote, str(local_dest)], timeout=30.0)
+        return rc == 0, {"ok": rc == 0, "remote_path": clean_remote, "local_path": str(local_dest), "stdout": out, "stderr": err}
 
     if name == "pixel_system":
         action = str(args.get("action") or "").lower()
@@ -1605,9 +1766,15 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
                 return False, {"ok": False, "error": "updates object is required"}
             applied: Dict[str, Any] = {}
             rejected: List[str] = []
+            allow_device_cfg = bool(cfg.get("agent_allow_device_config", False))
+            device_keys_rejected = False
             for k, v in updates.items():
                 if k not in ALLOWED_CONFIG_KEYS:
                     rejected.append(str(k))
+                    continue
+                if k in DEVICE_TARGET_CONFIG_KEYS and not allow_device_cfg:
+                    rejected.append(k)
+                    device_keys_rejected = True
                     continue
                 if k == "agent_mcp_port":
                     pv = int(v)
@@ -1643,7 +1810,10 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
                         cfg["device_serial"] = str(v)
                 applied[k] = cfg[k]
             saved = save_config(cfg)
-            return True, {"ok": True, "path": str(saved), "applied": redact_secrets(applied), "rejected": rejected, "config": redact_secrets(cfg)}
+            set_res: Dict[str, Any] = {"ok": True, "path": str(saved), "applied": redact_secrets(applied), "rejected": rejected, "config": redact_secrets(cfg)}
+            if device_keys_rejected:
+                set_res["hint"] = DEVICE_CONFIG_HINT
+            return True, set_res
         return False, {"ok": False, "error": f"invalid_action: {action}"}
 
     return False, {"ok": False, "error": f"unknown_tool: {name}"}
@@ -2147,7 +2317,7 @@ def print_client_config(client: str) -> None:
 
 
 def run_self_test() -> int:
-    old_env = {k: os.environ.get(k) for k in ("PIXEL_CONFIG_PATH", "PIXEL_MESH_ENV", "PIXEL_SELFTEST_OFFLINE", "PIXEL_NO_PROXY", "PIXEL_MCP_TOKEN")}
+    old_env = {k: os.environ.get(k) for k in ("PIXEL_CONFIG_PATH", "PIXEL_MESH_ENV", "PIXEL_SELFTEST_OFFLINE", "PIXEL_NO_PROXY", "PIXEL_MCP_TOKEN", "PIXEL_TRANSFER_DIR")}
     with tempfile.TemporaryDirectory(prefix="pixel-mcp-selftest-") as td:
         tmp_cfg = Path(td) / "config.json"
         tmp_env = Path(td) / "config.env"
@@ -2164,6 +2334,14 @@ def run_self_test() -> int:
         os.environ["PIXEL_SELFTEST_OFFLINE"] = "1"
         os.environ["PIXEL_NO_PROXY"] = "1"
         os.environ.pop("PIXEL_MCP_TOKEN", None)
+        tmp_transfers = Path(td) / "transfers"
+        tmp_transfers.mkdir()
+        os.environ["PIXEL_TRANSFER_DIR"] = str(tmp_transfers)
+
+        def call_tool(tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+            r = handle_jsonrpc({"jsonrpc": "2.0", "id": 900, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+            assert r is not None
+            return r["result"]["structuredContent"]
 
         try:
             # 1. JSON-RPC protocol & schema checks
@@ -2212,6 +2390,24 @@ def run_self_test() -> int:
                 assert is_valid_ssh_user(good), good
             for bad in ("-lroot", "-oProxyCommand=x", "a b", "a;b", "a@b", "1abc", "x" * 33, "u0_a100\n", "", None):
                 assert not is_valid_ssh_user(bad), repr(bad)
+            # Device address/serial keys are user-only until the user opts in through the config file
+            locked = call_tool("pixel_config", {"action": "set", "updates": {"lan_ip": "192.168.1.99", "device_serial": "203.0.113.5:5555", "agent_allow_device_config": True, "transfer_dir": "/"}})
+            assert sorted(locked["rejected"]) == ["agent_allow_device_config", "device_serial", "lan_ip", "transfer_dir"], locked["rejected"]
+            assert locked["applied"] == {} and "hint" in locked
+            assert load_config()["lan_ip"] == "192.168.1.20" and load_config()["agent_allow_device_config"] is False
+            assert call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "203.0.113.5"})["error"] == "host_not_configured"
+            assert call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "203.0.113.5:5555"})["error"] == "host_not_configured"
+            assert call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "-a"})["error"] == "invalid_or_missing_host"
+            assert "error" not in call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "192.168.1.20:5555"}) or \
+                call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "192.168.1.20:5555"}).get("error") != "host_not_configured"
+            assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "203.0.113.5:5555"})["error"] == "serial_host_not_configured"
+            assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "USBSERIAL01"})["ok"] is True
+            assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "100.64.0.20:5555"})["ok"] is True
+            assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": ""})["ok"] is True
+            opted_in = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            opted_in["agent_allow_device_config"] = True
+            tmp_cfg.write_text(json.dumps(opted_in), encoding="utf-8")
+
             bad_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "pixel_config", "arguments": {"action": "set", "updates": {
                 "lan_ip": "-oProxyCommand=calc", "tailscale_ip": "100.64.0.20;id", "tailscale_dns": 7,
                 "termux_user": "-lroot", "adb_port": 5556}}}})
@@ -2246,6 +2442,54 @@ def run_self_test() -> int:
                 assert validate_remote_path(good_path) == (True, ""), repr(good_path)
             assert sh_single_quote("/sdcard/a b") == "'/sdcard/a b'"
             assert sh_single_quote("a'b") == "'a'\"'\"'b'"
+
+            # 3c. Local path sandbox for pixel_files / pixel_capture (device stays offline in this mode)
+            outside = Path(td) / "outside-secret.txt"
+            outside.write_text("secret", encoding="utf-8")
+            inside = tmp_transfers / "note.txt"
+            inside.write_text("hello", encoding="utf-8")
+            (tmp_transfers / "sub").mkdir()
+            traversal = str(tmp_transfers / ".." / "outside-secret.txt")
+            for bad_local in (str(outside), traversal, "../outside-secret.txt", str(Path.home()), str(tmp_transfers), "~/x.txt" if Path.home() not in tmp_transfers.parents else str(outside)):
+                r_push = call_tool("pixel_files", {"action": "push", "local_path": bad_local, "remote_path": "/sdcard/Download/x"})
+                assert r_push["error"] == "local_path_not_allowed", (bad_local, r_push)
+                r_pull = call_tool("pixel_files", {"action": "pull", "local_path": bad_local, "remote_path": "/sdcard/Download/x", "overwrite": True})
+                assert r_pull["error"] == "local_path_not_allowed", (bad_local, r_pull)
+                r_cap = call_tool("pixel_capture", {"mode": "screenshot", "output_path": bad_local, "overwrite": True})
+                assert r_cap["error"] == "local_path_not_allowed", (bad_local, r_cap)
+            assert str(tmp_transfers) in call_tool("pixel_files", {"action": "push", "local_path": str(outside)})["allowed_roots"]
+            # Accepted paths get past the sandbox and stop at the (offline) device
+            assert call_tool("pixel_files", {"action": "push", "local_path": str(inside), "remote_path": "/sdcard/Download/note.txt"})["error"] == "device_offline"
+            assert call_tool("pixel_files", {"action": "push", "local_path": "note.txt", "remote_path": "/sdcard/Download/note.txt"})["error"] == "device_offline"
+            assert call_tool("pixel_files", {"action": "push", "local_path": "missing.txt"})["error"] == "local_path does not exist"
+            assert call_tool("pixel_files", {"action": "push", "local_path": "sub"})["error"] == "local_path must be a regular file"
+            assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/Download/new.bin"})["error"] == "device_offline"
+            assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/Download/new.bin", "local_path": "sub/deeper/new.bin"})["error"] == "device_offline"
+            assert not (tmp_transfers / "sub" / "deeper").exists(), "sandbox check must not create directories"
+            # Existing files are not overwritten unless asked (also when the destination is a directory)
+            assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/Download/note.txt"})["error"] == "local_path_exists"
+            assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/Download/note.txt", "local_path": str(tmp_transfers / "note.txt")})["error"] == "local_path_exists"
+            (tmp_transfers / "sub" / "note.txt").write_text("x", encoding="utf-8")
+            assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/Download/note.txt", "local_path": "sub"})["error"] == "local_path_exists"
+            assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/Download/note.txt", "overwrite": True})["error"] == "device_offline"
+            assert call_tool("pixel_capture", {"mode": "screenshot", "output_path": "note.txt"})["error"] == "device_offline"
+            assert call_tool("pixel_capture", {"mode": "screenshot", "output_path": str(inside)})["error"] == "local_path_exists"
+            assert call_tool("pixel_capture", {"mode": "ui_xml", "output_path": str(tmp_transfers / "sub")})["error"] == "local_path_not_allowed"
+            assert call_tool("pixel_capture", {"mode": "ui_xml", "output_path": str(tmp_transfers / "ui.xml")})["error"] == "device_offline"
+            assert call_tool("pixel_capture", {"mode": "bogus"})["error"] == "invalid_mode: bogus"
+            # Symlinks inside the sandbox are refused (skipped where the OS will not let us create one)
+            try:
+                os.symlink(str(outside), str(tmp_transfers / "link.txt"))
+                os.symlink(str(Path(td)), str(tmp_transfers / "linkdir"), target_is_directory=True)
+                made_links = True
+            except (OSError, NotImplementedError):
+                made_links = False
+            if made_links:
+                for via_link in ("link.txt", "linkdir/outside-secret.txt", "linkdir/new.txt"):
+                    assert call_tool("pixel_files", {"action": "push", "local_path": via_link})["error"] == "local_path_not_allowed", via_link
+                    assert call_tool("pixel_files", {"action": "pull", "remote_path": "/sdcard/x", "local_path": via_link, "overwrite": True})["error"] == "local_path_not_allowed", via_link
+                    assert call_tool("pixel_capture", {"mode": "screenshot", "output_path": str(tmp_transfers / via_link), "overwrite": True})["error"] == "local_path_not_allowed", via_link
+            assert outside.read_text(encoding="utf-8") == "secret"
 
             # 4. Mesh host CRUD
             m_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "pixel_mesh_command", "arguments": {"action": "set_host", "alias": "primary", "url": "https://studio-mac.tailnet.ts.net:8443"}}})
@@ -2310,6 +2554,8 @@ def run_self_test() -> int:
             print("[PASS] guardrails: agent_allow_input=false, /sdcard/ path validation, Origin: 403, kill switch 503")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
+            print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
+            print("[PASS] device target keys, connect_wireless and pin_serial restricted to user-configured addresses")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
             return 0
         finally:

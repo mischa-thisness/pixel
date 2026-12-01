@@ -95,7 +95,7 @@ pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
 | `pixel_apps` | No | `list_installed`, `foreground` activity, `launch` package, `force_stop` package, or `open_url` (`http://`/`https://`) |
 | `pixel_input` | No | `tap`, `swipe`, `text`, and `keyevent` over ADB (gated by `agent_allow_input` guardrail) |
 | `pixel_capture` | Yes | Capture PNG `screenshot` (`screencap`) or live accessibility `ui_xml` (`uiautomator dump`) |
-| `pixel_files` | No | Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/` (blocks path traversal) |
+| `pixel_files` | No | Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/` (blocks path traversal); local files only inside the transfer directory (`~/Pixel/Transfers`, `transfer_dir`, `PIXEL_TRANSFER_DIR`) |
 | `pixel_system` | No | `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, and `volume` controls |
 | `pixel_mesh_command` | No | `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts |
 | `pixel_config` | No | `get` (secrets redacted) or `set` `~/.config/pixel/config.json` endpoints and guardrails |
@@ -139,7 +139,7 @@ curl -N http://127.0.0.1:18434/api/v1/events
 - **Loopback-Only Default (`127.0.0.1:18434`):** Non-loopback binding is refused unless `agent_remote_token` / `PIXEL_MCP_TOKEN` is set.
 - **Browser CSRF Protection:** Requests carrying an `Origin:` header are rejected with `403 browser_origin_forbidden`; all responses send `Cache-Control: no-store`.
 - **Master Kill Switch:** `"agent_mcp_enabled": false` returns `503` on `/mcp` and `/api/v1/*`.
-- **Capability Guardrails:** `"agent_allow_input"`, `"agent_allow_shell"` (default `false`), `"agent_allow_file_transfer"`, strict `/sdcard/` path checks, and automatic token redaction.
+- **Capability Guardrails:** `"agent_allow_input"`, `"agent_allow_shell"` (default `false`), `"agent_allow_file_transfer"`, strict `/sdcard/` path checks, a local transfer-directory sandbox for `pixel_files` / `pixel_capture` (no symlinks, no overwrite unless `overwrite: true`), user-only device address keys (`agent_allow_device_config`, default `false`), and automatic token redaction.
 - **Isolated Self-Test (zero device or config mutation):**
   ```bash
   python3 mcp/pixel_mcp.py --self-test

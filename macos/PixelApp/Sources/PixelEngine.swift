@@ -117,6 +117,10 @@ struct PixelBridgeConfig {
     var agentAllowInput: Bool = true
     var agentAllowShell: Bool = false
     var agentAllowFileTransfer: Bool = true
+    /// User-only: lets pixel_config / pixel_adb_connection change which device is targeted.
+    var agentAllowDeviceConfig: Bool = false
+    /// User-only: directory pixel_files may read from and write to (default ~/Pixel/Transfers).
+    var transferDir: String = ""
     var meshHosts: [String: String] = [:]
 
     var effectiveSerial: String {
@@ -399,6 +403,8 @@ final class PixelModel: ObservableObject {
             if let ai = obj["agent_allow_input"] as? Bool { cfg.agentAllowInput = ai }
             if let ash = obj["agent_allow_shell"] as? Bool { cfg.agentAllowShell = ash }
             if let af = obj["agent_allow_file_transfer"] as? Bool { cfg.agentAllowFileTransfer = af }
+            if let ad = obj["agent_allow_device_config"] as? Bool { cfg.agentAllowDeviceConfig = ad }
+            if let td = obj["transfer_dir"] as? String { cfg.transferDir = td }
             if let mh = obj["mesh_hosts"] as? [String: Any] {
                 var clean: [String: String] = [:]
                 for (k, v) in mh {

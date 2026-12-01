@@ -22,7 +22,7 @@
 - `pixel_apps`: `list_installed`, `foreground`, `launch`, `force_stop`, `open_url`
 - `pixel_input`: `tap`, `swipe`, `text`, `keyevent` (gated by `agent_allow_input` guardrail)
 - `pixel_capture` (read-only): Capture PNG `screenshot` (`screencap`) or accessibility `ui_xml` (`uiautomator dump`)
-- `pixel_files`: Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/`
+- `pixel_files`: Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/`; local files only inside the transfer directory (`~/Pixel/Transfers`)
 - `pixel_system`: `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume`
 - `pixel_mesh_command`: `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts
 - `pixel_config`: `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails

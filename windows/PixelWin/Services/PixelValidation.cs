@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.RegularExpressions;
 
 namespace PixelWin.Services;
@@ -104,4 +105,96 @@ internal static class PixelValidation
 
     /// <summary>Quotes a value as one literal word for the device shell (adb joins shell arguments unquoted).</summary>
     public static string ShSingleQuote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
+
+    public const string LocalLinkReason = "symbolic links and junctions are not allowed inside the transfer and capture directories";
+    public const string LocalOutsideReason = "path is outside the transfer and capture directories";
+
+    /// <summary>Expands a leading '~' or '~/' only (no '~user'), identically on every platform.</summary>
+    public static string ExpandHome(string text)
+    {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (text == "~") return home;
+        if (text.StartsWith("~/", StringComparison.Ordinal) || text.StartsWith("~\\", StringComparison.Ordinal))
+            return Path.Combine(home, text[2..]);
+        return text;
+    }
+
+    /// <summary>True for a symlink or junction. Does not follow the final component.</summary>
+    public static bool IsLink(string path)
+    {
+        FileAttributes attrs;
+        try { attrs = File.GetAttributes(path); }
+        catch { return false; }
+        if ((attrs & FileAttributes.ReparsePoint) == 0) return false;
+        try
+        {
+            // Name-surrogate reparse points only (symlink, junction); cloud placeholder files are not links.
+            FileSystemInfo info = (attrs & FileAttributes.Directory) != 0 ? new DirectoryInfo(path) : new FileInfo(path);
+            return info.LinkTarget != null;
+        }
+        catch { return true; }
+    }
+
+    /// <summary>
+    /// Maps a caller-supplied local path into one of the allowed roots. Relative paths are taken
+    /// relative to <paramref name="defaultRoot"/>. The path is normalised lexically, must end up
+    /// strictly inside a root, and no existing component below the root may be a symlink or junction.
+    /// Returns the absolute path, or null with a reason.
+    /// </summary>
+    public static string? ResolveSandboxedLocalPath(string? raw, string defaultRoot, IReadOnlyList<string> roots, out string reason)
+    {
+        reason = "";
+        string text = (raw ?? "").Trim();
+        if (text.Length == 0 || text.IndexOf('\0') >= 0) { reason = "path is empty or invalid"; return null; }
+
+        string full;
+        try
+        {
+            text = ExpandHome(text);
+            full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.IsPathFullyQualified(text) ? text : Path.Combine(defaultRoot, text)));
+        }
+        catch (Exception)
+        {
+            reason = "path is empty or invalid";
+            return null;
+        }
+
+        foreach (string root in roots)
+        {
+            string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            if (string.Equals(full, rootFull, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "path must name a file inside the directory, not the directory itself";
+                return null;
+            }
+            if (!full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string cur = rootFull;
+            foreach (string part in full[(rootFull.Length + 1)..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+            {
+                cur = cur + Path.DirectorySeparatorChar + part;
+                if (IsLink(cur)) { reason = LocalLinkReason; return null; }
+            }
+            return full;
+        }
+
+        reason = LocalOutsideReason;
+        return null;
+    }
+
+    /// <summary>'host:port' -> 'host'; bare hosts and bare IPv6 literals are returned unchanged.</summary>
+    public static string HostOfEndpoint(string endpoint)
+    {
+        int first = endpoint.IndexOf(':');
+        return first >= 0 && first == endpoint.LastIndexOf(':') ? endpoint[..first] : endpoint;
+    }
+
+    /// <summary>Config keys that decide which device the tools talk to (user-only unless opted in).</summary>
+    public static bool IsDeviceTargetConfigKey(string key) =>
+        key is "device_serial" or "usb_serial" or "lan_ip" or "tailscale_ip" or "tailscale_dns";
+
+    public const string DeviceConfigHint =
+        "Device address and serial keys are user-only by default. Ask the user to edit the config file, " +
+        "or to set \"agent_allow_device_config\": true there.";
 }

@@ -678,8 +678,10 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     string host = (GetString(args, "host") ?? (!string.IsNullOrWhiteSpace(cfg.LanIp) ? cfg.LanIp : cfg.TailscaleIp)).Trim();
                     int port = GetInt(args, "port") ?? cfg.AdbPort;
-                    if (string.IsNullOrWhiteSpace(host) || !SafeHostRegex.IsMatch(host))
+                    if (string.IsNullOrWhiteSpace(host) || !SafeHostRegex.IsMatch(host) || host.StartsWith('-') || host.EndsWith('\n'))
                         return (false, new { ok = false, error = "invalid_or_missing_host" });
+                    if (!cfg.AgentAllowDeviceConfig && !IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(host), cfg))
+                        return (false, new { ok = false, error = "host_not_configured", hint = "connect_wireless only connects to the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.DeviceConfigHint });
                     string target = host.Contains(':') ? host : $"{host}:{port}";
                     var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "connect", target }, 5000).ConfigureAwait(false);
                     bool ok = rc == 0 && stdout.Contains("connected", StringComparison.OrdinalIgnoreCase);
@@ -696,9 +698,11 @@ public sealed class PixelAgentServer : IDisposable
                 if (action == "pin_serial")
                 {
                     string serial = (GetString(args, "serial") ?? "").Trim();
-                    if (!string.IsNullOrEmpty(serial) && !SafeHostRegex.IsMatch(serial))
+                    if (!string.IsNullOrEmpty(serial) && (!SafeHostRegex.IsMatch(serial) || serial.StartsWith('-')))
                         return (false, new { ok = false, error = "invalid_serial" });
-                    UpdateConfigOnDisk(new JsonObject { ["device_serial"] = serial, ["usb_serial"] = serial });
+                    if (serial.Contains(':') && !cfg.AgentAllowDeviceConfig && !IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(serial), cfg))
+                        return (false, new { ok = false, error = "serial_host_not_configured", hint = "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.DeviceConfigHint });
+                    UpdateConfigOnDisk(new JsonObject { ["device_serial"] = serial, ["usb_serial"] = serial }, allowDeviceKeys: true);
                     return (true, new { ok = true, device_serial = serial });
                 }
                 return (false, new { ok = false, error = $"invalid_action: {action}" });
@@ -889,18 +893,27 @@ public sealed class PixelAgentServer : IDisposable
             case "pixel_capture":
             {
                 string mode = (GetString(args, "mode") ?? "screenshot").ToLowerInvariant();
+                if (mode != "screenshot" && mode != "ui_xml")
+                    return (false, new { ok = false, error = $"invalid_mode: {mode}" });
+
+                string outDir = CapturesDir;
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+                string dest = Path.Combine(outDir, mode == "screenshot" ? $"pixel-{stamp}.png" : $"pixel-ui-{stamp}.xml");
+                // Local destination is confined to the captures/transfer directories (checked before any device I/O).
+                string? requestedOut = GetString(args, "output_path");
+                if (!string.IsNullOrWhiteSpace(requestedOut))
+                {
+                    object? destErr = ResolveLocalDestination(requestedOut, "output_path", outDir, cfg, GetBool(args, "overwrite", false), null, out dest);
+                    if (destErr != null) return (false, destErr);
+                }
+
                 string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(serial))
                     return (false, new { ok = false, error = "device_offline" });
-
-                string outDir = Path.Combine(Path.GetTempPath(), "pixel-captures");
-                Directory.CreateDirectory(outDir);
-                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? outDir);
 
                 if (mode == "screenshot")
                 {
-                    string dest = GetString(args, "output_path") ?? Path.Combine(outDir, $"pixel-{stamp}.png");
-                    Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? outDir);
                     const string remote = "/data/local/tmp/pixel_mcp_cap.png";
                     var (rc1, _, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "screencap", "-p", remote }, 8000).ConfigureAwait(false);
                     if (rc1 != 0) return (false, new { ok = false, error = $"screencap_failed: {err1}" });
@@ -918,8 +931,6 @@ public sealed class PixelAgentServer : IDisposable
                 }
                 if (mode == "ui_xml")
                 {
-                    string dest = GetString(args, "output_path") ?? Path.Combine(outDir, $"pixel-ui-{stamp}.xml");
-                    Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? outDir);
                     const string remote = "/data/local/tmp/pixel_mcp_ui.xml";
                     var (rc1, _, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "uiautomator", "dump", remote }, 12000).ConfigureAwait(false);
                     if (rc1 != 0) return (false, new { ok = false, error = $"uiautomator_dump_failed: {err1}" });
@@ -951,6 +962,37 @@ public sealed class PixelAgentServer : IDisposable
                 string remote = (GetString(args, "remote_path") ?? "/sdcard/Download").Trim(' ', '\t', '\r', '\n');
                 if (!IsValidSdcardPath(remote, out string reason))
                     return (false, new { ok = false, error = "invalid_remote_path", detail = reason });
+                if (action != "list" && action != "push" && action != "pull")
+                    return (false, new { ok = false, error = $"invalid_action: {action}" });
+
+                // Local paths are confined to the transfer/captures directories (checked before any device I/O).
+                string transferDir = ResolveTransferDir(cfg);
+                string localSrc = "";
+                string localDest = "";
+                if (action == "push")
+                {
+                    string? requestedSrc = GetString(args, "local_path");
+                    if (string.IsNullOrWhiteSpace(requestedSrc))
+                        return (false, new { ok = false, error = "local_path does not exist" });
+                    string? resolvedSrc = PixelValidation.ResolveSandboxedLocalPath(requestedSrc, transferDir, LocalRoots(cfg), out string srcReason);
+                    if (resolvedSrc == null)
+                        return (false, LocalPathError("local_path", srcReason, cfg));
+                    if (Directory.Exists(resolvedSrc))
+                        return (false, new { ok = false, error = "local_path must be a regular file" });
+                    if (!File.Exists(resolvedSrc))
+                        return (false, new { ok = false, error = "local_path does not exist" });
+                    localSrc = resolvedSrc;
+                }
+                else if (action == "pull")
+                {
+                    string remoteName = remote.Split('/', StringSplitOptions.RemoveEmptyEntries)[^1];
+                    string? requestedDest = GetString(args, "local_path");
+                    object? destErr = ResolveLocalDestination(
+                        string.IsNullOrWhiteSpace(requestedDest) ? remoteName : requestedDest,
+                        "local_path", transferDir, cfg, GetBool(args, "overwrite", false), remoteName, out localDest);
+                    if (destErr != null) return (false, destErr);
+                }
+
                 string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(serial))
                     return (false, new { ok = false, error = "device_offline" });
@@ -964,20 +1006,14 @@ public sealed class PixelAgentServer : IDisposable
                 }
                 if (action == "push")
                 {
-                    string local = (GetString(args, "local_path") ?? "").Trim();
-                    if (string.IsNullOrEmpty(local) || !File.Exists(local))
-                        return (false, new { ok = false, error = "local_path does not exist" });
-                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "push", local, remote }, 30000).ConfigureAwait(false);
-                    return (rc == 0, new { ok = rc == 0, local_path = local, remote_path = remote, stdout, stderr });
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "push", localSrc, remote }, 30000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, local_path = localSrc, remote_path = remote, stdout, stderr });
                 }
-                if (action == "pull")
                 {
-                    string local = GetString(args, "local_path") ?? Path.Combine(Path.GetTempPath(), Path.GetFileName(remote));
-                    Directory.CreateDirectory(Path.GetDirectoryName(local) ?? Path.GetTempPath());
-                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, local }, 30000).ConfigureAwait(false);
-                    return (rc == 0, new { ok = rc == 0, remote_path = remote, local_path = local, stdout, stderr });
+                    Directory.CreateDirectory(Path.GetDirectoryName(localDest) ?? transferDir);
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, localDest }, 30000).ConfigureAwait(false);
+                    return (rc == 0, new { ok = rc == 0, remote_path = remote, local_path = localDest, stdout, stderr });
                 }
-                return (false, new { ok = false, error = $"invalid_action: {action}" });
             }
 
             case "pixel_system":
@@ -1140,13 +1176,15 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     if (args["updates"] is not JsonObject updates || updates.Count == 0)
                         return (false, new { ok = false, error = "updates object is required" });
-                    var (applied, rejected) = UpdateConfigOnDisk(updates);
+                    var (applied, rejected) = UpdateConfigOnDisk(updates, allowDeviceKeys: cfg.AgentAllowDeviceConfig);
+                    bool deviceKeysRejected = !cfg.AgentAllowDeviceConfig && rejected.Any(PixelValidation.IsDeviceTargetConfigKey);
                     return (true, new
                     {
                         ok = true,
                         path = PixelEngine.ResolvePrimaryConfigPath(),
                         applied = RedactNode(applied),
                         rejected,
+                        hint = deviceKeysRejected ? PixelValidation.DeviceConfigHint : null,
                         config = BuildRedactedConfigNode()
                     });
                 }
@@ -1158,7 +1196,72 @@ public sealed class PixelAgentServer : IDisposable
         }
     }
 
-    private (JsonObject Applied, List<string> Rejected) UpdateConfigOnDisk(JsonObject updates)
+    private static string CapturesDir => Path.Combine(Path.GetTempPath(), "pixel-captures");
+
+    /// <summary>Directory pixel_files may read from and write to (PIXEL_TRANSFER_DIR > config transfer_dir > default).</summary>
+    private static string ResolveTransferDir(PixelBridgeConfig cfg)
+    {
+        string raw = (Environment.GetEnvironmentVariable("PIXEL_TRANSFER_DIR") ?? "").Trim();
+        if (raw.Length == 0) raw = (cfg.TransferDir ?? "").Trim();
+        if (raw.Length > 0)
+        {
+            try
+            {
+                string expanded = PixelValidation.ExpandHome(raw);
+                if (Path.IsPathFullyQualified(expanded)) return Path.GetFullPath(expanded);
+            }
+            catch { }
+        }
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Pixel", "Transfers");
+    }
+
+    private static string[] LocalRoots(PixelBridgeConfig cfg) => new[] { ResolveTransferDir(cfg), CapturesDir };
+
+    private static object LocalPathError(string field, string reason, PixelBridgeConfig cfg) => new
+    {
+        ok = false,
+        error = "local_path_not_allowed",
+        field,
+        detail = reason,
+        allowed_roots = LocalRoots(cfg)
+    };
+
+    /// <summary>
+    /// Sandbox check for a file the server is about to write. Has no side effects. Returns null and
+    /// sets <paramref name="dest"/> on success, otherwise the error payload.
+    /// </summary>
+    private static object? ResolveLocalDestination(string? requested, string field, string defaultRoot, PixelBridgeConfig cfg, bool overwrite, string? childName, out string dest)
+    {
+        dest = "";
+        string? resolved = PixelValidation.ResolveSandboxedLocalPath(requested, defaultRoot, LocalRoots(cfg), out string reason);
+        if (resolved == null) return LocalPathError(field, reason, cfg);
+        if (Directory.Exists(resolved))
+        {
+            if (string.IsNullOrEmpty(childName))
+                return LocalPathError(field, "path is an existing directory; name a file", cfg);
+            resolved = Path.Combine(resolved, childName);
+            if (PixelValidation.IsLink(resolved))
+                return LocalPathError(field, PixelValidation.LocalLinkReason, cfg);
+        }
+        if ((File.Exists(resolved) || Directory.Exists(resolved) || PixelValidation.IsLink(resolved)) && !overwrite)
+            return new { ok = false, error = "local_path_exists", field, path = resolved, hint = "Pass overwrite=true to replace it." };
+        dest = resolved;
+        return null;
+    }
+
+    private static bool IsConfiguredDeviceHost(string host, PixelBridgeConfig cfg)
+    {
+        string wanted = host.Trim();
+        if (wanted.Length == 0) return false;
+        foreach (string? configured in new[] { cfg.LanIp, cfg.TailscaleIp, cfg.TailscaleDns })
+        {
+            if (!string.IsNullOrWhiteSpace(configured) && string.Equals(wanted, configured.Trim(), StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private (JsonObject Applied, List<string> Rejected) UpdateConfigOnDisk(JsonObject updates, bool allowDeviceKeys = false)
     {
         string path = PixelEngine.ResolvePrimaryConfigPath();
         JsonObject root = LoadRawConfigObject(path);
@@ -1169,6 +1272,12 @@ public sealed class PixelAgentServer : IDisposable
         {
             if (!AllowedConfigKeys.Contains(kv.Key))
             {
+                rejected.Add(kv.Key);
+                continue;
+            }
+            if (PixelValidation.IsDeviceTargetConfigKey(kv.Key) && !allowDeviceKeys)
+            {
+                // Which device the tools talk to is the user's decision unless they opted in.
                 rejected.Add(kv.Key);
                 continue;
             }
@@ -1394,17 +1503,19 @@ public sealed class PixelAgentServer : IDisposable
             new JsonObject
             {
                 ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("screenshot", "ui_xml") },
-                ["output_path"] = new JsonObject { ["type"] = "string" },
-                ["include_xml"] = new JsonObject { ["type"] = "boolean" }
+                ["output_path"] = new JsonObject { ["type"] = "string", ["description"] = "Optional local destination file. Must be inside the captures directory or the transfer directory; relative paths are placed in the captures directory." },
+                ["include_xml"] = new JsonObject { ["type"] = "boolean" },
+                ["overwrite"] = new JsonObject { ["type"] = "boolean", ["description"] = "Replace output_path if it already exists (default false)." }
             }, new[] { "mode" }, ro: true, idem: true);
 
         Add("pixel_files", "List, Push & Pull Files on /sdcard/",
-            "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/.",
+            "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/. Local files are confined to the transfer directory (default ~/Pixel/Transfers) and the captures directory.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "push", "pull") },
                 ["remote_path"] = new JsonObject { ["type"] = "string" },
-                ["local_path"] = new JsonObject { ["type"] = "string" }
+                ["local_path"] = new JsonObject { ["type"] = "string", ["description"] = "Local file inside the transfer or captures directory (required for push; optional for pull). Relative paths are placed in the transfer directory. Symlinks are rejected." },
+                ["overwrite"] = new JsonObject { ["type"] = "boolean", ["description"] = "pull: replace local_path if it already exists (default false)." }
             }, new[] { "action" }, ro: false, idem: false);
 
         Add("pixel_system", "Control Device System Toggles, Brightness, Power & Volume",

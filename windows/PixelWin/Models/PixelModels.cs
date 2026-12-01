@@ -169,6 +169,14 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("agent_allow_file_transfer")]
     public bool AgentAllowFileTransfer { get; set; } = true;
 
+    /// <summary>User-only: lets pixel_config / pixel_adb_connection change which device is targeted.</summary>
+    [JsonPropertyName("agent_allow_device_config")]
+    public bool AgentAllowDeviceConfig { get; set; } = false;
+
+    /// <summary>User-only: directory pixel_files may read from and write to (default ~/Pixel/Transfers).</summary>
+    [JsonPropertyName("transfer_dir")]
+    public string TransferDir { get; set; } = "";
+
     [JsonPropertyName("mesh_hosts")]
     public Dictionary<string, string> MeshHosts { get; set; } = new();
 

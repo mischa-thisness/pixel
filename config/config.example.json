@@ -24,6 +24,8 @@
   "agent_allow_input": true,
   "agent_allow_shell": false,
   "agent_allow_file_transfer": true,
+  "agent_allow_device_config": false,
+  "transfer_dir": "",
   "mesh_hosts": {
     "primary": "https://studio-mac.tailnet.ts.net:8443",
     "secondary": "https://desk-pc.tailnet.ts.net:8443",

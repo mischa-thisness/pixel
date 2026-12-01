@@ -647,8 +647,11 @@ final class PixelAgentServer: @unchecked Sendable {
                 let defaultHost = !cfg.lanIP.isEmpty ? cfg.lanIP : cfg.tailscaleIP
                 let host = ((args["host"] as? String) ?? defaultHost).trimmingCharacters(in: .whitespacesAndNewlines)
                 let p = (args["port"] as? Int) ?? cfg.adbPort
-                guard !host.isEmpty, host.range(of: #"^[a-zA-Z0-9._:-]{1,253}$"#, options: .regularExpression) != nil else {
+                guard !host.isEmpty, !host.hasPrefix("-"), host.range(of: #"^[a-zA-Z0-9._:-]{1,253}\z"#, options: .regularExpression) != nil else {
                     return (false, ["ok": false, "error": "invalid_or_missing_host"])
+                }
+                if !cfg.agentAllowDeviceConfig && !Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(host), cfg) {
+                    return (false, ["ok": false, "error": "host_not_configured", "hint": "connect_wireless only connects to the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.deviceConfigHint])
                 }
                 let target = host.contains(":") ? host : "\(host):\(p)"
                 let (rc, out, err) = m.runAdb(["connect", target], timeoutSec: 5.0)
@@ -661,10 +664,13 @@ final class PixelAgentServer: @unchecked Sendable {
                 return (rc == 0, ["ok": rc == 0, "serial": serial, "stdout": out, "stderr": err])
             case "pin_serial":
                 let serial = ((args["serial"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !serial.isEmpty, serial.range(of: #"^[a-zA-Z0-9._:-]{1,253}$"#, options: .regularExpression) == nil {
+                if !serial.isEmpty, serial.hasPrefix("-") || serial.range(of: #"^[a-zA-Z0-9._:-]{1,253}\z"#, options: .regularExpression) == nil {
                     return (false, ["ok": false, "error": "invalid_serial"])
                 }
-                _ = updateConfigOnDisk(["device_serial": serial, "usb_serial": serial])
+                if serial.contains(":") && !cfg.agentAllowDeviceConfig && !Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(serial), cfg) {
+                    return (false, ["ok": false, "error": "serial_host_not_configured", "hint": "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.deviceConfigHint])
+                }
+                _ = updateConfigOnDisk(["device_serial": serial, "usb_serial": serial], allowDeviceKeys: true)
                 return (true, ["ok": true, "device_serial": serial])
             default:
                 return (false, ["ok": false, "error": "invalid_action: \(action)"])
@@ -840,14 +846,28 @@ final class PixelAgentServer: @unchecked Sendable {
 
         case "pixel_capture":
             let mode = ((args["mode"] as? String) ?? "screenshot").lowercased()
+            guard mode == "screenshot" || mode == "ui_xml" else {
+                return (false, ["ok": false, "error": "invalid_mode: \(mode)"])
+            }
+            let outDir = Self.capturesDir
+            let stamp = String(Int(Date().timeIntervalSince1970))
+            var dest = (outDir as NSString).appendingPathComponent(mode == "screenshot" ? "pixel-\(stamp).png" : "pixel-ui-\(stamp).xml")
+            // Local destination is confined to the captures/transfer directories (checked before any device I/O).
+            if let requestedOut = args["output_path"] as? String,
+               !requestedOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let resolved = Self.resolveLocalDestination(
+                    requestedOut, field: "output_path", defaultRoot: outDir, cfg: cfg,
+                    overwrite: (args["overwrite"] as? Bool) ?? false, childName: nil)
+                guard let sandboxed = resolved.dest else {
+                    return (false, resolved.error ?? ["ok": false, "error": "local_path_not_allowed"])
+                }
+                dest = sandboxed
+            }
             guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
                 return (false, ["ok": false, "error": "device_offline"])
             }
-            let outDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("pixel-captures")
-            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-            let stamp = String(Int(Date().timeIntervalSince1970))
+            try? FileManager.default.createDirectory(atPath: (dest as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
             if mode == "screenshot" {
-                let dest = (args["output_path"] as? String) ?? (outDir as NSString).appendingPathComponent("pixel-\(stamp).png")
                 let remote = "/data/local/tmp/pixel_mcp_cap.png"
                 let (rc1, _, err1) = m.runAdb(["-s", serial, "shell", "screencap", "-p", remote], timeoutSec: 8.0)
                 if rc1 != 0 { return (false, ["ok": false, "error": "screencap_failed: \(err1)"]) }
@@ -864,7 +884,6 @@ final class PixelAgentServer: @unchecked Sendable {
                 return (true, ["ok": true, "mode": "screenshot", "path": dest, "bytes": raw.count, "width": w, "height": h])
             }
             if mode == "ui_xml" {
-                let dest = (args["output_path"] as? String) ?? (outDir as NSString).appendingPathComponent("pixel-ui-\(stamp).xml")
                 let remote = "/data/local/tmp/pixel_mcp_ui.xml"
                 let (rc1, _, err1) = m.runAdb(["-s", serial, "shell", "uiautomator", "dump", remote], timeoutSec: 12.0)
                 if rc1 != 0 { return (false, ["ok": false, "error": "uiautomator_dump_failed: \(err1)"]) }
@@ -893,6 +912,41 @@ final class PixelAgentServer: @unchecked Sendable {
             if let reason = PixelValidation.remotePathRejection(remote) {
                 return (false, ["ok": false, "error": "invalid_remote_path", "detail": reason])
             }
+            guard action == "list" || action == "push" || action == "pull" else {
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+            // Local paths are confined to the transfer/captures directories (checked before any device I/O).
+            let transferDir = Self.resolveTransferDir(cfg)
+            var localSrc = ""
+            var localDest = ""
+            if action == "push" {
+                let requestedSrc = ((args["local_path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !requestedSrc.isEmpty else {
+                    return (false, ["ok": false, "error": "local_path does not exist"])
+                }
+                let resolved = PixelValidation.resolveSandboxedLocalPath(requestedSrc, defaultRoot: transferDir, roots: Self.localRoots(cfg))
+                guard let src = resolved.path else {
+                    return (false, Self.localPathError(field: "local_path", reason: resolved.reason, cfg: cfg))
+                }
+                let srcType = (try? FileManager.default.attributesOfItem(atPath: src))?[.type] as? FileAttributeType
+                if srcType == .typeDirectory {
+                    return (false, ["ok": false, "error": "local_path must be a regular file"])
+                }
+                guard srcType == .typeRegular else {
+                    return (false, ["ok": false, "error": "local_path does not exist"])
+                }
+                localSrc = src
+            } else if action == "pull" {
+                let remoteName = remote.components(separatedBy: "/").last(where: { !$0.isEmpty }) ?? "pixel-pull"
+                let requestedDest = ((args["local_path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = Self.resolveLocalDestination(
+                    requestedDest.isEmpty ? remoteName : requestedDest, field: "local_path", defaultRoot: transferDir, cfg: cfg,
+                    overwrite: (args["overwrite"] as? Bool) ?? false, childName: remoteName)
+                guard let sandboxed = resolved.dest else {
+                    return (false, resolved.error ?? ["ok": false, "error": "local_path_not_allowed"])
+                }
+                localDest = sandboxed
+            }
             guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
                 return (false, ["ok": false, "error": "device_offline"])
             }
@@ -903,17 +957,15 @@ final class PixelAgentServer: @unchecked Sendable {
                 let entries = Array(out.components(separatedBy: "\n").filter { !$0.isEmpty }.prefix(200))
                 return (rc == 0, ["ok": rc == 0, "remote_path": remote, "entries": entries, "stderr": err])
             case "push":
-                let local = ((args["local_path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !local.isEmpty, FileManager.default.fileExists(atPath: local) else {
-                    return (false, ["ok": false, "error": "local_path does not exist"])
-                }
-                let (rc, out, err) = m.runAdb(["-s", serial, "push", local, remote], timeoutSec: 30.0)
-                return (rc == 0, ["ok": rc == 0, "local_path": local, "remote_path": remote, "stdout": out, "stderr": err])
+                let (rc, out, err) = m.runAdb(["-s", serial, "push", localSrc, remote], timeoutSec: 30.0)
+                return (rc == 0, ["ok": rc == 0, "local_path": localSrc, "remote_path": remote, "stdout": out, "stderr": err])
             case "pull":
-                let fallback = (NSTemporaryDirectory() as NSString).appendingPathComponent((remote as NSString).lastPathComponent)
-                let local = ((args["local_path"] as? String) ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
-                let (rc, out, err) = m.runAdb(["-s", serial, "pull", remote, local], timeoutSec: 30.0)
-                return (rc == 0, ["ok": rc == 0, "remote_path": remote, "local_path": local, "stdout": out, "stderr": err])
+                try? FileManager.default.createDirectory(
+                    atPath: (localDest as NSString).deletingLastPathComponent,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+                let (rc, out, err) = m.runAdb(["-s", serial, "pull", remote, localDest], timeoutSec: 30.0)
+                return (rc == 0, ["ok": rc == 0, "remote_path": remote, "local_path": localDest, "stdout": out, "stderr": err])
             default:
                 return (false, ["ok": false, "error": "invalid_action: \(action)"])
             }
@@ -1048,14 +1100,18 @@ final class PixelAgentServer: @unchecked Sendable {
                 guard let updates = args["updates"] as? [String: Any], !updates.isEmpty else {
                     return (false, ["ok": false, "error": "updates object is required"])
                 }
-                let (applied, rejected) = updateConfigOnDisk(updates)
-                return (true, [
+                let (applied, rejected) = updateConfigOnDisk(updates, allowDeviceKeys: cfg.agentAllowDeviceConfig)
+                var setResult: [String: Any] = [
                     "ok": true,
                     "path": PixelModel.resolvePrimaryConfigPath(),
                     "applied": Self.redactSecrets(applied),
                     "rejected": rejected,
                     "config": buildRedactedConfig()
-                ])
+                ]
+                if !cfg.agentAllowDeviceConfig && rejected.contains(where: { PixelValidation.isDeviceTargetConfigKey($0) }) {
+                    setResult["hint"] = PixelValidation.deviceConfigHint
+                }
+                return (true, setResult)
             }
             return (false, ["ok": false, "error": "invalid_action: \(action)"])
 
@@ -1079,13 +1135,75 @@ final class PixelAgentServer: @unchecked Sendable {
         Self.redactSecrets(loadRawConfigDict())
     }
 
-    private func updateConfigOnDisk(_ updates: [String: Any]) -> ([String: Any], [String]) {
+    private static var capturesDir: String {
+        (NSTemporaryDirectory() as NSString).appendingPathComponent("pixel-captures")
+    }
+
+    /// Directory pixel_files may read from and write to (PIXEL_TRANSFER_DIR > config transfer_dir > default).
+    private static func resolveTransferDir(_ cfg: PixelBridgeConfig) -> String {
+        var raw = (ProcessInfo.processInfo.environment["PIXEL_TRANSFER_DIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { raw = cfg.transferDir.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if !raw.isEmpty {
+            let expanded = PixelValidation.expandHome(raw)
+            if expanded.hasPrefix("/") { return PixelValidation.normalizeAbsolutePath(expanded) }
+        }
+        return NSHomeDirectory() + "/Pixel/Transfers"
+    }
+
+    private static func localRoots(_ cfg: PixelBridgeConfig) -> [String] {
+        [resolveTransferDir(cfg), capturesDir]
+    }
+
+    private static func localPathError(field: String, reason: String, cfg: PixelBridgeConfig) -> [String: Any] {
+        ["ok": false, "error": "local_path_not_allowed", "field": field, "detail": reason, "allowed_roots": localRoots(cfg)]
+    }
+
+    /// Sandbox check for a file the server is about to write. Has no side effects.
+    private static func resolveLocalDestination(
+        _ requested: String?, field: String, defaultRoot: String, cfg: PixelBridgeConfig, overwrite: Bool, childName: String?
+    ) -> (dest: String?, error: [String: Any]?) {
+        let resolved = PixelValidation.resolveSandboxedLocalPath(requested, defaultRoot: defaultRoot, roots: localRoots(cfg))
+        guard var dest = resolved.path else {
+            return (nil, localPathError(field: field, reason: resolved.reason, cfg: cfg))
+        }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: dest, isDirectory: &isDir), isDir.boolValue {
+            guard let child = childName, !child.isEmpty else {
+                return (nil, localPathError(field: field, reason: "path is an existing directory; name a file", cfg: cfg))
+            }
+            dest = (dest as NSString).appendingPathComponent(child)
+            if PixelValidation.isLink(dest) {
+                return (nil, localPathError(field: field, reason: PixelValidation.localLinkReason, cfg: cfg))
+            }
+        }
+        if (fm.fileExists(atPath: dest) || PixelValidation.isLink(dest)) && !overwrite {
+            return (nil, ["ok": false, "error": "local_path_exists", "field": field, "path": dest, "hint": "Pass overwrite=true to replace it."])
+        }
+        return (dest, nil)
+    }
+
+    private static func isConfiguredDeviceHost(_ host: String, _ cfg: PixelBridgeConfig) -> Bool {
+        let wanted = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if wanted.isEmpty { return false }
+        return [cfg.lanIP, cfg.tailscaleIP, cfg.tailscaleDNS].contains { configured in
+            let c = configured.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !c.isEmpty && c == wanted
+        }
+    }
+
+    private func updateConfigOnDisk(_ updates: [String: Any], allowDeviceKeys: Bool = false) -> ([String: Any], [String]) {
         let path = PixelModel.resolvePrimaryConfigPath()
         var root = loadRawConfigDict()
         var applied: [String: Any] = [:]
         var rejected: [String] = []
         for (k, v) in updates {
             guard Self.allowedConfigKeys.contains(k) else {
+                rejected.append(k)
+                continue
+            }
+            if PixelValidation.isDeviceTargetConfigKey(k) && !allowDeviceKeys {
+                // Which device the tools talk to is the user's decision unless they opted in.
                 rejected.append(k)
                 continue
             }
@@ -1238,15 +1356,17 @@ final class PixelAgentServer: @unchecked Sendable {
                      "Capture PNG screenshot via screencap or dump UI XML tree via uiautomator.",
                      [
                         "mode": ["type": "string", "enum": ["screenshot", "ui_xml"]],
-                        "output_path": ["type": "string"],
-                        "include_xml": ["type": "boolean"]
+                        "output_path": ["type": "string", "description": "Optional local destination file. Must be inside the captures directory or the transfer directory; relative paths are placed in the captures directory."],
+                        "include_xml": ["type": "boolean"],
+                        "overwrite": ["type": "boolean", "description": "Replace output_path if it already exists (default false)."]
                      ], required: ["mode"], readOnly: true),
             toolSpec("pixel_files", "List, Push & Pull Files on /sdcard/",
-                     "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/.",
+                     "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/. Local files are confined to the transfer directory (default ~/Pixel/Transfers) and the captures directory.",
                      [
                         "action": ["type": "string", "enum": ["list", "push", "pull"]],
                         "remote_path": ["type": "string"],
-                        "local_path": ["type": "string"]
+                        "local_path": ["type": "string", "description": "Local file inside the transfer or captures directory (required for push; optional for pull). Relative paths are placed in the transfer directory. Symlinks are rejected."],
+                        "overwrite": ["type": "boolean", "description": "pull: replace local_path if it already exists (default false)."]
                      ], required: ["action"], idempotent: false),
             toolSpec("pixel_system", "Control Device System Toggles, Brightness, Power & Volume",
                      "Control Wi-Fi, Bluetooth, DND, brightness, stay_awake, wake, sleep, and volume streams.",
