@@ -382,15 +382,15 @@ final class PixelModel: ObservableObject {
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let s = obj["device_serial"] as? String { cfg.deviceSerial = s }
             if let s = obj["usb_serial"] as? String { cfg.usbSerial = s }
-            if let ts = obj["tailscale_ip"] as? String { cfg.tailscaleIP = ts }
-            if let lan = obj["lan_ip"] as? String { cfg.lanIP = lan }
-            if let dns = obj["tailscale_dns"] as? String { cfg.tailscaleDNS = dns }
+            if let ts = obj["tailscale_ip"] as? String { cfg.tailscaleIP = Self.sanitizeConfigString("tailscale_ip", ts) }
+            if let lan = obj["lan_ip"] as? String { cfg.lanIP = Self.sanitizeConfigString("lan_ip", lan) }
+            if let dns = obj["tailscale_dns"] as? String { cfg.tailscaleDNS = Self.sanitizeConfigString("tailscale_dns", dns) }
             if let ap = obj["adb_port"] as? Int, ap > 0 { cfg.adbPort = ap }
             if let tp = obj["tasker_port"] as? Int, tp > 0 { cfg.taskerPort = tp }
             if let ph = obj["portal_http_port"] as? Int, ph > 0 { cfg.portalHttpPort = ph }
             if let pw = obj["portal_ws_port"] as? Int, pw > 0 { cfg.portalWsPort = pw }
             if let sp = obj["termux_ssh_port"] as? Int, sp > 0 { cfg.termuxSshPort = sp }
-            if let tu = obj["termux_user"] as? String { cfg.termuxUser = tu }
+            if let tu = obj["termux_user"] as? String { cfg.termuxUser = Self.sanitizeConfigString("termux_user", tu) }
             if let unred = obj["unredacted_notifications"] as? Bool { cfg.unredactedNotifications = unred }
             if let wp = obj["warpkm_peers"] as? String { cfg.warpkmPeers = wp }
             if let en = obj["agent_mcp_enabled"] as? Bool { cfg.agentMcpEnabled = en }
@@ -452,6 +452,15 @@ final class PixelModel: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.lastBanner = msg
         }
+    }
+
+    /// Host and user values end up in ssh/adb argument lists and URLs. A value that fails the
+    /// shared validator (for example one that looks like a command-line option) is dropped on load.
+    private static func sanitizeConfigString(_ key: String, _ value: String) -> String {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if PixelValidation.isValidConfigString(key, v) { return v }
+        log("[config] ignoring invalid \(key) (must be an IP address or hostname; termux_user must be a plain login name)")
+        return ""
     }
 
     private static func resolveBinary(_ name: String, preferred: [String]) -> String {
@@ -1603,6 +1612,29 @@ final class PixelModel: ObservableObject {
         return nil
     }
 
+    /// Builds the ssh argument vector for the Termux host. The login name goes through -l and the
+    /// host follows an end-of-options marker, so neither can be parsed as an ssh option. Returns
+    /// nil when the host or user fails validation.
+    private func buildTermuxSshArgs(cfg: PixelBridgeConfig, host: String, batchMode: Bool) -> [String]? {
+        let user = cfg.termuxUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PixelValidation.isValidHost(host) else { return nil }
+        if !user.isEmpty && !PixelValidation.isValidSshUser(user) { return nil }
+
+        var args = ["-p", String(cfg.termuxSshPort)]
+        if batchMode {
+            args += ["-o", "BatchMode=yes", "-o", "ConnectTimeout=2"]
+        }
+        args += ["-o", "StrictHostKeyChecking=accept-new"]
+        if FileManager.default.fileExists(atPath: meshSshKeyPath) {
+            args += ["-i", meshSshKeyPath, "-o", "IdentitiesOnly=yes"]
+        }
+        if !user.isEmpty {
+            args += ["-l", user]
+        }
+        args += ["--", host]
+        return args
+    }
+
     private func tryTermuxSsh(_ remoteCmd: String, stdinText: String? = nil) -> (Bool, String) {
         let cfg = currentConfig()
         var hosts: [String] = []
@@ -1610,17 +1642,11 @@ final class PixelModel: ObservableObject {
         Self.addUnique(&hosts, cfg.tailscaleIP)
 
         for host in hosts {
-            let target = cfg.termuxUser.isEmpty ? host : "\(cfg.termuxUser)@\(host)"
-            var args = [
-                "-p", String(cfg.termuxSshPort),
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=2",
-                "-o", "StrictHostKeyChecking=accept-new"
-            ]
-            if FileManager.default.fileExists(atPath: meshSshKeyPath) {
-                args += ["-i", meshSshKeyPath, "-o", "IdentitiesOnly=yes"]
+            guard var args = buildTermuxSshArgs(cfg: cfg, host: host, batchMode: true) else {
+                Self.log("[ssh] skipping Termux SSH: host or termux_user failed validation")
+                continue
             }
-            args += [target, remoteCmd]
+            args.append(remoteCmd)
 
             let (rc, out, _) = runProcess("/usr/bin/ssh", arguments: args, timeoutSec: 5.0, stdinText: stdinText)
             if rc == 0 { return (true, out) }

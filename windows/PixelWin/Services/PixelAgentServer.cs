@@ -1172,6 +1172,17 @@ public sealed class PixelAgentServer : IDisposable
                 continue;
             }
             var cloned = kv.Value?.DeepClone();
+            if (PixelValidation.HasConfigStringRule(kv.Key))
+            {
+                // Host/user values reach ssh, adb and HTTP targets: strings only, strict format.
+                if (kv.Value is not JsonValue jv || !jv.TryGetValue<string>(out string? sv) || sv == null
+                    || !PixelValidation.IsValidConfigString(kv.Key, sv.Trim()))
+                {
+                    rejected.Add(kv.Key);
+                    continue;
+                }
+                cloned = JsonValue.Create(sv.Trim());
+            }
             root[kv.Key] = cloned;
             applied[kv.Key] = cloned?.DeepClone();
             if (kv.Key == "device_serial") root["usb_serial"] = cloned?.DeepClone();

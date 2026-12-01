@@ -22,6 +22,7 @@ swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx14.0 \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
+  "${PROJECT_DIR}/Sources/PixelValidation.swift" \
   "${PROJECT_DIR}/Sources/PixelEngine.swift" \
   "${PROJECT_DIR}/Sources/PixelIpcServer.swift" \
   "${PROJECT_DIR}/Sources/PixelAgentServer.swift" \

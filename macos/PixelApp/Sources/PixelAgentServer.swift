@@ -1088,6 +1088,16 @@ final class PixelAgentServer: @unchecked Sendable {
                 rejected.append(k)
                 continue
             }
+            var v = v
+            if PixelValidation.hasConfigStringRule(k) {
+                // Host/user values reach ssh, adb and HTTP targets: strings only, strict format.
+                guard let sv = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      PixelValidation.isValidConfigString(k, sv) else {
+                    rejected.append(k)
+                    continue
+                }
+                v = sv
+            }
             root[k] = v
             applied[k] = v
             if k == "device_serial" { root["usb_serial"] = v }

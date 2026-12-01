@@ -12,6 +12,7 @@
   - `agent_allow_input` (default `true`): Gates `pixel_input` synthetic touch, swipe, text, and keyevent injection.
   - `agent_allow_shell` (default `false`): Arbitrary raw ADB shell execution is disabled by default; all tools use validated, parameterized commands.
   - `agent_allow_file_transfer` (default `true`) + `/sdcard/` sandbox: `pixel_files` strictly restricts remote paths to `/sdcard/` or `/storage/emulated/0/` and blocks `..` traversal and shell metacharacters.
+- **Validated Host & User Config Values:** `lan_ip`, `tailscale_ip`, `tailscale_dns` must be an IP address or strict hostname and `termux_user` a plain login name. Anything else (for example a value starting with `-`) is rejected by `pixel_config` and ignored when the config file is loaded. The Termux SSH clipboard tier passes the user with `-l` and the host after `--`.
 - **Automatic Secret Redaction:** `pixel://config`, `GET /api/v1/config`, and `pixel_config` automatically redact keys containing `token`, `secret`, `password`, `api_key`, or `private_key`.
 - **User-Isolated Local IPC:** macOS uses a `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`); Windows uses a user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`).
 - **Wireless ADB Hygiene:** Do not leave `adb tcpip 5555` exposed on untrusted public Wi-Fi networks; prefer USB or an encrypted Tailscale mesh (`tailscale_ip`).

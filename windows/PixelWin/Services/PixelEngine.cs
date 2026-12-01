@@ -111,6 +111,10 @@ public sealed class PixelEngine : IDisposable
                     if (parsed.AgentMcpPort < 1024 || parsed.AgentMcpPort > 65535) parsed.AgentMcpPort = 18434;
                     if (string.IsNullOrWhiteSpace(parsed.DefaultScrcpyCodec)) parsed.DefaultScrcpyCodec = "av1";
                     parsed.MeshHosts ??= new Dictionary<string, string>();
+                    parsed.LanIp = SanitizeConfigString("lan_ip", parsed.LanIp);
+                    parsed.TailscaleIp = SanitizeConfigString("tailscale_ip", parsed.TailscaleIp);
+                    parsed.TailscaleDns = SanitizeConfigString("tailscale_dns", parsed.TailscaleDns);
+                    parsed.TermuxUser = SanitizeConfigString("termux_user", parsed.TermuxUser);
                     cfg = parsed;
                 }
             }
@@ -140,6 +144,18 @@ public sealed class PixelEngine : IDisposable
         {
             Log($"[config] load failed: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Host and user values end up in ssh/adb argument lists and URLs. A value that fails the
+    /// shared validator (for example one that looks like a command-line option) is dropped on load.
+    /// </summary>
+    private static string SanitizeConfigString(string key, string? value)
+    {
+        string v = (value ?? "").Trim();
+        if (PixelValidation.IsValidConfigString(key, v)) return v;
+        Log($"[config] ignoring invalid {key} (must be an IP address or hostname; termux_user must be a plain login name)");
+        return "";
     }
 
     public void LoadPrefs()
@@ -1734,6 +1750,36 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         return null;
     }
 
+    /// <summary>
+    /// Builds the ssh argument vector for the Termux host. The login name goes through -l and the
+    /// host follows an end-of-options marker, so neither can be parsed as an ssh option. Returns
+    /// null when the host or user fails validation.
+    /// </summary>
+    private List<string>? BuildTermuxSshArgs(string host, bool batchMode)
+    {
+        string user = (Config.TermuxUser ?? "").Trim();
+        if (!PixelValidation.IsValidHost(host)) return null;
+        if (user.Length > 0 && !PixelValidation.IsValidSshUser(user)) return null;
+
+        var args = new List<string> { "-p", Config.TermuxSshPort.ToString(CultureInfo.InvariantCulture) };
+        if (batchMode)
+        {
+            args.AddRange(new[] { "-o", "BatchMode=yes", "-o", "ConnectTimeout=2" });
+        }
+        args.AddRange(new[] { "-o", "StrictHostKeyChecking=accept-new" });
+        if (File.Exists(MeshSshKeyPath))
+        {
+            args.AddRange(new[] { "-i", MeshSshKeyPath, "-o", "IdentitiesOnly=yes" });
+        }
+        if (user.Length > 0)
+        {
+            args.AddRange(new[] { "-l", user });
+        }
+        args.Add("--");
+        args.Add(host);
+        return args;
+    }
+
     private async Task<(bool Ok, string Output)> TryTermuxSshAsync(string remoteCmd, string? stdinText, int timeoutMs)
     {
         string sshBin = File.Exists(SshExePath) ? SshExePath : "ssh.exe";
@@ -1743,19 +1789,12 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
         foreach (string host in hosts)
         {
-            string target = string.IsNullOrWhiteSpace(Config.TermuxUser) ? host : $"{Config.TermuxUser}@{host}";
-            var args = new List<string>
+            var args = BuildTermuxSshArgs(host, batchMode: true);
+            if (args == null)
             {
-                "-p", Config.TermuxSshPort.ToString(CultureInfo.InvariantCulture),
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=2",
-                "-o", "StrictHostKeyChecking=accept-new"
-            };
-            if (File.Exists(MeshSshKeyPath))
-            {
-                args.AddRange(new[] { "-i", MeshSshKeyPath, "-o", "IdentitiesOnly=yes" });
+                Log("[ssh] skipping Termux SSH: host or termux_user failed validation");
+                continue;
             }
-            args.Add(target);
             args.Add(remoteCmd);
 
             var (rc, stdout, _) = await RunProcessAsync(sshBin, args, timeoutMs, stdinText);

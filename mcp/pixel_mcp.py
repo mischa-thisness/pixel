@@ -54,6 +54,46 @@ SAFE_BITRATE_RE = re.compile(r"^[0-9]{1,3}[MKmk]?$")
 SAFE_RES_RE = re.compile(r"^[0-9]{3,4}x[0-9]{3,4}(?:/[0-9]{2,3})?$")
 SAFE_HOST_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,253}$")
 
+# ---------------------------------------------------------------------------
+# Input Validators (keep identical to PixelValidation.cs / PixelValidation.swift)
+# ---------------------------------------------------------------------------
+MAX_HOST_LENGTH = 253
+# Strict RFC 1123 hostname (also covers dotted IPv4). Labels never start or end with '-'.
+HOSTNAME_RE = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+# Bare IPv6 literal: hex groups and at least two colons (no zone id, no brackets).
+IPV6_RE = re.compile(r"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}")
+# POSIX-style login name (Termux users look like u0_a123).
+SSH_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,31}")
+HOST_CONFIG_KEYS = ("lan_ip", "tailscale_ip", "tailscale_dns")
+STRING_RULE_CONFIG_KEYS = HOST_CONFIG_KEYS + ("termux_user",)
+
+
+def is_valid_host(value: Any) -> bool:
+    """True for an IP literal or strict hostname. Never true for a value that starts with '-'."""
+    if not isinstance(value, str) or not value or len(value) > MAX_HOST_LENGTH:
+        return False
+    return bool(HOSTNAME_RE.fullmatch(value) or IPV6_RE.fullmatch(value))
+
+
+def is_valid_ssh_user(value: Any) -> bool:
+    """True for a strict login name. Never true for a value that starts with '-'."""
+    return isinstance(value, str) and bool(SSH_USER_RE.fullmatch(value))
+
+
+def is_valid_config_string(key: str, value: Any) -> bool:
+    """Format rule for string config keys that end up in ssh/adb/HTTP targets ('' = not configured)."""
+    if not isinstance(value, str):
+        return False
+    if value == "":
+        return True
+    if key in HOST_CONFIG_KEYS:
+        return is_valid_host(value)
+    if key == "termux_user":
+        return is_valid_ssh_user(value)
+    return True
+
 ALLOWED_CONFIG_KEYS = {
     "device_serial",
     "usb_serial",
@@ -165,6 +205,12 @@ def load_config() -> Dict[str, Any]:
         cfg["agent_mcp_port"] = int(env_port)
     if not isinstance(cfg.get("mesh_hosts"), dict):
         cfg["mesh_hosts"] = {}
+    # Host and user values end up in adb/ssh argument lists and URLs: drop anything that is not a
+    # plain IP address, hostname or login name (for example a value that looks like an option).
+    for key in STRING_RULE_CONFIG_KEYS:
+        raw_val = cfg.get(key)
+        val = raw_val.strip() if isinstance(raw_val, str) else ""
+        cfg[key] = val if is_valid_config_string(key, val) else ""
     return cfg
 
 
@@ -1553,6 +1599,13 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
                         rejected.append(k)
                         continue
                     cfg[k] = {str(hk).lower(): str(hv) for hk, hv in v.items() if hv}
+                elif k in STRING_RULE_CONFIG_KEYS:
+                    # Host/user values reach ssh, adb and HTTP targets: strings only, strict format.
+                    sv = v.strip() if isinstance(v, str) else None
+                    if sv is None or not is_valid_config_string(k, sv):
+                        rejected.append(k)
+                        continue
+                    cfg[k] = sv
                 else:
                     cfg[k] = str(v)
                     if k == "device_serial":
@@ -2120,6 +2173,34 @@ def run_self_test() -> int:
             assert inp_blocked and inp_blocked["result"]["isError"]
             assert inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled"
 
+            # 2b. Host/user config values: option-like or shell-like values are rejected on write and on load
+            for good in ("192.168.1.20", "100.64.0.20", "my-phone.tailnet.ts.net", "fe80::1", "::1", "pixel"):
+                assert is_valid_host(good), good
+            for bad in ("-oProxyCommand=calc", "-", "a b", "host;id", "host&id", "$(id)", "`id`", "host\n", "a..b",
+                        ".a", "a-", "-a.b", "user@host", "host:22", "[::1]", "a/b", "x" * 254, "", None, 5):
+                assert not is_valid_host(bad), repr(bad)
+            for good in ("u0_a100", "_svc", "User.Name-1"):
+                assert is_valid_ssh_user(good), good
+            for bad in ("-lroot", "-oProxyCommand=x", "a b", "a;b", "a@b", "1abc", "x" * 33, "u0_a100\n", "", None):
+                assert not is_valid_ssh_user(bad), repr(bad)
+            bad_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "pixel_config", "arguments": {"action": "set", "updates": {
+                "lan_ip": "-oProxyCommand=calc", "tailscale_ip": "100.64.0.20;id", "tailscale_dns": 7,
+                "termux_user": "-lroot", "adb_port": 5556}}}})
+            bad_sc = bad_set["result"]["structuredContent"]
+            assert sorted(bad_sc["rejected"]) == ["lan_ip", "tailscale_dns", "tailscale_ip", "termux_user"], bad_sc["rejected"]
+            assert bad_sc["applied"] == {"adb_port": 5556}
+            on_disk = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            assert on_disk["lan_ip"] == "192.168.1.20" and on_disk["tailscale_ip"] == "100.64.0.20"
+            good_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "pixel_config", "arguments": {"action": "set", "updates": {
+                "lan_ip": " 192.168.1.21 ", "termux_user": "u0_a100", "tailscale_dns": ""}}}})
+            assert good_set["result"]["structuredContent"]["applied"] == {"lan_ip": "192.168.1.21", "termux_user": "u0_a100", "tailscale_dns": ""}
+            # A hand-edited (or pre-upgrade) config file with an option-like value is neutralised on load
+            poisoned = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            poisoned.update({"lan_ip": "-oProxyCommand=calc", "termux_user": ["x"], "tailscale_ip": "100.64.0.20"})
+            tmp_cfg.write_text(json.dumps(poisoned), encoding="utf-8")
+            loaded = load_config()
+            assert loaded["lan_ip"] == "" and loaded["termux_user"] == "" and loaded["tailscale_ip"] == "100.64.0.20"
+
             # 3. Safe /sdcard/ path traversal block
             trav = handle_jsonrpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "pixel_files", "arguments": {"action": "list", "remote_path": "/sdcard/../../etc"}}})
             assert trav and trav["result"]["isError"]
@@ -2186,6 +2267,7 @@ def run_self_test() -> int:
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
             print("[PASS] prompts/list & prompts/get (3 prompts)")
             print("[PASS] guardrails: agent_allow_input=false, /sdcard/ path validation, Origin: 403, kill switch 503")
+            print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
             return 0
         finally:
