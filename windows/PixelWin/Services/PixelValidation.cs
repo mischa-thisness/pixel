@@ -54,4 +54,54 @@ internal static class PixelValidation
 
     public static bool HasConfigStringRule(string key) =>
         key is "lan_ip" or "tailscale_ip" or "tailscale_dns" or "termux_user";
+
+    public const int MaxRemotePathBytes = 1024;
+    private static readonly string[] RemotePathRoots = { "/sdcard", "/storage/emulated/0" };
+
+    // Allow-list for device paths. No quotes, shell operators, redirections, backslashes or control
+    // characters. Non-ASCII letters (U+00A0 and above, minus line/paragraph separators) are allowed.
+    private const string RemotePathAsciiChars =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._-+,@=()[]~#%!/";
+
+    /// <summary>Allow-list check for an Android path under /sdcard or /storage/emulated/0.</summary>
+    public static bool IsValidRemotePath(string? path, out string reason)
+    {
+        reason = "";
+        if (string.IsNullOrEmpty(path)) { reason = "remote_path is required"; return false; }
+        if (System.Text.Encoding.UTF8.GetByteCount(path) > MaxRemotePathBytes) { reason = "remote_path is too long"; return false; }
+
+        bool okRoot = false;
+        foreach (string root in RemotePathRoots)
+        {
+            if (path == root || path.StartsWith(root + "/", StringComparison.Ordinal)) { okRoot = true; break; }
+        }
+        if (!okRoot) { reason = "remote_path must stay strictly under /sdcard/ or /storage/emulated/0/"; return false; }
+
+        const string forbidden = "remote_path contains forbidden traversal or shell metacharacters";
+        if (Array.IndexOf(path.Split('/'), "..") >= 0) { reason = forbidden; return false; }
+
+        for (int i = 0; i < path.Length; i++)
+        {
+            char c = path[i];
+            bool ok;
+            if (c < 0x80)
+            {
+                ok = RemotePathAsciiChars.IndexOf(c) >= 0;
+            }
+            else if (char.IsHighSurrogate(c))
+            {
+                ok = i + 1 < path.Length && char.IsLowSurrogate(path[i + 1]);
+                if (ok) i++;
+            }
+            else
+            {
+                ok = c >= 0xA0 && c != (char)0x2028 && c != (char)0x2029 && !char.IsLowSurrogate(c);
+            }
+            if (!ok) { reason = forbidden; return false; }
+        }
+        return true;
+    }
+
+    /// <summary>Quotes a value as one literal word for the device shell (adb joins shell arguments unquoted).</summary>
+    public static string ShSingleQuote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
 }

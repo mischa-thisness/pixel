@@ -82,6 +82,39 @@ def is_valid_ssh_user(value: Any) -> bool:
     return isinstance(value, str) and bool(SSH_USER_RE.fullmatch(value))
 
 
+MAX_REMOTE_PATH_BYTES = 1024
+REMOTE_PATH_ROOTS = ("/sdcard", "/storage/emulated/0")
+# Allow-list for device paths. No quotes, shell operators, redirections, backslashes or control
+# characters. Non-ASCII letters (U+00A0 and above, minus line/paragraph separators) are allowed.
+REMOTE_PATH_ASCII_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._-+,@=()[]~#%!/")
+
+
+def validate_remote_path(path: Any) -> Tuple[bool, str]:
+    """Allow-list check for an Android path. Returns (ok, reason_if_rejected)."""
+    if not isinstance(path, str) or not path:
+        return False, "remote_path is required"
+    if len(path.encode("utf-8", errors="replace")) > MAX_REMOTE_PATH_BYTES:
+        return False, "remote_path is too long"
+    if not any(path == root or path.startswith(root + "/") for root in REMOTE_PATH_ROOTS):
+        return False, "remote_path must stay strictly under /sdcard/ or /storage/emulated/0/"
+    if ".." in path.split("/"):
+        return False, "remote_path contains forbidden traversal or shell metacharacters"
+    for ch in path:
+        cp = ord(ch)
+        if cp < 0x80:
+            ok = ch in REMOTE_PATH_ASCII_CHARS
+        else:
+            ok = cp >= 0xA0 and cp not in (0x2028, 0x2029) and not (0xD800 <= cp <= 0xDFFF)
+        if not ok:
+            return False, "remote_path contains forbidden traversal or shell metacharacters"
+    return True, ""
+
+
+def sh_single_quote(value: str) -> str:
+    """Quote a value as one literal word for the device shell (adb joins shell arguments unquoted)."""
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
 def is_valid_config_string(key: str, value: Any) -> bool:
     """Format rule for string config keys that end up in ssh/adb/HTTP targets ('' = not configured)."""
     if not isinstance(value, str):
@@ -989,14 +1022,9 @@ PROMPTS_SPEC: List[Dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 def _validate_sdcard_path(remote_path: str) -> Tuple[bool, str]:
-    p = remote_path.strip()
-    if not p:
-        return False, "remote_path is required"
-    if not (p == "/sdcard" or p.startswith("/sdcard/") or p == "/storage/emulated/0" or p.startswith("/storage/emulated/0/")):
-        return False, "remote_path must stay strictly under /sdcard/ or /storage/emulated/0/"
-    if ".." in p.split("/") or any(ch in p for ch in (";", "|", "`", "$", "\n", "\r", "\x00")):
-        return False, "remote_path contains forbidden traversal or shell metacharacters"
-    return True, p
+    p = remote_path.strip(" \t\r\n")
+    ok, reason = validate_remote_path(p)
+    return (True, p) if ok else (False, reason)
 
 
 def _stop_standalone_scrcpy() -> Tuple[bool, str]:
@@ -1435,7 +1463,8 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
         if not serial:
             return False, {"ok": False, "error": "device_offline"}
         if action == "list":
-            rc, out, err = run_adb(["-s", serial, "shell", "ls", "-la", clean_remote], timeout=6.0)
+            # adb joins shell arguments into one device command line: send a single quoted word.
+            rc, out, err = run_adb(["-s", serial, "shell", "ls -la -- " + sh_single_quote(clean_remote)], timeout=6.0)
             entries = [ln for ln in out.splitlines() if ln.strip()][:200]
             return rc == 0, {"ok": rc == 0, "remote_path": clean_remote, "entries": entries, "stderr": err}
         if action == "push":
@@ -2205,6 +2234,18 @@ def run_self_test() -> int:
             trav = handle_jsonrpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "pixel_files", "arguments": {"action": "list", "remote_path": "/sdcard/../../etc"}}})
             assert trav and trav["result"]["isError"]
             assert trav["result"]["structuredContent"]["error"] == "invalid_remote_path"
+            # 3b. Device path allow-list: operators, redirection, quotes, substitutions and control chars
+            for bad_path in ("/sdcard/x&id", "/sdcard/ & pm list packages", "/sdcard/x>y", "/sdcard/x<y", "/sdcard/x;id",
+                             "/sdcard/x|id", "/sdcard/x`id`", "/sdcard/$(id)", "/sdcard/x'y", "/sdcard/x\"y", "/sdcard/x\\y",
+                             "/sdcard/x\ny", "/sdcard/x\ty", "/sdcard/x\x00y", "/sdcard/x*", "/sdcard/x?", "/sdcard/{a,b}",
+                             "/sdcard/x" + chr(0x2028) + "y", "/sdcard/x\x7f", "/sdcardx", "/data/local/tmp", "-la", "/sdcard/" + "a" * 1024):
+                blocked = handle_jsonrpc({"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "pixel_files", "arguments": {"action": "list", "remote_path": bad_path}}})
+                assert blocked["result"]["structuredContent"]["error"] == "invalid_remote_path", repr(bad_path)
+            for good_path in ("/sdcard", "/sdcard/Download", "/storage/emulated/0/DCIM/Camera/IMG_0001 (1).jpg",
+                              "/sdcard/Documents/r" + chr(0xE9) + "sum" + chr(0xE9) + " [final]+v2,~#%!=@.pdf", "/sdcard/" + chr(0x65E5) + chr(0x672C) + "/\U0001F4F7.png"):
+                assert validate_remote_path(good_path) == (True, ""), repr(good_path)
+            assert sh_single_quote("/sdcard/a b") == "'/sdcard/a b'"
+            assert sh_single_quote("a'b") == "'a'\"'\"'b'"
 
             # 4. Mesh host CRUD
             m_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "pixel_mesh_command", "arguments": {"action": "set_host", "alias": "primary", "url": "https://studio-mac.tailnet.ts.net:8443"}}})
@@ -2268,6 +2309,7 @@ def run_self_test() -> int:
             print("[PASS] prompts/list & prompts/get (3 prompts)")
             print("[PASS] guardrails: agent_allow_input=false, /sdcard/ path validation, Origin: 403, kill switch 503")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
+            print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
             return 0
         finally:

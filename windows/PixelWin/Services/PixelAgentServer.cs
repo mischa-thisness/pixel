@@ -948,7 +948,7 @@ public sealed class PixelAgentServer : IDisposable
                 if (!cfg.AgentAllowFileTransfer)
                     return (false, new { ok = false, error = "agent_file_transfer_disabled" });
                 string action = (GetString(args, "action") ?? "list").ToLowerInvariant();
-                string remote = (GetString(args, "remote_path") ?? "/sdcard/Download").Trim();
+                string remote = (GetString(args, "remote_path") ?? "/sdcard/Download").Trim(' ', '\t', '\r', '\n');
                 if (!IsValidSdcardPath(remote, out string reason))
                     return (false, new { ok = false, error = "invalid_remote_path", detail = reason });
                 string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
@@ -957,7 +957,8 @@ public sealed class PixelAgentServer : IDisposable
 
                 if (action == "list")
                 {
-                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "ls", "-la", remote }, 6000).ConfigureAwait(false);
+                    // adb joins shell arguments into one device command line: send a single quoted word.
+                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "ls -la -- " + PixelValidation.ShSingleQuote(remote) }, 6000).ConfigureAwait(false);
                     var entries = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries).Take(200).ToList();
                     return (rc == 0, new { ok = rc == 0, remote_path = remote, entries, stderr });
                 }
@@ -1770,20 +1771,8 @@ public sealed class PixelAgentServer : IDisposable
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static bool IsValidSdcardPath(string path, out string reason)
-    {
-        reason = "";
-        if (string.IsNullOrWhiteSpace(path)) { reason = "empty path"; return false; }
-        bool okRoot = path == "/sdcard" || path.StartsWith("/sdcard/", StringComparison.Ordinal)
-                   || path == "/storage/emulated/0" || path.StartsWith("/storage/emulated/0/", StringComparison.Ordinal);
-        if (!okRoot) { reason = "must stay under /sdcard/ or /storage/emulated/0/"; return false; }
-        if (path.Split('/').Contains("..") || path.IndexOfAny(new[] { ';', '|', '`', '$', '\n', '\r', '\0' }) >= 0)
-        {
-            reason = "forbidden path traversal or shell characters";
-            return false;
-        }
-        return true;
-    }
+    private static bool IsValidSdcardPath(string path, out string reason) =>
+        PixelValidation.IsValidRemotePath(path, out reason);
 
     private static string ParseForegroundApp(string raw)
     {

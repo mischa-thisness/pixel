@@ -35,6 +35,43 @@ enum PixelValidation {
         key == "lan_ip" || key == "tailscale_ip" || key == "tailscale_dns" || key == "termux_user"
     }
 
+    static let maxRemotePathBytes = 1024
+    private static let remotePathRoots = ["/sdcard", "/storage/emulated/0"]
+
+    // Allow-list for device paths. No quotes, shell operators, redirections, backslashes or control
+    // characters. Non-ASCII letters (U+00A0 and above, minus line/paragraph separators) are allowed.
+    private static let remotePathAsciiChars = Set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._-+,@=()[]~#%!/".unicodeScalars.map { $0.value }
+    )
+
+    /// Allow-list check for an Android path under /sdcard or /storage/emulated/0.
+    /// Returns nil when the path is acceptable, otherwise the reason it was rejected.
+    static func remotePathRejection(_ path: String) -> String? {
+        if path.isEmpty { return "remote_path is required" }
+        if path.utf8.count > maxRemotePathBytes { return "remote_path is too long" }
+        guard remotePathRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) else {
+            return "remote_path must stay strictly under /sdcard/ or /storage/emulated/0/"
+        }
+        let forbidden = "remote_path contains forbidden traversal or shell metacharacters"
+        if path.components(separatedBy: "/").contains("..") { return forbidden }
+        for scalar in path.unicodeScalars {
+            let v = scalar.value
+            let ok: Bool
+            if v < 0x80 {
+                ok = remotePathAsciiChars.contains(v)
+            } else {
+                ok = v >= 0xA0 && v != 0x2028 && v != 0x2029
+            }
+            if !ok { return forbidden }
+        }
+        return nil
+    }
+
+    /// Quotes a value as one literal word for the device shell (adb joins shell arguments unquoted).
+    static func shSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+
     /// Validates the string config keys that end up in ssh/adb/HTTP targets. An empty value means
     /// "not configured" and is accepted. Keys without a format rule return true.
     static func isValidConfigString(_ key: String, _ value: String) -> Bool {

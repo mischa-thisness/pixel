@@ -890,15 +890,16 @@ final class PixelAgentServer: @unchecked Sendable {
             }
             let action = ((args["action"] as? String) ?? "list").lowercased()
             let remote = ((args["remote_path"] as? String) ?? "/sdcard/Download").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard Self.isValidSdcardPath(remote) else {
-                return (false, ["ok": false, "error": "invalid_remote_path", "detail": "remote_path must stay strictly under /sdcard/ or /storage/emulated/0/ without traversal"])
+            if let reason = PixelValidation.remotePathRejection(remote) {
+                return (false, ["ok": false, "error": "invalid_remote_path", "detail": reason])
             }
             guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
                 return (false, ["ok": false, "error": "device_offline"])
             }
             switch action {
             case "list":
-                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "ls", "-la", remote], timeoutSec: 6.0)
+                // adb joins shell arguments into one device command line: send a single quoted word.
+                let (rc, out, err) = m.runAdb(["-s", serial, "shell", "ls -la -- " + PixelValidation.shSingleQuote(remote)], timeoutSec: 6.0)
                 let entries = Array(out.components(separatedBy: "\n").filter { !$0.isEmpty }.prefix(200))
                 return (rc == 0, ["ok": rc == 0, "remote_path": remote, "entries": entries, "stderr": err])
             case "push":
@@ -1573,15 +1574,6 @@ final class PixelAgentServer: @unchecked Sendable {
             }
             return true
         }
-    }
-
-    private static func isValidSdcardPath(_ path: String) -> Bool {
-        guard !path.isEmpty else { return false }
-        let okRoot = path == "/sdcard" || path.hasPrefix("/sdcard/") || path == "/storage/emulated/0" || path.hasPrefix("/storage/emulated/0/")
-        guard okRoot else { return false }
-        if path.split(separator: "/").contains("..") { return false }
-        let bad = CharacterSet(charactersIn: ";|`$\n\r\0")
-        return path.rangeOfCharacter(from: bad) == nil
     }
 
     private static func parseForegroundApp(_ raw: String) -> String {
