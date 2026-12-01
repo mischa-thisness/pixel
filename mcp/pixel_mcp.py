@@ -5,7 +5,9 @@ pixel_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server f
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live Desktop App): In stdio mode, proxies MCP JSON-RPC 2.0 to the embedded
      Streamable HTTP MCP endpoint inside Pixel.app (macOS) or PixelWin.exe (Windows) at
-     http://127.0.0.1:18434/mcp (override via PIXEL_MCP_URL and optional PIXEL_MCP_TOKEN).
+     http://127.0.0.1:18434/mcp (override via PIXEL_MCP_URL). Every request carries the bearer
+     token: PIXEL_MCP_TOKEN, else "agent_remote_token" from the config file, else the generated
+     token in ~/.config/pixel/agent-token.
   2. Standalone Fallback & HTTP Mode: Directly controls Android devices via ADB, scrcpy,
      Beam audio HTTP (:18420), Tasker/Termux clipboard sync, and ~/.config/pixel/config.json
      when the desktop tray app is closed or when run with --http.
@@ -24,6 +26,7 @@ import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import socketserver
@@ -410,12 +413,95 @@ def constant_time_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def configured_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+AGENT_TOKEN_FILE_NAME = "agent-token"
+# Generated tokens are 64 hex characters (256 bit). Anything shorter in the token file is ignored.
+AGENT_TOKEN_FILE_RE = re.compile(r"[A-Za-z0-9._~+/=-]{32,512}")
+
+
+def agent_token_path() -> Path:
+    """Owner-only file holding the generated API token (next to the config file)."""
+    return primary_config_path().parent / AGENT_TOKEN_FILE_NAME
+
+
+def explicit_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Token the user chose: PIXEL_MCP_TOKEN, else agent_remote_token from the config file."""
     env_tok = os.environ.get("PIXEL_MCP_TOKEN", "").strip()
     if env_tok:
         return env_tok
     c = cfg if cfg is not None else load_config()
-    return str(c.get("agent_remote_token", "")).strip()
+    tok = c.get("agent_remote_token", "")
+    return tok.strip() if isinstance(tok, str) else ""
+
+
+def read_agent_token_file() -> str:
+    """Return the generated token, or '' when the file is missing, a link, or malformed."""
+    path = str(agent_token_path())
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or is_link(path):
+            return ""
+        if os.name != "nt" and stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(path, 0o600)
+        with open(path, "r", encoding="utf-8") as fh:
+            tok = fh.read(1024).strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return tok if AGENT_TOKEN_FILE_RE.fullmatch(tok) else ""
+
+
+def load_or_create_agent_token() -> str:
+    """Read the generated token, creating it (random 256 bit, mode 0600) on first use."""
+    tok = read_agent_token_file()
+    if tok:
+        return tok
+    path = agent_token_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new_tok = secrets.token_hex(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        # Another process created it first, or the existing file is unusable.
+        tok = read_agent_token_file()
+        if tok:
+            return tok
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        fd = os.open(str(tmp), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(new_tok + "\n")
+        os.replace(str(tmp), str(path))
+        return new_tok
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(new_tok + "\n")
+    return new_tok
+
+
+def configured_token(cfg: Optional[Dict[str, Any]] = None, create: bool = False) -> str:
+    """
+    Bearer token for the HTTP API: PIXEL_MCP_TOKEN > agent_remote_token > generated token file.
+    With create=True (servers and --print-config) the token file is created when nothing is set.
+    """
+    tok = explicit_token(cfg)
+    if tok:
+        return tok
+    if create:
+        try:
+            return load_or_create_agent_token()
+        except OSError:
+            return ""
+    return read_agent_token_file()
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "::1", "localhost")
 
 
 def load_tasker_token() -> str:
@@ -1892,6 +1978,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
         "security": {
             "loopback_only_default": True,
             "browser_origin_blocked": True,
+            "bearer_auth_required": True,
             "bearer_auth_configured": bool(configured_token(cfg)),
             "agent_mcp_enabled": bool(cfg.get("agent_mcp_enabled", True)),
             "agent_allow_input": bool(cfg.get("agent_allow_input", True)),
@@ -2038,7 +2125,21 @@ REST_POST_MAP = {
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second process bind a port that is already being served, so
+    # the bind is made exclusive there. A taken port must fail the start, never be shared.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if os.name == "nt" and exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
+
+
+UNAUTHORIZED_HINT = (
+    "Send 'Authorization: Bearer <token>'. The token is PIXEL_MCP_TOKEN, else agent_remote_token in the "
+    "config file, else the contents of the agent-token file next to it (~/.config/pixel/agent-token)."
+)
 
 
 class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -2053,6 +2154,8 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if code == 401:
+            self.send_header("WWW-Authenticate", 'Bearer realm="pixel"')
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -2074,20 +2177,13 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Origin"):
             return 403, {"ok": False, "error": "browser_origin_forbidden"}
 
+        # Every route and every peer (loopback included) must present the bearer token.
         cfg = load_config()
-        remote_ip = self.client_address[0]
-        is_loopback = remote_ip in ("127.0.0.1", "::1")
-        expected_tok = configured_token(cfg)
+        expected_tok = configured_token(cfg, create=True)
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         provided_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-
-        if not is_loopback:
-            if not expected_tok or not constant_time_eq(provided_tok, expected_tok):
-                return 401, {"ok": False, "error": "unauthorized"}
-        elif expected_tok and os.environ.get("PIXEL_MCP_TOKEN", "").strip():
-            # When explicit env token is passed, require it on /mcp and /api/v1/* even on loopback
-            if path not in ("/.well-known/agent.json", "/openapi.json") and not constant_time_eq(provided_tok, expected_tok):
-                return 401, {"ok": False, "error": "unauthorized"}
+        if not expected_tok or not constant_time_eq(provided_tok, expected_tok):
+            return 401, {"ok": False, "error": "unauthorized", "hint": UNAUTHORIZED_HINT}
 
         if path not in ("/.well-known/agent.json", "/openapi.json") and not bool(cfg.get("agent_mcp_enabled", True)):
             return 503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agent_mcp_enabled=true in ~/.config/pixel/config.json."}
@@ -2232,7 +2328,9 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         return None
     port = int(os.environ.get("PIXEL_MCP_PORT") or DEFAULT_MCP_PORT)
     base_url = os.environ.get("PIXEL_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
-    tok = configured_token()
+    # The generated token file is only ever sent to this machine; a remote PIXEL_MCP_URL needs an
+    # explicit PIXEL_MCP_TOKEN / agent_remote_token.
+    tok = configured_token() if is_loopback_url(base_url) else explicit_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
@@ -2283,12 +2381,21 @@ def serve_stdio() -> int:
 
 
 def serve_http(host: str, port: int) -> int:
-    if host not in ("127.0.0.1", "::1", "localhost") and not configured_token():
+    if host not in ("127.0.0.1", "::1", "localhost") and not explicit_token():
         print("ERROR: Refusing non-loopback bind without PIXEL_MCP_TOKEN or agent_remote_token configured.", file=sys.stderr)
         return 2
-    httpd = ThreadingHTTPServer((host, port), PixelHTTPHandler)
+    if not configured_token(create=True):
+        print(f"ERROR: Could not read or create the API token file {agent_token_path()}; refusing to start without authentication.", file=sys.stderr)
+        return 2
+    try:
+        httpd = ThreadingHTTPServer((host, port), PixelHTTPHandler)
+    except OSError as e:
+        # Never fall back to another port: clients (and their token) would go to whoever holds this one.
+        print(f"ERROR: Cannot bind {host}:{port} ({e}). Another process is using the port; stop it or set PIXEL_MCP_PORT.", file=sys.stderr)
+        return 2
     actual_port = httpd.server_address[1]
-    print(f"[pixel-mcp] Streamable HTTP MCP + REST + SSE listening on http://{host}:{actual_port}/mcp", file=sys.stderr, flush=True)
+    token_source = "PIXEL_MCP_TOKEN / agent_remote_token" if explicit_token() else str(agent_token_path())
+    print(f"[pixel-mcp] Streamable HTTP MCP + REST + SSE listening on http://{host}:{actual_port}/mcp (bearer token required: {token_source})", file=sys.stderr, flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -2307,12 +2414,20 @@ def print_client_config(client: str) -> None:
     port = int(os.environ.get("PIXEL_MCP_PORT") or DEFAULT_MCP_PORT)
     url = f"http://127.0.0.1:{port}/mcp"
     c = client.lower()
-    if c == "vscode":
-        out = {"servers": {"pixel": {"type": "http", "url": url}}}
-    elif c in ("claude", "stdio"):
-        out = {"mcpServers": {"pixel": {"command": "python3", "args": [script_path]}}}
+    if c in ("claude", "stdio"):
+        # The stdio proxy reads the token itself; nothing secret goes into the client config.
+        out: Dict[str, Any] = {"mcpServers": {"pixel": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"pixel": {"url": url}}}
+        # HTTP clients must send the bearer token. The printed config contains it: keep it private.
+        tok = configured_token(create=True)
+        if not tok:
+            print(f"ERROR: Could not read or create the API token file {agent_token_path()}.", file=sys.stderr)
+            sys.exit(2)
+        headers = {"Authorization": f"Bearer {tok}"}
+        if c == "vscode":
+            out = {"servers": {"pixel": {"type": "http", "url": url, "headers": headers}}}
+        else:
+            out = {"mcpServers": {"pixel": {"url": url, "headers": headers}}}
     print(json.dumps(out, indent=2))
 
 
@@ -2504,21 +2619,77 @@ def run_self_test() -> int:
             th.start()
             try:
                 base = f"http://127.0.0.1:{port}"
-                with urllib.request.urlopen(f"{base}/.well-known/agent.json", timeout=3) as r:
+                auth = {"Authorization": "Bearer super-secret-test-token"}
+                mcp_body = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}).encode("utf-8")
+
+                def http_status(path: str, headers: Dict[str, str], data: Optional[bytes] = None) -> int:
+                    rq = urllib.request.Request(base + path, data=data, headers=headers, method="POST" if data is not None else "GET")
+                    try:
+                        with urllib.request.urlopen(rq, timeout=3) as rr:
+                            return int(rr.status)
+                    except urllib.error.HTTPError as e:
+                        if e.code == 401:
+                            assert "Bearer" in (e.headers.get("WWW-Authenticate") or "")
+                        return int(e.code)
+
+                # Loopback callers get nothing without the token: every route, wrong and missing token alike
+                for route in ("/.well-known/agent.json", "/openapi.json", "/mcp", "/api/v1/status?refresh=false",
+                              "/api/v1/config", "/api/v1/devices", "/api/v1/sessions", "/api/v1/events", "/nope"):
+                    for bad_hdr in ({}, {"Authorization": "Bearer wrong-token"}, {"Authorization": "Bearer "},
+                                    {"Authorization": "Basic c3VwZXItc2VjcmV0LXRlc3QtdG9rZW4="}, {"Authorization": "super-secret-test-token"}):
+                        assert http_status(route, bad_hdr) == 401, (route, bad_hdr)
+                for route in ("/mcp", "/api/v1/config", "/api/v1/tool/pixel_status"):
+                    assert http_status(route, {"Content-Type": "application/json"}, mcp_body) == 401, route
+                assert http_status("/api/v1/status?refresh=false", auth) == 200
+
+                # Without PIXEL_MCP_TOKEN / agent_remote_token the generated owner-only token file is the credential
+                no_tok_cfg = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+                saved_cfg_text = tmp_cfg.read_text(encoding="utf-8")
+                no_tok_cfg["agent_remote_token"] = ""
+                tmp_cfg.write_text(json.dumps(no_tok_cfg), encoding="utf-8")
+                tok_file = Path(td) / AGENT_TOKEN_FILE_NAME
+                assert agent_token_path() == tok_file and not tok_file.exists()
+                assert configured_token() == "", "clients must not create the token file"
+                assert http_status("/api/v1/status?refresh=false", {}) == 401
+                assert tok_file.exists(), "server creates the token file on first use"
+                gen_tok = tok_file.read_text(encoding="utf-8").strip()
+                assert re.fullmatch(r"[0-9a-f]{64}", gen_tok), "expected a random 256-bit hex token"
+                if os.name != "nt":
+                    assert stat.S_IMODE(os.stat(tok_file).st_mode) == 0o600, "token file must be owner-only"
+                assert load_or_create_agent_token() == gen_tok == configured_token()
+                assert http_status("/api/v1/status?refresh=false", auth) == 401, "old config token must stop working"
+                assert http_status("/api/v1/status?refresh=false", {"Authorization": f"Bearer {gen_tok}"}) == 200
+                assert http_status("/mcp", {"Authorization": f"bearer {gen_tok}", "Content-Type": "application/json"}, mcp_body) == 200
+                tok_file.write_text("short\n", encoding="utf-8")
+                assert read_agent_token_file() == "" and http_status("/api/v1/status?refresh=false", {"Authorization": "Bearer short"}) == 401
+                assert load_or_create_agent_token() not in ("", "short", gen_tok), "a malformed token file is replaced"
+                os.environ["PIXEL_MCP_TOKEN"] = "env-token-for-selftest"
+                assert configured_token() == "env-token-for-selftest"
+                assert http_status("/api/v1/status?refresh=false", {"Authorization": "Bearer env-token-for-selftest"}) == 200
+                os.environ.pop("PIXEL_MCP_TOKEN", None)
+                tmp_cfg.write_text(saved_cfg_text, encoding="utf-8")
+                assert is_loopback_url("http://127.0.0.1:18434") and is_loopback_url("http://localhost:1/x") and is_loopback_url("http://[::1]:5")
+                assert not is_loopback_url("http://127.0.0.1.evil.example") and not is_loopback_url("https://192.168.1.10:18434")
+
+                def authed(path: str, headers: Optional[Dict[str, str]] = None) -> urllib.request.Request:
+                    return urllib.request.Request(base + path, headers={**auth, **(headers or {})})
+
+                with urllib.request.urlopen(authed("/.well-known/agent.json"), timeout=3) as r:
                     assert r.status == 200
                     assert r.headers.get("Cache-Control") == "no-store"
                     man = json.loads(r.read().decode("utf-8"))
                     assert man["mcp"]["tools_count"] == 12
-                with urllib.request.urlopen(f"{base}/openapi.json", timeout=3) as r:
+                    assert man["security"]["bearer_auth_required"] is True
+                with urllib.request.urlopen(authed("/openapi.json"), timeout=3) as r:
                     oa = json.loads(r.read().decode("utf-8"))
                     assert oa["openapi"] == "3.1.0"
-                with urllib.request.urlopen(f"{base}/api/v1/status?refresh=false", timeout=3) as r:
+                with urllib.request.urlopen(authed("/api/v1/status?refresh=false"), timeout=3) as r:
                     st = json.loads(r.read().decode("utf-8"))
                     assert st["ok"] is True
                 req_mcp = urllib.request.Request(
                     f"{base}/mcp",
-                    data=json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    data=mcp_body,
+                    headers={"Content-Type": "application/json", **auth},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_mcp, timeout=3) as r:
@@ -2529,7 +2700,7 @@ def run_self_test() -> int:
                 # Origin header MUST be rejected with 403
                 origin_blocked = False
                 try:
-                    req_csrf = urllib.request.Request(f"{base}/api/v1/status", headers={"Origin": "https://evil.example"})
+                    req_csrf = authed("/api/v1/status", {"Origin": "https://evil.example"})
                     urllib.request.urlopen(req_csrf, timeout=3)
                 except urllib.error.HTTPError as e:
                     origin_blocked = (e.code == 403)
@@ -2556,6 +2727,7 @@ def run_self_test() -> int:
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
             print("[PASS] device target keys, connect_wireless and pin_serial restricted to user-configured addresses")
+            print("[PASS] auth: bearer token required on every route for loopback callers; generated owner-only token file")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
             return 0
         finally:

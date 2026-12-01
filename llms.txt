@@ -5,6 +5,7 @@
 ## Quick AI Agent Connection
 
 - **Streamable HTTP MCP (embedded in Pixel.app & PixelWin):** `http://127.0.0.1:18434/mcp`
+- **Authentication (all HTTP routes, loopback included):** `Authorization: Bearer <token>`; token from `PIXEL_MCP_TOKEN`, `agent_remote_token`, or the generated file `~/.config/pixel/agent-token` (stdio servers read it themselves; `--print-config http` / `mcp-config http` print a client config with it)
 - **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/pixel_mcp.py`
 - **Standalone HTTP MCP (cross-platform Python 3 stdlib):** `python3 mcp/pixel_mcp.py --http --port 18434`
 - **Stdio MCP (Windows native, zero Python):** `PixelWin.exe --mcp`

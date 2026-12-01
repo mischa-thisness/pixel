@@ -142,7 +142,13 @@ final class PixelAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         agentServer = PixelAgentServer(model: model)
         agentServer?.start()
 
-        PixelModel.log("[boot] Pixel.app v1.4.0 started pid=\(ProcessInfo.processInfo.processIdentifier) adb=\(model.adbPath) scrcpy=\(model.scrcpyPath) ipc=\(PixelIpcServer.socketPath) mcp=http://127.0.0.1:\(agentServer?.port ?? 18434)/mcp")
+        let mcpState: String
+        if let srv = agentServer, srv.isListening {
+            mcpState = "http://127.0.0.1:\(srv.port)/mcp"
+        } else {
+            mcpState = "disabled (" + (agentServer?.startError ?? "not started") + ")"
+        }
+        PixelModel.log("[boot] Pixel.app v1.4.0 started pid=\(ProcessInfo.processInfo.processIdentifier) adb=\(model.adbPath) scrcpy=\(model.scrcpyPath) ipc=\(PixelIpcServer.socketPath) mcp=\(mcpState)")
 
         distToggleObserver = DistributedNotificationCenter.default().addObserver(
             forName: pixelToggleNotification,

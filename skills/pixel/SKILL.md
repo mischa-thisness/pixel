@@ -13,6 +13,7 @@ Use this skill whenever the user wants to inspect or control a connected Android
    - Connect via Streamable HTTP at `http://127.0.0.1:18434/mcp` (embedded in macOS `Pixel.app` and Windows `PixelWin.exe`), OR stdio via `python3 mcp/pixel_mcp.py`, `PixelWin.exe --mcp`, or `pixel mcp`.
    - Call `pixel_status` (or read `pixel://status`) first whenever device state is unknown.
 2. **Local REST API / SSE (Non-MCP Agents):**
+   - Every HTTP request (MCP and REST) needs `Authorization: Bearer <token>`; the token is in `~/.config/pixel/agent-token` unless the user set `PIXEL_MCP_TOKEN` / `agent_remote_token`. The stdio servers add it automatically. On `401 unauthorized`, ask the user for the client config from `pixel mcp-config http` / `PixelWin.exe --mcp-config http` rather than hunting for the token.
    - Inspect live schema at `GET http://127.0.0.1:18434/openapi.json`.
    - Read state via `GET http://127.0.0.1:18434/api/v1/status`, subscribe to live updates via `GET http://127.0.0.1:18434/api/v1/events`, or invoke tools via `POST http://127.0.0.1:18434/api/v1/tool/<tool_name>`.
 3. **CLI Fallback:**

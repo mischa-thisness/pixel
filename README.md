@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio & Standalone HTTP MCP:** Zero-dependency Python 3.9+ stdlib server (`mcp/pixel_mcp.py`, macOS/Windows/Linux, proxying live `:18434/mcp` with full standalone ADB/scrcpy/Beam/config fallback) + native zero-Python `PixelWin.exe --mcp` (Windows) and `pixel mcp` (macOS).
   - **12 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over ADB connections, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, 3-tier clipboard sync, apps/URLs, guarded touch/key input, screenshots/UI XML capture, sandboxed `/sdcard/` file transfers, device system toggles, peer mesh hosts, and config guardrails.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/pixel/SKILL.md](skills/pixel/SKILL.md).
-  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF blocking (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agent_remote_token`), master kill switch (`agent_mcp_enabled`), `agent_allow_input` / `agent_allow_shell` (default `false`) / `/sdcard/` sandbox, and automatic secret redaction.
+  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF blocking (`403`), `Cache-Control: no-store`, mandatory constant-time Bearer token on every route (generated on first run, `~/.config/pixel/agent-token`), master kill switch (`agent_mcp_enabled`), `agent_allow_input` / `agent_allow_shell` (default `false`) / `/sdcard/` sandbox, and automatic secret redaction.
 
 - **1:1 Cross-OS Desktop Control Center (macOS `Pixel.app` + Windows `PixelWin`):**
   - Unified 400×708 dark-glass popover/flyout and 4-state SF Symbol menu bar / system tray icons across macOS and Windows 11.
@@ -52,7 +52,9 @@ Licensed under the [MIT License](LICENSE).
 
 ## AI Agent & MCP Integration
 
-Whenever `Pixel.app`, `PixelWin.exe`, or `python3 mcp/pixel_mcp.py --http` is running, your Android/Pixel device and companion sessions are immediately controllable by any AI agent over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE**.
+Whenever `Pixel.app`, `PixelWin.exe`, or `python3 mcp/pixel_mcp.py --http` is running, your Android/Pixel device and companion sessions are controllable by any AI agent that holds the API token, over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE**.
+
+**Authentication (required):** every HTTP request, including requests from `127.0.0.1`, must send `Authorization: Bearer <token>`. On first start the server generates a random 256-bit token and stores it in an owner-only file next to the config file (`~/.config/pixel/agent-token`). `PIXEL_MCP_TOKEN` or `"agent_remote_token"` in the config file replace the generated token when set. The stdio servers read the token themselves, and the `mcp-config` / `--print-config` commands print a ready-to-paste client config that includes it (treat that output as a secret).
 
 ### 1-Step MCP Connection
 
@@ -62,12 +64,14 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
 {
   "mcpServers": {
     "pixel": {
-      "url": "http://127.0.0.1:18434/mcp"
+      "url": "http://127.0.0.1:18434/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/pixel/agent-token>" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http", "url": "http://127.0.0.1:18434/mcp" } }`.
+Generate this with the real token filled in: `pixel mcp-config http` (macOS), `PixelWin.exe --mcp-config http` (Windows) or `python3 mcp/pixel_mcp.py --print-config http`.
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http", "url": "http://127.0.0.1:18434/mcp", "headers": { "Authorization": "Bearer <token>" } } }` (`--print-config vscode`).
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python):**
 - **Cross-platform Python 3.9+ stdlib** (proxies live `:18434/mcp`, falls back to standalone ADB/scrcpy if desktop app is closed):
@@ -119,16 +123,19 @@ All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:
 - **Control (`POST`):** `/api/v1/tool/<tool_name>`, `/api/v1/sessions`, `/api/v1/adb`, `/api/v1/notifications`, `/api/v1/clipboard`, `/api/v1/apps`, `/api/v1/input`, `/api/v1/capture`, `/api/v1/files`, `/api/v1/system`, `/api/v1/mesh`, `/api/v1/config`.
 
 ```bash
+# Every request needs the bearer token (generated on first start)
+AUTH="Authorization: Bearer $(cat ~/.config/pixel/agent-token)"
+
 # Inspect unified device & session state
-curl -s http://127.0.0.1:18434/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18434/api/v1/status
 
 # Start Flex Display virtual workspace
 curl -s -X POST http://127.0.0.1:18434/api/v1/sessions \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"start","session":"flex_display","codec":"h264","resolution":"1280x960/240"}'
 
 # Subscribe to real-time state updates (SSE)
-curl -N http://127.0.0.1:18434/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18434/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth, and self-test instructions (`python3 mcp/pixel_mcp.py --self-test`).
@@ -254,8 +261,8 @@ Both `Pixel.app`, `PixelWin.exe`, and `mcp/pixel_mcp.py` share the exact same co
 2. **Wireless LAN & Tailscale ADB:** Set `"lan_ip"` (e.g. `"192.168.1.20"`) and/or `"tailscale_ip"` (e.g. `"100.64.0.20"`) for automatic rotating-port `adb mdns services` and WAN Tailscale reconnection.
 3. **AI Agent & MCP Guardrails:**
    - `"agent_mcp_enabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
-   - `"agent_mcp_port"` (default `18434`, env `PIXEL_MCP_PORT`): Loopback HTTP MCP/REST/SSE port.
-   - `"agent_remote_token"` (default `""`, env `PIXEL_MCP_TOKEN`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to require constant-time `Authorization: Bearer <token>`.
+   - `"agent_mcp_port"` (default `18434`, env `PIXEL_MCP_PORT`): Loopback HTTP MCP/REST/SSE port. If the port is already in use the server does not start (it never moves to another port); the reason is written to the app log.
+   - `"agent_remote_token"` (default `""`, env `PIXEL_MCP_TOKEN`): Bearer token required on every request, loopback included. Leave blank to use the generated token in `~/.config/pixel/agent-token` (created on first start, readable only by you), or set your own strong secret. Binding to a non-loopback address (`PIXEL_MCP_HOST=0.0.0.0`) additionally requires that you set this key or `PIXEL_MCP_TOKEN` yourself.
    - `"agent_allow_input"` (default `true`): Enable or block `pixel_input` tap/swipe/text/keyevent injection.
    - `"agent_allow_shell"` (default `false`): Raw shell execution remains disabled by default.
    - `"agent_allow_file_transfer"` (default `true`): Controls `pixel_files` (strictly confined to `/sdcard/` and `/storage/emulated/0/` on the phone, and to the transfer directory on the computer).
@@ -268,7 +275,7 @@ Both `Pixel.app`, `PixelWin.exe`, and `mcp/pixel_mcp.py` share the exact same co
 ## Security Model
 
 - **Zero Cloud:** All ADB, `scrcpy`, Tasker/Termux, and MCP/REST/SSE traffic stays strictly on USB, your local LAN, or your private Tailscale mesh.
-- **Loopback-Only Default & CSRF Defense:** All HTTP endpoints bind to `127.0.0.1` by default, reject browser `Origin:` headers (`403 browser_origin_forbidden`), and send `Cache-Control: no-store`.
+- **Loopback-Only Default, Mandatory Token & CSRF Defense:** All HTTP endpoints bind to `127.0.0.1` by default, require `Authorization: Bearer <token>` on every route from every caller (`401 unauthorized` otherwise), reject browser `Origin:` headers (`403 browser_origin_forbidden`), and send `Cache-Control: no-store`.
 - **Least-Privilege Guardrails & Secret Redaction:** `pixel_files` enforces strict `/sdcard/` sandboxing with traversal checks and confines local files to the transfer directory (`~/Pixel/Transfers`), `pixel_input` is gated by `agent_allow_input`, and `pixel://config` / `GET /api/v1/config` automatically redact secret tokens.
 - **User-Isolated IPC:** macOS uses a `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`); Windows uses a user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`).
 

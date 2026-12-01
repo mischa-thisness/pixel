@@ -40,6 +40,15 @@ final class PixelAgentServer: @unchecked Sendable {
 
     private(set) var port: UInt16
 
+    /// Why the listener did not start (port in use, no token), or nil.
+    private(set) var startError: String?
+
+    var isListening: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return listenFd >= 0
+    }
+
     init(model: PixelModel) {
         self.model = model
         self.port = Self.resolvePort(model: model)
@@ -62,13 +71,31 @@ final class PixelAgentServer: @unchecked Sendable {
         return defaultPort
     }
 
-    private static func configuredToken(model: PixelModel?) -> String {
+    /// Token the user chose: PIXEL_MCP_TOKEN, else agent_remote_token from the config file.
+    private static func explicitToken(model: PixelModel?) -> String {
         if let envTok = ProcessInfo.processInfo.environment["PIXEL_MCP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envTok.isEmpty {
             return envTok
         }
         return model?.currentConfig().agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
+
+    /// Bearer token for the HTTP API: PIXEL_MCP_TOKEN > agent_remote_token > generated token file.
+    /// With create == true (the server and `pixel mcp-config`) the token file is created when nothing is set.
+    private static func configuredToken(model: PixelModel?, create: Bool = false) -> String {
+        let tok = explicitToken(model: model)
+        if !tok.isEmpty { return tok }
+        return create ? PixelAgentToken.loadOrCreate() : PixelAgentToken.readFile()
+    }
+
+    private static func isLoopbackUrl(_ url: String) -> Bool {
+        guard let host = URL(string: url)?.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "::1" || host == "localhost"
+    }
+
+    private static let unauthorizedHint =
+        "Send 'Authorization: Bearer <token>'. The token is PIXEL_MCP_TOKEN, else agent_remote_token in the config file, "
+        + "else the contents of the agent-token file next to it (~/.config/pixel/agent-token)."
 
     static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8)
@@ -90,12 +117,20 @@ final class PixelAgentServer: @unchecked Sendable {
         stateLock.unlock()
 
         let hostEnv = ProcessInfo.processInfo.environment["PIXEL_MCP_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let bindAny = (hostEnv == "0.0.0.0") && !Self.configuredToken(model: model).isEmpty
+        let bindAny = (hostEnv == "0.0.0.0") && !Self.explicitToken(model: model).isEmpty
         let bindIP: in_addr_t = bindAny ? INADDR_ANY : inet_addr("127.0.0.1")
+
+        // Every request needs the bearer token, so the server does not start without one.
+        if Self.configuredToken(model: model, create: true).isEmpty {
+            startError = "no API token (could not read or create \(PixelAgentToken.filePath))"
+            PixelModel.log("[mcp] listener disabled: \(startError ?? "")")
+            return
+        }
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            PixelModel.log("[mcp] socket() failed: errno=\(errno)")
+            startError = "socket() failed: errno=\(errno)"
+            PixelModel.log("[mcp] listener disabled: \(startError ?? "")")
             return
         }
 
@@ -117,11 +152,11 @@ final class PixelAgentServer: @unchecked Sendable {
         }
 
         if !bindPort(port) {
-            if !bindPort(0) {
-                PixelModel.log("[mcp] bind failed: errno=\(errno)")
-                Darwin.close(fd)
-                return
-            }
+            // Never fall back to another port: clients (and their token) would go to whoever holds this one.
+            startError = "cannot bind \(bindAny ? "0.0.0.0" : "127.0.0.1"):\(port) (errno=\(errno))"
+            PixelModel.log("[mcp] listener disabled: \(startError ?? ""). Another process is using the port; stop it or set agent_mcp_port / PIXEL_MCP_PORT.")
+            Darwin.close(fd)
+            return
         }
 
         var boundAddr = sockaddr_in()
@@ -136,11 +171,13 @@ final class PixelAgentServer: @unchecked Sendable {
         }
 
         guard Darwin.listen(fd, 32) == 0 else {
-            PixelModel.log("[mcp] listen() failed: errno=\(errno)")
+            startError = "listen() failed: errno=\(errno)"
+            PixelModel.log("[mcp] listener disabled: \(startError ?? "")")
             Darwin.close(fd)
             return
         }
 
+        startError = nil
         stateLock.lock()
         listenFd = fd
         stopped = false
@@ -224,25 +261,18 @@ final class PixelAgentServer: @unchecked Sendable {
             return
         }
 
+        // 2. Every route and every peer (loopback included) must present the bearer token.
         model?.loadConfig()
-        let expectedTok = Self.configuredToken(model: model)
+        let expectedTok = Self.configuredToken(model: model, create: true)
         let authHdr = headers["authorization"] ?? ""
         let providedTok = authHdr.lowercased().hasPrefix("bearer ") ? String(authHdr.dropFirst(7)).trimmingCharacters(in: .whitespaces) : ""
 
-        let isLoopback = (remoteIP == "127.0.0.1" || remoteIP == "::1")
-        if !isLoopback {
-            if expectedTok.isEmpty || !Self.constantTimeEquals(providedTok, expectedTok) {
-                writeJsonResponse(fd: fd, status: 401, obj: ["ok": false, "error": "unauthorized"])
-                return
-            }
-        } else if !expectedTok.isEmpty,
-                  let envTok = ProcessInfo.processInfo.environment["PIXEL_MCP_TOKEN"],
-                  !envTok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  path != "/.well-known/agent.json" && path != "/openapi.json" {
-            if !Self.constantTimeEquals(providedTok, expectedTok) {
-                writeJsonResponse(fd: fd, status: 401, obj: ["ok": false, "error": "unauthorized"])
-                return
-            }
+        if expectedTok.isEmpty || !Self.constantTimeEquals(providedTok, expectedTok) {
+            writeJsonResponse(fd: fd, status: 401,
+                              obj: ["ok": false, "error": "unauthorized", "hint": Self.unauthorizedHint],
+                              extraHeaders: ["WWW-Authenticate": "Bearer realm=\"pixel\""],
+                              headOnly: method == "HEAD")
+            return
         }
 
         // Discovery routes stay readable even if kill switch is toggled off
@@ -1470,6 +1500,7 @@ final class PixelAgentServer: @unchecked Sendable {
             "security": [
                 "loopback_only_default": true,
                 "browser_origin_blocked": true,
+                "bearer_auth_required": true,
                 "bearer_auth_configured": !Self.configuredToken(model: model).isEmpty,
                 "agent_mcp_enabled": cfg.agentMcpEnabled,
                 "agent_allow_input": cfg.agentAllowInput,
@@ -1514,19 +1545,26 @@ final class PixelAgentServer: @unchecked Sendable {
         let url = "http://127.0.0.1:\(p)/mcp"
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let obj: [String: Any]
-        switch c {
-        case "vscode":
-            obj = ["servers": ["pixel": ["type": "http", "url": url]]]
-        case "stdio", "claude":
+        if c == "stdio" || c == "claude" {
+            // The stdio runner reads the token itself; nothing secret goes into that client config.
             obj = ["mcpServers": ["pixel": ["command": "/Applications/Pixel.app/Contents/MacOS/Pixel", "args": ["mcp"]]]]
-        default:
-            obj = ["mcpServers": ["pixel": ["url": url]]]
+        } else {
+            // HTTP clients must send the bearer token. The printed config contains it: keep it private.
+            let model = PixelModel(startBackgroundProbes: false)
+            let tok = configuredToken(model: model, create: true)
+            model.shutdown()
+            let headers = ["Authorization": "Bearer \(tok)"]
+            if c == "vscode" {
+                obj = ["servers": ["pixel": ["type": "http", "url": url, "headers": headers]]]
+            } else {
+                obj = ["mcpServers": ["pixel": ["url": url, "headers": headers]]]
+            }
         }
         if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
            let s = String(data: data, encoding: .utf8) {
             return s
         }
-        return "{\"mcpServers\":{\"pixel\":{\"url\":\"\(url)\"}}}"
+        return "{}"
     }
 
     static func runStdioMcp() -> Int32 {
@@ -1535,7 +1573,9 @@ final class PixelAgentServer: @unchecked Sendable {
         let standalone = PixelAgentServer(model: model)
         let baseUrl = (ProcessInfo.processInfo.environment["PIXEL_MCP_URL"] ?? "http://127.0.0.1:\(standalone.port)")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let tok = configuredToken(model: model)
+        // The generated token file is only ever sent to this machine; a remote PIXEL_MCP_URL needs an
+        // explicit PIXEL_MCP_TOKEN / agent_remote_token.
+        let localTarget = isLoopbackUrl(baseUrl)
 
         while let rawLine = readLine(strippingNewline: true) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1547,6 +1587,8 @@ final class PixelAgentServer: @unchecked Sendable {
                 var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 12.0)
                 req.httpMethod = "POST"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                // Read per request: Pixel.app creates the token file on its first start.
+                let tok = localTarget ? configuredToken(model: model) : explicitToken(model: model)
                 if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
                 req.httpBody = body
 
@@ -1718,5 +1760,85 @@ final class PixelAgentServer: @unchecked Sendable {
 
     private func jsonRpcError(id: Any, code: Int, message: String) -> [String: Any] {
         ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    }
+}
+
+// MARK: - Generated API token
+
+/// Generated bearer token for the local MCP / REST API. The token lives in an owner-only (0600) file
+/// next to the config file (~/.config/pixel/agent-token) so Pixel.app, `pixel mcp` and mcp/pixel_mcp.py
+/// all read the same value. Keep the rules identical to windows/PixelWin/Services/PixelAgentToken.cs
+/// and the "agent token" helpers in mcp/pixel_mcp.py.
+enum PixelAgentToken {
+    static let fileName = "agent-token"
+
+    // Generated tokens are 64 hex characters (256 bit). Anything shorter in the file is ignored.
+    private static let tokenPattern = #"^[A-Za-z0-9._~+/=-]{32,512}\z"#
+
+    static var filePath: String {
+        let dir = (PixelModel.resolvePrimaryConfigPath() as NSString).deletingLastPathComponent
+        return (dir as NSString).appendingPathComponent(fileName)
+    }
+
+    /// Returns the generated token, or "" when the file is missing, a link, or malformed.
+    static func readFile() -> String {
+        let path = filePath
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= 1024 else { return "" }
+        if (st.st_mode & 0o077) != 0 { _ = chmod(path, 0o600) }
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        let tok = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tok.range(of: tokenPattern, options: .regularExpression) != nil ? tok : ""
+    }
+
+    /// Reads the generated token, creating it (random 256 bit, mode 0600) on first use.
+    static func loadOrCreate() -> String {
+        let existing = readFile()
+        if !existing.isEmpty { return existing }
+
+        let path = filePath
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        var rng = SystemRandomNumberGenerator()
+        let hexDigits = Array("0123456789abcdef".utf8)
+        var line = [UInt8]()
+        for _ in 0..<32 {
+            let b = UInt8.random(in: UInt8.min...UInt8.max, using: &rng)
+            line.append(hexDigits[Int(b >> 4)])
+            line.append(hexDigits[Int(b & 0x0F)])
+        }
+        let tok = String(decoding: line, as: UTF8.self)
+        line.append(0x0A)
+
+        let tmp = "\(path).\(getpid()).tmp"
+        _ = unlink(tmp)
+        let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            PixelModel.log("[mcp] could not create API token file: errno=\(errno)")
+            return ""
+        }
+        _ = fchmod(fd, 0o600)
+        let written = line.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        close(fd)
+        guard written == line.count else {
+            _ = unlink(tmp)
+            PixelModel.log("[mcp] could not write API token file")
+            return ""
+        }
+
+        // Another process may have created a valid token in the meantime: keep that one.
+        let raced = readFile()
+        if !raced.isEmpty {
+            _ = unlink(tmp)
+            return raced
+        }
+        guard rename(tmp, path) == 0 else {
+            _ = unlink(tmp)
+            PixelModel.log("[mcp] could not install API token file: errno=\(errno)")
+            return ""
+        }
+        return tok
     }
 }

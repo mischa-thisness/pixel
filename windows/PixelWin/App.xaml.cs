@@ -105,7 +105,7 @@ public partial class App : System.Windows.Application
         _tray.ThemeChanged += UpdateTrayVisuals;
 
         WriteStartupDiagnostics();
-        PixelEngine.Log($"[boot] PixelWin v1.4.0 started pid={Environment.ProcessId} elevated={IsElevated()} hotkey_ctrl_alt_p={_tray.FlyoutHotkeyRegistered} mcp=http://127.0.0.1:{_agentServer?.Port}/mcp adb={_engine.AdbExecutablePath} scrcpy={_engine.ScrcpyExecutablePath}");
+        PixelEngine.Log($"[boot] PixelWin v1.4.0 started pid={Environment.ProcessId} elevated={IsElevated()} hotkey_ctrl_alt_p={_tray.FlyoutHotkeyRegistered} mcp={(_agentServer?.IsListening == true ? $"http://127.0.0.1:{_agentServer.Port}/mcp" : "disabled (" + (_agentServer?.StartError ?? "not started") + ")")} adb={_engine.AdbExecutablePath} scrcpy={_engine.ScrcpyExecutablePath}");
 
         // Initial one-shot probe (no periodic background polling while flyout is closed!)
         _ = _vm.RefreshAsync(allowDiscovery: true);
@@ -306,7 +306,8 @@ public partial class App : System.Windows.Application
                 hotkey_ctrl_alt_p = _tray?.FlyoutHotkeyRegistered ?? false,
                 adb_path = _engine?.AdbExecutablePath,
                 scrcpy_path = _engine?.ScrcpyExecutablePath,
-                mcp_url = _agentServer != null ? $"http://127.0.0.1:{_agentServer.Port}/mcp" : ""
+                mcp_url = _agentServer?.IsListening == true ? $"http://127.0.0.1:{_agentServer.Port}/mcp" : "",
+                mcp_error = _agentServer?.StartError ?? ""
             };
             File.WriteAllText(PixelEngine.StatusPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
         }

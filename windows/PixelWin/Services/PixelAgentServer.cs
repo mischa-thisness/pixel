@@ -79,6 +79,12 @@ public sealed class PixelAgentServer : IDisposable
 
     public int Port { get; private set; }
 
+    /// <summary>True while the HTTP listener is bound and accepting requests.</summary>
+    public bool IsListening => _listener != null;
+
+    /// <summary>Why the listener did not start (port in use, no token), or null.</summary>
+    public string? StartError { get; private set; }
+
     public PixelAgentServer(PixelViewModel? vm, PixelEngine engine)
     {
         _vm = vm;
@@ -94,12 +100,35 @@ public sealed class PixelAgentServer : IDisposable
         return cfgPort >= 1024 && cfgPort <= 65535 ? cfgPort : DefaultPort;
     }
 
-    private static string ConfiguredToken(PixelEngine engine)
+    /// <summary>Token the user chose: PIXEL_MCP_TOKEN, else agent_remote_token from the config file.</summary>
+    private static string ExplicitToken(PixelEngine engine)
     {
         string? envTok = Environment.GetEnvironmentVariable("PIXEL_MCP_TOKEN");
         if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
         return engine.Config.AgentRemoteToken?.Trim() ?? "";
     }
+
+    /// <summary>
+    /// Bearer token for the HTTP API: PIXEL_MCP_TOKEN > agent_remote_token > generated token file.
+    /// With create=true (the server and --mcp-config) the token file is created when nothing is set.
+    /// </summary>
+    private static string ConfiguredToken(PixelEngine engine, bool create = false)
+    {
+        string tok = ExplicitToken(engine);
+        if (tok.Length > 0) return tok;
+        return create ? PixelAgentToken.LoadOrCreate() : PixelAgentToken.ReadFile();
+    }
+
+    private static bool IsLoopbackUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u)
+        && (u.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || (IPAddress.TryParse(u.Host.Trim('[', ']'), out var ip) && IPAddress.IsLoopback(ip)));
+
+    private const string UnauthorizedJson =
+        "{\"ok\":false,\"error\":\"unauthorized\",\"hint\":\"Send 'Authorization: Bearer <token>'. The token is PIXEL_MCP_TOKEN, " +
+        "else agent_remote_token in the config file, else the contents of the agent-token file next to it (~/.config/pixel/agent-token).\"}";
+
+    private static readonly Dictionary<string, string> UnauthorizedHeaders = new() { ["WWW-Authenticate"] = "Bearer realm=\"pixel\"" };
 
     private static bool ConstantTimeEquals(string a, string b)
     {
@@ -117,31 +146,35 @@ public sealed class PixelAgentServer : IDisposable
         _cts = new CancellationTokenSource();
 
         string? hostEnv = Environment.GetEnvironmentVariable("PIXEL_MCP_HOST")?.Trim();
-        bool wantsAny = hostEnv is "0.0.0.0" or "::" && !string.IsNullOrWhiteSpace(ConfiguredToken(_engine));
+        bool wantsAny = hostEnv is "0.0.0.0" or "::" && !string.IsNullOrWhiteSpace(ExplicitToken(_engine));
         IPAddress bindIp = wantsAny ? IPAddress.Any : IPAddress.Loopback;
 
+        // Every request needs the bearer token, so the server does not start without one.
+        if (string.IsNullOrEmpty(ConfiguredToken(_engine, create: true)))
+        {
+            StartError = $"no API token (could not read or create {PixelAgentToken.FilePath})";
+            PixelEngine.Log($"[mcp] listener disabled: {StartError}");
+            return;
+        }
+
+        TcpListener? listener = null;
         try
         {
-            _listener = new TcpListener(bindIp, Port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _listener.Start(32);
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            // Exclusive bind: on Windows SO_REUSEADDR would let two processes serve the same port.
+            listener = new TcpListener(bindIp, Port) { ExclusiveAddressUse = true };
+            listener.Start(32);
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _listener = listener;
+            StartError = null;
         }
         catch (Exception ex)
         {
-            PixelEngine.Log($"[mcp] bind {bindIp}:{Port} failed ({ex.Message}); trying ephemeral loopback port");
-            try
-            {
-                _listener = new TcpListener(IPAddress.Loopback, 0);
-                _listener.Start(32);
-                Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            }
-            catch (Exception ex2)
-            {
-                PixelEngine.Log($"[mcp] listener disabled: {ex2.Message}");
-                _listener = null;
-                return;
-            }
+            // Never fall back to another port: clients (and their token) would go to whoever holds this one.
+            try { listener?.Stop(); } catch { }
+            _listener = null;
+            StartError = $"cannot bind {bindIp}:{Port} ({ex.Message})";
+            PixelEngine.Log($"[mcp] listener disabled: {StartError}. Another process is using the port; stop it or set agent_mcp_port / PIXEL_MCP_PORT.");
+            return;
         }
 
         _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
@@ -178,8 +211,6 @@ public sealed class PixelAgentServer : IDisposable
         {
             client.ReceiveTimeout = 10000;
             client.SendTimeout = 15000;
-            var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.Loopback;
-
             await using var stream = client.GetStream();
             var parsed = await ReadHttpRequestAsync(stream, ct).ConfigureAwait(false);
             if (parsed == null) return;
@@ -198,31 +229,20 @@ public sealed class PixelAgentServer : IDisposable
                 return;
             }
 
+            // 2. Every route and every peer (loopback included) must present the bearer token.
             _engine.LoadConfig();
-            string expectedTok = ConfiguredToken(_engine);
+            string expectedTok = ConfiguredToken(_engine, create: true);
             headers.TryGetValue("authorization", out string? authHdr);
             string providedTok = !string.IsNullOrWhiteSpace(authHdr) && authHdr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
                 ? authHdr[7..].Trim()
                 : "";
 
-            bool isLoopback = IPAddress.IsLoopback(remoteIp);
-            if (!isLoopback)
+            if (string.IsNullOrEmpty(expectedTok) || !ConstantTimeEquals(providedTok, expectedTok))
             {
-                if (string.IsNullOrEmpty(expectedTok) || !ConstantTimeEquals(providedTok, expectedTok))
-                {
-                    await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
-                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}"), null, ct).ConfigureAwait(false);
-                    return;
-                }
-            }
-            else if (!string.IsNullOrEmpty(expectedTok) && !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PIXEL_MCP_TOKEN")))
-            {
-                if (path is not ("/.well-known/agent.json" or "/openapi.json") && !ConstantTimeEquals(providedTok, expectedTok))
-                {
-                    await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
-                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}"), null, ct).ConfigureAwait(false);
-                    return;
-                }
+                byte[] deny = Encoding.UTF8.GetBytes(UnauthorizedJson);
+                await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
+                    method == "HEAD" ? Array.Empty<byte>() : deny, UnauthorizedHeaders, ct, contentLengthOverride: deny.Length).ConfigureAwait(false);
+                return;
             }
 
             // Discovery endpoints stay readable even when kill switch is off
@@ -1646,6 +1666,7 @@ public sealed class PixelAgentServer : IDisposable
             {
                 loopback_only_default = true,
                 browser_origin_blocked = true,
+                bearer_auth_required = true,
                 bearer_auth_configured = !string.IsNullOrEmpty(ConfiguredToken(_engine)),
                 agent_mcp_enabled = cfg.AgentMcpEnabled,
                 agent_allow_input = cfg.AgentAllowInput,
@@ -1696,12 +1717,17 @@ public sealed class PixelAgentServer : IDisposable
         string url = $"http://127.0.0.1:{port}/mcp";
         string exe = Environment.ProcessPath ?? "PixelWin.exe";
         string c = client.Trim().ToLowerInvariant();
-        object obj = c switch
-        {
-            "vscode" => new { servers = new { pixel = new { type = "http", url } } },
-            "stdio" or "claude" => new { mcpServers = new { pixel = new { command = exe, args = new[] { "--mcp" } } } },
-            _ => new { mcpServers = new { pixel = new { url } } }
-        };
+        // The stdio runner reads the token itself; nothing secret goes into that client config.
+        if (c is "stdio" or "claude")
+            return JsonSerializer.Serialize(new { mcpServers = new { pixel = new { command = exe, args = new[] { "--mcp" } } } }, PrettyJson);
+
+        // HTTP clients must send the bearer token. The printed config contains it: keep it private.
+        using var engine = new PixelEngine();
+        string tok = ConfiguredToken(engine, create: true);
+        var headers = new Dictionary<string, string> { ["Authorization"] = $"Bearer {tok}" };
+        object obj = c == "vscode"
+            ? new { servers = new { pixel = new { type = "http", url, headers } } }
+            : new { mcpServers = new { pixel = new { url, headers } } };
         return JsonSerializer.Serialize(obj, PrettyJson);
     }
 
@@ -1711,7 +1737,9 @@ public sealed class PixelAgentServer : IDisposable
         using var standalone = new PixelAgentServer(vm: null, engine: engine);
         int port = ResolveConfiguredPort(engine);
         string baseUrl = (Environment.GetEnvironmentVariable("PIXEL_MCP_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
-        string tok = ConfiguredToken(engine);
+        // The generated token file is only ever sent to this machine; a remote PIXEL_MCP_URL needs an
+        // explicit PIXEL_MCP_TOKEN / agent_remote_token.
+        bool localTarget = IsLoopbackUrl(baseUrl);
 
         using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
@@ -1736,6 +1764,8 @@ public sealed class PixelAgentServer : IDisposable
                     {
                         Content = new StringContent(line, Utf8NoBom, "application/json")
                     };
+                    // Read per request: the tray app creates the token file on its first start.
+                    string tok = localTarget ? ConfiguredToken(engine) : ExplicitToken(engine);
                     if (!string.IsNullOrEmpty(tok))
                         req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {tok}");
                     using var resp = http.Send(req);

@@ -11,6 +11,14 @@
 
 Override default port/token via `PIXEL_MCP_PORT` (default `18434`), `PIXEL_MCP_URL`, and `PIXEL_MCP_TOKEN`.
 
+**Every HTTP request must send `Authorization: Bearer <token>`**, including requests from `127.0.0.1`. The token is `PIXEL_MCP_TOKEN`, else `"agent_remote_token"` in `~/.config/pixel/config.json`, else the random token the server generates on first start in `~/.config/pixel/agent-token` (owner-only). The stdio servers read it themselves. For HTTP clients, print a config with the token filled in (keep the output private):
+
+```bash
+python3 mcp/pixel_mcp.py --print-config http      # or: vscode | cursor | antigravity | codex
+pixel mcp-config http                             # macOS
+PixelWin.exe --mcp-config http                    # Windows
+```
+
 ---
 
 ## 1-Step Client Setup
@@ -21,7 +29,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 {
   "mcpServers": {
     "pixel": {
-      "url": "http://127.0.0.1:18434/mcp"
+      "url": "http://127.0.0.1:18434/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/pixel/agent-token>" }
     }
   }
 }
@@ -32,7 +41,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "pixel": {
       "type": "http",
-      "url": "http://127.0.0.1:18434/mcp"
+      "url": "http://127.0.0.1:18434/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/pixel/agent-token>" }
     }
   }
 }
@@ -116,27 +126,31 @@ pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
 ## REST API v1, OpenAPI 3.1 & SSE Examples
 
 ```bash
+# Every request needs the bearer token (generated on first start)
+AUTH="Authorization: Bearer $(cat ~/.config/pixel/agent-token)"
+
 # Inspect discovery manifest & OpenAPI 3.1 schema
-curl -s http://127.0.0.1:18434/.well-known/agent.json
-curl -s http://127.0.0.1:18434/openapi.json
+curl -s -H "$AUTH" http://127.0.0.1:18434/.well-known/agent.json
+curl -s -H "$AUTH" http://127.0.0.1:18434/openapi.json
 
 # Read live status
-curl -s http://127.0.0.1:18434/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18434/api/v1/status
 
 # Start Flex Display at 1280x960/240
 curl -s -X POST http://127.0.0.1:18434/api/v1/sessions \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"start","session":"flex_display","codec":"h264","resolution":"1280x960/240"}'
 
 # Subscribe to real-time status events (SSE)
-curl -N http://127.0.0.1:18434/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18434/api/v1/events
 ```
 
 ---
 
 ## Security Guardrails & Self-Test
 
-- **Loopback-Only Default (`127.0.0.1:18434`):** Non-loopback binding is refused unless `agent_remote_token` / `PIXEL_MCP_TOKEN` is set.
+- **Loopback-Only Default (`127.0.0.1:18434`):** Non-loopback binding is refused unless `agent_remote_token` / `PIXEL_MCP_TOKEN` is set explicitly.
+- **Mandatory Bearer Token:** Every route answers `401 unauthorized` without `Authorization: Bearer <token>`, also for loopback callers. If the port is already taken the server exits with an error instead of choosing another port.
 - **Browser CSRF Protection:** Requests carrying an `Origin:` header are rejected with `403 browser_origin_forbidden`; all responses send `Cache-Control: no-store`.
 - **Master Kill Switch:** `"agent_mcp_enabled": false` returns `503` on `/mcp` and `/api/v1/*`.
 - **Capability Guardrails:** `"agent_allow_input"`, `"agent_allow_shell"` (default `false`), `"agent_allow_file_transfer"`, strict `/sdcard/` path checks, a local transfer-directory sandbox for `pixel_files` / `pixel_capture` (no symlinks, no overwrite unless `overwrite: true`), user-only device address keys (`agent_allow_device_config`, default `false`), and automatic token redaction.
