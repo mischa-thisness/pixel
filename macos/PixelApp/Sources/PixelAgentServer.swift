@@ -1809,15 +1809,18 @@ final class PixelAgentServer: @unchecked Sendable {
         // The generated token file is only ever sent to this machine; a remote PIXEL_MCP_URL needs an
         // explicit PIXEL_MCP_TOKEN / agent_remote_token.
         let localTarget = isLoopbackUrl(baseUrl)
+        let proxyTimeout = stdioProxyTimeout()
 
         while let rawLine = readLine(strippingNewline: true) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
 
-            // 1. Proxy to running Pixel.app HTTP MCP if reachable
+            // 1. Proxy to running Pixel.app HTTP MCP if reachable. Only a failed connect falls back to the
+            //    standalone path: once the request was delivered it is never re-run locally, so a slow or
+            //    failed Pixel.app call cannot execute its side effects twice.
             if let url = URL(string: baseUrl + "/mcp"),
                let body = line.data(using: .utf8) {
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 12.0)
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: proxyTimeout)
                 req.httpMethod = "POST"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 // Read per request: Pixel.app creates the token file on its first start.
@@ -1825,25 +1828,53 @@ final class PixelAgentServer: @unchecked Sendable {
                 if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
                 req.httpBody = body
 
-                var proxied = false
+                // The callback only records the outcome; this thread does all stdout writes, so a reply that
+                // arrives after we gave up can never print a second response for the same id.
+                let lock = NSLock()
+                var gotData: Data?
+                var gotResp: HTTPURLResponse?
+                var gotErr: Error?
                 let sem = DispatchSemaphore(value: 0)
-                URLSession.shared.dataTask(with: req) { data, resp, _ in
-                    if let http = resp as? HTTPURLResponse {
-                        if http.statusCode == 202 {
-                            proxied = true
-                        } else if (200..<300).contains(http.statusCode) || [400, 401, 403, 503].contains(http.statusCode) {
-                            if let d = data, let txt = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty {
-                                if let out = (txt + "\n").data(using: .utf8) {
-                                    FileHandle.standardOutput.write(out)
-                                }
-                            }
-                            proxied = true
-                        }
-                    }
+                let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+                    lock.lock()
+                    gotData = data
+                    gotResp = resp as? HTTPURLResponse
+                    gotErr = err
+                    lock.unlock()
                     sem.signal()
-                }.resume()
-                _ = sem.wait(timeout: .now() + 12.5)
-                if proxied { continue }
+                }
+                task.resume()
+                let finished = sem.wait(timeout: .now() + proxyTimeout + 5.0) == .success
+                if !finished { task.cancel() }
+                lock.lock()
+                let data = finished ? gotData : nil
+                let http = finished ? gotResp : nil
+                let err = finished ? gotErr : nil
+                lock.unlock()
+
+                if let http = http {
+                    let code = http.statusCode
+                    if code == 202 { continue }
+                    if (200..<300).contains(code) || [400, 401, 403, 503].contains(code) {
+                        if let d = data, let txt = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty,
+                           let out = (txt + "\n").data(using: .utf8) {
+                            FileHandle.standardOutput.write(out)
+                        }
+                        continue
+                    }
+                    if code != 404 && code != 405 {
+                        // 404/405: no MCP endpoint at that address, nothing ran there; anything else may have.
+                        writeProxyFailure(standalone: standalone, line: line, reason: "answered HTTP \(code)")
+                        continue
+                    }
+                } else if let urlErr = err as? URLError, proxyNotDeliveredCodes.contains(urlErr.code) {
+                    // Pixel.app is not running: fall through to the standalone path.
+                } else {
+                    let timedOut = !finished || (err as? URLError)?.code == .timedOut
+                    let reason = timedOut ? "did not answer within \(Int(proxyTimeout)) s" : "connection failed mid-request"
+                    writeProxyFailure(standalone: standalone, line: line, reason: reason)
+                    continue
+                }
             }
 
             // 2. Standalone fallback
@@ -1864,6 +1895,37 @@ final class PixelAgentServer: @unchecked Sendable {
             }
         }
         return 0
+    }
+
+    /// URLSession errors raised before the request reached Pixel.app: only these may fall back to standalone.
+    private static let proxyNotDeliveredCodes: Set<URLError.Code> = [
+        .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet,
+        .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+        .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot, .unsupportedURL
+    ]
+
+    /// Longer than the slowest desktop tool budget (file push/pull 30 s, UI XML capture ~23 s, mesh probes).
+    private static func stdioProxyTimeout() -> TimeInterval {
+        if let raw = ProcessInfo.processInfo.environment["PIXEL_MCP_PROXY_TIMEOUT"],
+           let s = Double(raw.trimmingCharacters(in: .whitespaces)), s > 0, s <= 3600 {
+            return s
+        }
+        return 45.0
+    }
+
+    private static func writeProxyFailure(standalone: PixelAgentServer, line: String, reason: String) {
+        var id: Any = NSNull()
+        if let d = line.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            guard let reqId = obj["id"] else { return } // notification: no response
+            id = reqId
+        }
+        let err = standalone.jsonRpcError(id: id, code: -32000,
+                                          message: "Pixel.app \(reason); the request may still be running there and was not repeated locally.")
+        if let d = try? JSONSerialization.data(withJSONObject: err), let nl = "\n".data(using: .utf8) {
+            FileHandle.standardOutput.write(d)
+            FileHandle.standardOutput.write(nl)
+        }
     }
 
     // MARK: - Low-Level HTTP & Parsing Helpers

@@ -60,6 +60,8 @@ Cross-platform Python 3.9+ stdlib (zero pip packages):
   }
 }
 ```
+All three stdio servers forward each request to the running desktop app and run it themselves only when the desktop app cannot be reached (connection refused or connect timeout). Once a request has been delivered it is never repeated locally: if the desktop app takes longer than `PIXEL_MCP_PROXY_TIMEOUT` seconds (default `45`, above the slowest tool budget) or the connection drops mid-request, the client gets a JSON-RPC error (`-32000`) for that id, because the call may still be running on the desktop.
+
 Windows native (zero Python required):
 ```json
 {

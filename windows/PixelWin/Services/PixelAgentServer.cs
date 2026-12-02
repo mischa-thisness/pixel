@@ -2057,8 +2057,14 @@ public sealed class PixelAgentServer : IDisposable
         // explicit PIXEL_MCP_TOKEN / agent_remote_token.
         bool localTarget = IsLoopbackUrl(baseUrl);
 
-        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(350) };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+        using var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = localTarget ? TimeSpan.FromMilliseconds(350) : TimeSpan.FromSeconds(5),
+            ConnectCallback = ConnectToDesktopAsync
+        };
+        // Longer than the slowest desktop tool budget (file push/pull 30 s, UI XML capture ~23 s, mesh probes).
+        TimeSpan proxyTimeout = StdioProxyTimeout();
+        using var http = new HttpClient(handler) { Timeout = proxyTimeout };
         using var reader = new StreamReader(Console.OpenStandardInput(), Utf8NoBom);
         using var writer = new StreamWriter(Console.OpenStandardOutput(), Utf8NoBom) { AutoFlush = true };
         bool noProxy = string.Equals(Environment.GetEnvironmentVariable("PIXEL_NO_PROXY"), "1", StringComparison.Ordinal);
@@ -2070,8 +2076,11 @@ public sealed class PixelAgentServer : IDisposable
             line = line.Trim();
             if (string.IsNullOrEmpty(line)) continue;
 
-            // 1. Try proxying to running PixelWin tray embedded HTTP MCP
+            // 1. Try proxying to running PixelWin tray embedded HTTP MCP. Only a failed connect falls back to
+            //    the standalone path: once the request was delivered it is never re-run locally, so a slow or
+            //    failed tray call cannot execute its side effects twice.
             bool proxied = false;
+            string? proxyFailure = null;
             if (!noProxy && DateTime.UtcNow >= nextProxyRetryUtc)
             {
                 try
@@ -2095,14 +2104,30 @@ public sealed class PixelAgentServer : IDisposable
                         if (!string.IsNullOrEmpty(body)) writer.WriteLine(body);
                         proxied = true;
                     }
+                    else if ((int)resp.StatusCode is not (404 or 405))
+                    {
+                        // 404/405: no MCP endpoint at that address, nothing ran there; anything else may have.
+                        proxyFailure = $"answered HTTP {(int)resp.StatusCode}";
+                    }
                 }
-                catch
+                catch (Exception ex) when (IsDesktopNotReached(ex))
                 {
                     nextProxyRetryUtc = DateTime.UtcNow.AddSeconds(2);
+                }
+                catch (Exception ex)
+                {
+                    proxyFailure = ex is TaskCanceledException || ex.InnerException is TimeoutException
+                        ? $"did not answer within {proxyTimeout.TotalSeconds:0.#} s"
+                        : $"connection failed mid-request ({ex.GetType().Name})";
                 }
             }
 
             if (proxied) continue;
+            if (proxyFailure != null)
+            {
+                WriteProxyFailure(writer, line, proxyFailure);
+                continue;
+            }
 
             // 2. Standalone fallback via PixelEngine directly
             try
@@ -2122,6 +2147,58 @@ public sealed class PixelAgentServer : IDisposable
             }
         }
         return 0;
+    }
+
+    private const double DefaultStdioProxyTimeoutSeconds = 45;
+
+    private static TimeSpan StdioProxyTimeout() =>
+        double.TryParse(Environment.GetEnvironmentVariable("PIXEL_MCP_PROXY_TIMEOUT"), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out double s) && s > 0 && s <= 3600
+            ? TimeSpan.FromSeconds(s)
+            : TimeSpan.FromSeconds(DefaultStdioProxyTimeoutSeconds);
+
+    /// <summary>Thrown by the stdio proxy's connect callback: the request never reached the tray.</summary>
+    private sealed class DesktopNotReachedException(string message, Exception inner) : Exception(message, inner);
+
+    private static async ValueTask<Stream> ConnectToDesktopAsync(SocketsHttpConnectionContext ctx, CancellationToken ct)
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(ctx.DnsEndPoint, ct).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch (Exception ex)
+        {
+            socket.Dispose();
+            throw new DesktopNotReachedException(ex.Message, ex);
+        }
+    }
+
+    private static bool IsDesktopNotReached(Exception ex)
+    {
+        for (Exception? e = ex; e != null; e = e.InnerException)
+        {
+            if (e is DesktopNotReachedException) return true;
+            if (e is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError }) return true;
+        }
+        return false;
+    }
+
+    private static void WriteProxyFailure(StreamWriter writer, string line, string reason)
+    {
+        JsonNode? id = null;
+        try
+        {
+            if (JsonNode.Parse(line) is JsonObject obj)
+            {
+                if (!obj.ContainsKey("id")) return; // notification: no response
+                id = obj["id"]?.DeepClone();
+            }
+        }
+        catch { }
+        writer.WriteLine(JsonRpcError(id, -32000,
+            $"Pixel desktop app {reason}; the request may still be running there and was not repeated locally.").ToJsonString(CompactJson));
     }
 
     // -------------------------------------------------------------------------

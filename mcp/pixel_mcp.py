@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import http.client
 import http.server
+import io
 import json
 import os
 import re
@@ -2764,28 +2766,95 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
 # Stdio Mode (Fast Proxy to Embedded Desktop MCP + Standalone Fallback)
 # ---------------------------------------------------------------------------
 
+PROXY_CONNECT_TIMEOUT_S = 0.5          # loopback desktop app
+PROXY_REMOTE_CONNECT_TIMEOUT_S = 5.0   # explicit remote PIXEL_MCP_URL
+# Longer than the slowest desktop tool budget (file push/pull 30 s, UI XML capture ~23 s, mesh probes).
+DEFAULT_PROXY_TIMEOUT_S = 45.0
+
+
+class DesktopNotReached(Exception):
+    """The request never reached the desktop app, so running it locally cannot run it twice."""
+
+
+def proxy_timeout_s() -> float:
+    try:
+        v = float(os.environ.get("PIXEL_MCP_PROXY_TIMEOUT") or DEFAULT_PROXY_TIMEOUT_S)
+        return v if v > 0 else DEFAULT_PROXY_TIMEOUT_S
+    except ValueError:
+        return DEFAULT_PROXY_TIMEOUT_S
+
+
+def post_to_desktop(base_url: str, body: bytes, headers: Dict[str, str], read_timeout: float,
+                    connect_timeout: float = PROXY_CONNECT_TIMEOUT_S) -> Tuple[int, str]:
+    """POST to <base_url>/mcp. Raises DesktopNotReached only when the connection itself fails;
+    any other exception means the request may have been delivered and may still be running."""
+    u = urllib.parse.urlsplit(base_url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise DesktopNotReached(f"unsupported PIXEL_MCP_URL {base_url!r}")
+    if u.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            u.hostname, u.port or 443, timeout=connect_timeout, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=connect_timeout)
+    try:
+        try:
+            conn.connect()
+        except OSError as e:
+            raise DesktopNotReached(str(e)) from e
+        if conn.sock is not None:
+            conn.sock.settimeout(read_timeout)
+        conn.request("POST", f"{u.path.rstrip('/')}/mcp", body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+
+
+def jsonrpc_line_id(raw_line: str) -> Tuple[bool, Any]:
+    """(expects_response, id) for a raw stdio line; notifications expect no response."""
+    try:
+        obj = json.loads(raw_line)
+    except Exception:
+        return True, None
+    if isinstance(obj, dict):
+        return ("id" in obj), obj.get("id")
+    return True, None
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
+    """None: the desktop app was not reached (or has no MCP endpoint), so the caller runs the request locally.
+    Otherwise (status, body) to write as-is. Once a request was delivered it is never re-run locally: a slow,
+    failed or cut-off desktop call returns a JSON-RPC error instead, so side effects cannot happen twice."""
     if os.environ.get("PIXEL_NO_PROXY") == "1" or os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
         return None
     port = int(os.environ.get("PIXEL_MCP_PORT") or DEFAULT_MCP_PORT)
     base_url = os.environ.get("PIXEL_MCP_URL", f"http://127.0.0.1:{port}").rstrip("/")
     # The generated token file is only ever sent to this machine; a remote PIXEL_MCP_URL needs an
     # explicit PIXEL_MCP_TOKEN / agent_remote_token.
-    tok = configured_token() if is_loopback_url(base_url) else explicit_token()
+    local = is_loopback_url(base_url)
+    tok = configured_token() if local else explicit_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
-    req = urllib.request.Request(f"{base_url}/mcp", data=raw_line.encode("utf-8"), headers=headers, method="POST")
+    timeout = proxy_timeout_s()
     try:
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 401, 403, 503):
-            return e.code, body
+        status, body = post_to_desktop(base_url, raw_line.encode("utf-8"), headers, timeout,
+                                       PROXY_CONNECT_TIMEOUT_S if local else PROXY_REMOTE_CONNECT_TIMEOUT_S)
+    except DesktopNotReached:
         return None
-    except Exception:
-        return None
+    except Exception as e:
+        reason = f"did not answer within {timeout:g} s" if isinstance(e, (socket.timeout, TimeoutError)) else f"connection failed mid-request ({type(e).__name__})"
+        message = f"Pixel desktop app {reason}; the request may still be running there and was not repeated locally."
+    else:
+        if status in (404, 405):
+            return None  # no MCP endpoint at that address: nothing ran there
+        if 200 <= status < 300 or status in (400, 401, 403, 503):
+            return status, body
+        message = f"Pixel desktop app answered HTTP {status}; the request was not repeated locally."
+    wants_reply, req_id = jsonrpc_line_id(raw_line)
+    if not wants_reply:
+        return 202, ""
+    return 200, json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": message}})
 
 
 def serve_stdio() -> int:
@@ -3513,6 +3582,68 @@ def run_self_test() -> int:
                 httpd.shutdown()
                 httpd.server_close()
 
+            # 6. Stdio proxy: run locally only when the desktop app is unreachable; never re-run a delivered request
+            desktop_hits: List[str] = []
+
+            class _SlowDesktop(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    desktop_hits.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+                    time.sleep(1.0)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    except OSError:
+                        pass
+
+                def log_message(self, format: str, *args: Any) -> None:
+                    pass
+
+            slow = ThreadingHTTPServer(("127.0.0.1", 0), _SlowDesktop)
+            threading.Thread(target=slow.serve_forever, daemon=True).start()
+            closed = socket.socket()
+            closed.bind(("127.0.0.1", 0))
+            closed_port = closed.getsockname()[1]
+            closed.close()
+            proxy_env = {k: os.environ.get(k) for k in ("PIXEL_MCP_URL", "PIXEL_MCP_PROXY_TIMEOUT", "PIXEL_NO_PROXY", "PIXEL_SELFTEST_OFFLINE")}
+            real_handle = handle_jsonrpc
+            local_runs: List[Dict[str, Any]] = []
+            old_stdin, old_stdout = sys.stdin, sys.stdout
+
+            def run_stdio(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                sys.stdin = io.StringIO("".join(json.dumps(x) + "\n" for x in lines))
+                sys.stdout = io.StringIO()
+                try:
+                    serve_stdio()
+                    out_text = sys.stdout.getvalue()
+                finally:
+                    sys.stdin, sys.stdout = old_stdin, old_stdout
+                return [json.loads(x) for x in out_text.splitlines() if x.strip()]
+
+            try:
+                os.environ.pop("PIXEL_NO_PROXY", None)
+                os.environ.pop("PIXEL_SELFTEST_OFFLINE", None)
+                os.environ["PIXEL_MCP_PROXY_TIMEOUT"] = "0.3"
+                globals()["handle_jsonrpc"] = lambda r: (local_runs.append(r), real_handle(r))[1]
+                os.environ["PIXEL_MCP_URL"] = f"http://127.0.0.1:{slow.server_address[1]}"
+                out = run_stdio([{"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "pixel_status", "arguments": {}}},
+                                 {"jsonrpc": "2.0", "method": "notifications/initialized"}])
+                assert len(desktop_hits) == 2 and local_runs == [], "a request delivered to the desktop must never be re-run locally"
+                assert len(out) == 1 and out[0]["id"] == 77 and out[0]["error"]["code"] == -32000, out
+                assert "not repeated locally" in out[0]["error"]["message"]
+                os.environ["PIXEL_MCP_URL"] = f"http://127.0.0.1:{closed_port}"
+                out = run_stdio([{"jsonrpc": "2.0", "id": 78, "method": "ping"}])
+                assert len(out) == 1 and out[0]["id"] == 78 and out[0]["result"] == {} and len(local_runs) == 1, out
+            finally:
+                globals()["handle_jsonrpc"] = real_handle
+                for k, v in proxy_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                slow.shutdown()
+                slow.server_close()
+
             print("[PASS] initialize (2026-01-26), notifications/initialized, ping")
             print("[PASS] tools/list (12 tools with annotations & inputSchemas)")
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
@@ -3531,6 +3662,7 @@ def run_self_test() -> int:
             print("[PASS] auth: bearer token required on every route for loopback callers; generated owner-only token file")
             print("[PASS] mesh: hosts user-only by default, strict URL parsing, token only to listed https origins, no redirects")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
+            print("[PASS] stdio proxy: local fallback only when the desktop is unreachable; a slow desktop call returns an error, never runs twice")
             return 0
         finally:
             for k, v in old_env.items():
