@@ -148,7 +148,7 @@ LAST_FAILED_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1
 LS_REMOTE="$(git ls-remote origin "refs/heads/${BRANCH}" "refs/heads/${FALLBACK_BRANCH}" 2>/dev/null || true)"
 if [[ -z "$LS_REMOTE" ]]; then
   log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
-  write_state "offline" "$LOCAL_SHA" "" "" "git ls-remote unreachable" ""
+  write_state "offline" "$LOCAL_SHA" "" "$LAST_FAILED_SHA" "git ls-remote unreachable" ""
   exit 1
 fi
 REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
@@ -160,7 +160,7 @@ if [[ -z "$REMOTE_SHA" ]]; then
 fi
 if [[ -z "$REMOTE_SHA" ]]; then
   log "no '${BRANCH}' branch on origin (local=${LOCAL_SHA:0:7})"
-  write_state "failed" "$LOCAL_SHA" "" "" "release branch not found on origin" ""
+  write_state "failed" "$LOCAL_SHA" "" "$LAST_FAILED_SHA" "release branch not found on origin" ""
   exit 1
 fi
 
@@ -190,7 +190,7 @@ OLD_SHA="$LOCAL_SHA"
 if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
   if [[ -n "$(git status --porcelain)" ]]; then
     log "dirty working tree in ${REPO_DIR} — skipping auto-update"
-    write_state "dirty_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "" "Local uncommitted changes present" ""
+    write_state "dirty_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "$LAST_FAILED_SHA" "Local uncommitted changes present" ""
     echo "Skipped auto-update: local working tree has uncommitted changes."
     exit 1
   fi
