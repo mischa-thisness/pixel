@@ -680,7 +680,9 @@ final class PixelAgentServer: @unchecked Sendable {
             return ["ok": false, "error": "agent_file_transfer_disabled", "hint": "The user must set agent_allow_file_transfer=true " + Self.configFileHint]
         }
         let session = ((args["session"] as? String) ?? "").lowercased()
-        if name == "pixel_sessions" && (action == "start" || action == "toggle") && session == "webcam" && !cfg.agentAllowCamera {
+        // The executor starts a session for every action other than status/stop, so gate on that.
+        let sessionAction = ((args["action"] as? String) ?? "status").lowercased()
+        if name == "pixel_sessions" && sessionAction != "status" && sessionAction != "stop" && session == "webcam" && !cfg.agentAllowCamera {
             return ["ok": false, "error": "agent_camera_disabled", "hint": "The user must set agent_allow_camera=true " + Self.configFileHint]
         }
         let connectionChange =

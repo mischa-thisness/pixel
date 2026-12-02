@@ -719,7 +719,9 @@ public sealed class PixelAgentServer : IDisposable
             return new { ok = false, error = "agent_input_disabled", hint = "The user must set agent_allow_input=true " + ConfigFileHint };
         if (name == "pixel_files" && !cfg.AgentAllowFileTransfer)
             return new { ok = false, error = "agent_file_transfer_disabled", hint = "The user must set agent_allow_file_transfer=true " + ConfigFileHint };
-        if (name == "pixel_sessions" && action is "start" or "toggle" && LowerStringArg(args, "session") == "webcam" && !cfg.AgentAllowCamera)
+        // The executor starts a session for every action other than status/stop, so gate on that.
+        string sessionAction = args.TryGetPropertyValue("action", out var actionNode) && actionNode != null ? action : "status";
+        if (name == "pixel_sessions" && sessionAction is not ("status" or "stop") && LowerStringArg(args, "session") == "webcam" && !cfg.AgentAllowCamera)
             return new { ok = false, error = "agent_camera_disabled", hint = "The user must set agent_allow_camera=true " + ConfigFileHint };
         bool connectionChange =
             (name == "pixel_adb_connection" && action is "connect_wireless" or "switch_usb" or "pin_serial")
