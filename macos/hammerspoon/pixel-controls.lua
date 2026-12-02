@@ -1,4 +1,6 @@
 -- Extracted from ~/.hammerspoon/init.lua (Section 7: Pixel 10 Pro XL & AirPods Handoff)
+-- Requires scrcpy 5.0+ (--hwdec, --flex-display, --new-display) at /opt/homebrew/bin/scrcpy;
+-- an older scrcpy exits immediately. Run `pixel doctor` to check the installed version.
 
 -- 7. Pixel 10 Pro XL Sovereign Controls & AirPods Pro Bidirectional Handoff
 local function readJSONFile(path)

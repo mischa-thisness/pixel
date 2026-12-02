@@ -113,10 +113,11 @@ public partial class App : System.Windows.Application
         _tray.ThemeChanged += UpdateTrayVisuals;
 
         WriteStartupDiagnostics();
-        PixelEngine.Log($"[boot] PixelWin v1.4.0 started pid={Environment.ProcessId} elevated={IsElevated()} hotkey_ctrl_alt_p={_tray.FlyoutHotkeyRegistered} mcp={(_agentServer?.IsListening == true ? $"http://127.0.0.1:{_agentServer.Port}/mcp" : "disabled (" + (_agentServer?.StartError ?? "not started") + ")")} adb={_engine.AdbExecutablePath} scrcpy={_engine.ScrcpyExecutablePath}");
+        PixelEngine.Log($"[boot] PixelWin v1.4.0 started pid={Environment.ProcessId} elevated={IsElevated()} hotkey_ctrl_alt_p={_tray.FlyoutHotkeyRegistered} mcp={(_agentServer?.IsListening == true ? $"http://127.0.0.1:{_agentServer.Port}/mcp" : "disabled (" + (_agentServer?.StartError ?? "not started") + ")")} adb={(_engine.AdbExecutablePath.Length > 0 ? _engine.AdbExecutablePath : "(not found)")} scrcpy={(_engine.ScrcpyExecutablePath.Length > 0 ? _engine.ScrcpyExecutablePath : "(not found)")}");
 
         // Initial one-shot probe (no periodic background polling while flyout is closed!)
         _ = _vm.RefreshAsync(allowDiscovery: true);
+        _ = _vm.RunStartupPreflightAsync();
 
         if (!startHidden)
         {
@@ -210,6 +211,17 @@ public partial class App : System.Windows.Application
         menu.Items.Add("Open Termux SSH", null, (_, _) => _vm?.OpenTermuxSsh());
         menu.Items.Add("Reconnect Wireless ADB", null, (_, _) => { if (_vm != null) _ = _vm.ReconnectAsync(); });
         menu.Items.Add("Check for Updates", null, (_, _) => { if (_vm != null) _ = _vm.CheckForUpdatesAsync(); });
+        menu.Items.Add("Copy Diagnostics Report", null, (_, _) =>
+        {
+            if (_vm == null) return;
+            var ctx = new DoctorContext(
+                TrayRunning: true,
+                ApiListening: _agentServer?.IsListening,
+                ApiPort: _agentServer?.Port ?? 0,
+                ApiError: _agentServer?.StartError,
+                HotkeyRegistered: _tray?.FlyoutHotkeyRegistered);
+            _ = _vm.CopyDiagnosticsAsync(ctx);
+        });
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("Quit Pixel", null, (_, _) => Shutdown(0));
         return menu;

@@ -21,8 +21,6 @@ public sealed class PixelEngine : IDisposable
     private const string RunValueName = "PixelWin";
 
     private static readonly string UserHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-    private static readonly string AdbCmdPath = Path.Combine(UserHome, ".local", "bin", "adb.cmd");
-    private static readonly string ScrcpyCmdPath = Path.Combine(UserHome, ".local", "bin", "scrcpy.cmd");
     private static readonly string PixelConfigPath = Path.Combine(UserHome, ".config", "pixel", "config.json");
     private static readonly string PixelSecretsPath = Path.Combine(UserHome, ".config", "pixel", "secrets.json");
     private static readonly string BridgeConfigPath = Path.Combine(UserHome, ".config", "pixel-bridge", "config.json");
@@ -93,8 +91,15 @@ public sealed class PixelEngine : IDisposable
     private Process? _mirrorProcess;
     private MirrorMode? _activeMirrorMode;
     private string _lastActiveSerial = "";
-    private string _adbExePath;
-    private string _scrcpyExePath;
+    private readonly object _binLock = new();
+    private string _adbExePath = "";
+    private string _scrcpyExePath = "";
+    private string _versionsForAdb = "";
+    private string _versionsForScrcpy = "";
+    private string _adbVersionText = "";
+    private string _scrcpyVersionText = "";
+    private Version? _adbVersion;
+    private Version? _scrcpyVersion;
     private bool _disposed;
 
     public PixelBridgeConfig Config { get; private set; } = new();
@@ -107,8 +112,16 @@ public sealed class PixelEngine : IDisposable
     private string? _reportedConfigError;
     public PixelWinPrefs Prefs { get; private set; } = new();
 
-    public string AdbExecutablePath => _adbExePath;
-    public string ScrcpyExecutablePath => _scrcpyExePath;
+    /// <summary>Absolute path of adb.exe, or "" when it is not installed (see <see cref="RefreshBinaryPaths"/>).</summary>
+    public string AdbExecutablePath { get { lock (_binLock) return _adbExePath; } }
+    /// <summary>Absolute path of scrcpy.exe, or "" when it is not installed.</summary>
+    public string ScrcpyExecutablePath { get { lock (_binLock) return _scrcpyExePath; } }
+
+    /// <summary>
+    /// What the last `adb devices` said when no device was usable (adb missing, unauthorized,
+    /// no permissions, offline, ...), or null when a device was online.
+    /// </summary>
+    public DeviceProblem? LastDeviceProblem { get; private set; }
 
     public MirrorMode? ActiveMirrorMode
     {
@@ -123,8 +136,7 @@ public sealed class PixelEngine : IDisposable
     {
         LoadConfig();
         LoadPrefs();
-        _adbExePath = ResolvePinnedExeFromShim(AdbCmdPath, "adb.exe");
-        _scrcpyExePath = ResolvePinnedExeFromShim(ScrcpyCmdPath, "scrcpy.exe");
+        RefreshBinaryPaths();
     }
 
     public static string ResolvePrimaryConfigPath()
@@ -185,6 +197,8 @@ public sealed class PixelEngine : IDisposable
                 parsed.AgentRemoteToken ??= "";
                 parsed.TransferDir ??= "";
                 parsed.WarpkmPeers ??= "";
+                parsed.AdbPath ??= "";
+                parsed.ScrcpyPath ??= "";
                 parsed.MeshHosts ??= new Dictionary<string, string>();
                 parsed.MeshTokenOrigins ??= new List<string>();
                 if (parsed.MeshHosts.Values.Any(v => v == null) || parsed.MeshTokenOrigins.Any(v => v == null))
@@ -291,46 +305,88 @@ public sealed class PixelEngine : IDisposable
         catch { }
     }
 
-    private static string ResolvePinnedExeFromShim(string shimPath, string exeName)
+    /// <summary>
+    /// Re-resolves adb.exe and scrcpy.exe (ADB / SCRCPY env, "adb_path" / "scrcpy_path", WinGet,
+    /// Android SDK, PATH). Runs at start and on every reconnect, so installing a tool while the tray
+    /// is running is picked up without a restart. Cached versions are dropped when a path changes.
+    /// </summary>
+    public void RefreshBinaryPaths()
     {
-        try
+        var cfg = Config;
+        string adb = PixelPreflight.ResolveBinary("adb", cfg.AdbPath) ?? "";
+        string scrcpy = PixelPreflight.ResolveBinary("scrcpy", cfg.ScrcpyPath) ?? "";
+        bool changed;
+        lock (_binLock)
         {
-            if (File.Exists(shimPath))
+            changed = adb != _adbExePath || scrcpy != _scrcpyExePath;
+            _adbExePath = adb;
+            _scrcpyExePath = scrcpy;
+        }
+        if (changed)
+            Log($"[preflight] adb={(adb.Length > 0 ? adb : "(not found)")} scrcpy={(scrcpy.Length > 0 ? scrcpy : "(not found)")}");
+    }
+
+    /// <summary>adb / scrcpy paths and versions. Versions are probed once per binary path and cached.</summary>
+    public async Task<ToolVersions> GetToolVersionsAsync(bool refresh = false, CancellationToken ct = default)
+    {
+        string adb, scrcpy;
+        bool needAdb, needScrcpy;
+        lock (_binLock)
+        {
+            adb = _adbExePath;
+            scrcpy = _scrcpyExePath;
+            needAdb = refresh || _versionsForAdb != adb;
+            needScrcpy = refresh || _versionsForScrcpy != scrcpy;
+        }
+
+        if (needAdb)
+        {
+            string text = "";
+            if (adb.Length > 0)
             {
-                string content = File.ReadAllText(shimPath);
-                var matches = Regex.Matches(content, "\"([^\"]+" + Regex.Escape(exeName) + ")\"", RegexOptions.IgnoreCase);
-                if (matches.Count > 0)
-                {
-                    string candidate = matches[^1].Groups[1].Value;
-                    if (File.Exists(candidate))
-                        return candidate;
-                }
+                var (_, o, e) = await RunProcessAsync(adb, new[] { "version" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
+                text = (o + "\n" + e).Trim();
             }
-
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrWhiteSpace(localAppData))
+            lock (_binLock)
             {
-                string wingetLink = Path.Combine(localAppData, "Microsoft", "WinGet", "Links", exeName);
-                if (File.Exists(wingetLink))
-                    return wingetLink;
-
-                string pkgsRoot = Path.Combine(localAppData, "Microsoft", "WinGet", "Packages");
-                if (Directory.Exists(pkgsRoot))
-                {
-                    string prefix = exeName.Equals("adb.exe", StringComparison.OrdinalIgnoreCase)
-                        ? "Google.PlatformTools*"
-                        : "Genymobile.scrcpy*";
-                    foreach (string pkgDir in Directory.EnumerateDirectories(pkgsRoot, prefix))
-                    {
-                        foreach (string found in Directory.EnumerateFiles(pkgDir, exeName, SearchOption.AllDirectories))
-                            return found;
-                    }
-                }
+                _versionsForAdb = adb;
+                _adbVersionText = text;
+                _adbVersion = PixelPreflight.ParseAdbVersion(text);
             }
         }
-        catch { }
-        return File.Exists(shimPath) ? shimPath : exeName;
+        if (needScrcpy)
+        {
+            string text = "";
+            if (scrcpy.Length > 0)
+            {
+                var (_, o, e) = await RunProcessAsync(scrcpy, new[] { "--version" }, timeoutMs: 5000, ct: ct).ConfigureAwait(false);
+                text = (o + "\n" + e).Trim();
+            }
+            lock (_binLock)
+            {
+                _versionsForScrcpy = scrcpy;
+                _scrcpyVersionText = text;
+                _scrcpyVersion = PixelPreflight.ParseScrcpyVersion(text);
+            }
+        }
+
+        lock (_binLock)
+        {
+            return new ToolVersions(_adbExePath, _adbVersion, _adbVersionText, _scrcpyExePath, _scrcpyVersion, _scrcpyVersionText);
+        }
     }
+
+    /// <summary>The error a mirror start returns instead of launching a missing or too-old scrcpy, or null.</summary>
+    public async Task<string?> ScrcpyLaunchBlockerAsync(CancellationToken ct = default)
+    {
+        if (ScrcpyExecutablePath.Length == 0) RefreshBinaryPaths();
+        var v = await GetToolVersionsAsync(ct: ct).ConfigureAwait(false);
+        return PixelPreflight.ScrcpyLaunchBlocker(v.ScrcpyPath.Length > 0, v.ScrcpyVersion);
+    }
+
+    /// <summary>Banner / CLI text for "no device": the specific reason and next step when known.</summary>
+    public string DescribeNoDevice() =>
+        LastDeviceProblem?.Describe() ?? "Pixel not found on USB, LAN mDNS, or Tailscale.";
 
     private static string LoadTaskerToken()
     {
@@ -387,8 +443,9 @@ public sealed class PixelEngine : IDisposable
         }
 
         // Pin ADB env var so scrcpy/sub-tools NEVER spawn a conflicting adb daemon
-        if (_adbExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            psi.Environment["ADB"] = _adbExePath;
+        string adbPath = AdbExecutablePath;
+        if (adbPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            psi.Environment["ADB"] = adbPath;
 
         return psi;
     }
@@ -446,10 +503,20 @@ public sealed class PixelEngine : IDisposable
         IEnumerable<string> args,
         int timeoutMs = 6000,
         CancellationToken ct = default)
-        => RunProcessAsync(_adbExePath, args, timeoutMs, null, ct);
+    {
+        string adb = AdbExecutablePath;
+        if (adb.Length == 0)
+            return Task.FromResult((-1, "", "adb not found"));
+        return RunProcessAsync(adb, args, timeoutMs, null, ct);
+    }
 
     public async Task<string?> ResolveOrReconnectAdbAsync(bool allowDiscovery, CancellationToken ct = default)
     {
+        // Pick up an adb installed (or removed) since the last look, without a restart.
+        string currentAdb = AdbExecutablePath;
+        if (allowDiscovery && (currentAdb.Length == 0 || !File.Exists(currentAdb)))
+            RefreshBinaryPaths();
+
         var (online, staleOfflineTcp) = await ListAdbDevicesAsync(ct).ConfigureAwait(false);
         string? preferred = PickPreferredSerial(online);
         if (preferred != null)
@@ -529,17 +596,15 @@ public sealed class PixelEngine : IDisposable
     {
         var online = new List<string>();
         var staleOfflineTcp = new List<string>();
-        var (_, outStr, _) = await RunAdbAsync(new[] { "devices" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
-        foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
+        var (rc, outStr, errStr) = await RunAdbAsync(new[] { "devices" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
+        LastDeviceProblem = PixelPreflight.DiagnoseDevices(AdbExecutablePath.Length > 0, rc, outStr, errStr);
+        foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            var parts = Regex.Split(rawLine.Trim(), @"\s+");
-            if (parts.Length >= 2)
-            {
-                if (parts[1] == "device")
-                    online.Add(parts[0]);
-                else if (parts[1] == "offline" && parts[0].Contains(':'))
-                    staleOfflineTcp.Add(parts[0]);
-            }
+            if (PixelPreflight.ParseDeviceLine(rawLine) is not { } entry) continue;
+            if (entry.State == "device")
+                online.Add(entry.Serial);
+            else if (entry.State == "offline" && entry.Serial.Contains(':'))
+                staleOfflineTcp.Add(entry.Serial);
         }
         return (online, staleOfflineTcp);
     }
@@ -589,13 +654,14 @@ public sealed class PixelEngine : IDisposable
         var devices = new List<Dictionary<string, string>>();
         var stale = new List<string>();
         var online = new List<string>();
-        var (_, outStr, _) = await RunAdbAsync(new[] { "devices", "-l" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
-        foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
+        var (rc, outStr, errStr) = await RunAdbAsync(new[] { "devices", "-l" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
+        LastDeviceProblem = PixelPreflight.DiagnoseDevices(AdbExecutablePath.Length > 0, rc, outStr, errStr);
+        foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
+            if (PixelPreflight.ParseDeviceLine(rawLine) is not { } entry) continue;
             var parts = Regex.Split(rawLine.Trim(), @"\s+");
-            if (parts.Length < 2) continue;
-            string serial = parts[0];
-            string state = parts[1];
+            string serial = entry.Serial;
+            string state = entry.State;
             var meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 2; i < parts.Length; i++)
             {
@@ -874,10 +940,21 @@ public sealed class PixelEngine : IDisposable
     {
         StopMirror(killExternal: false);
 
+        // A missing or too-old scrcpy fails every mode with only "Mirror exited immediately", so check first.
+        string? blocker = await ScrcpyLaunchBlockerAsync(ct).ConfigureAwait(false);
+        if (blocker != null)
+        {
+            Log($"[scrcpy] {blocker}");
+            BannerMessage?.Invoke(blocker);
+            return (false, blocker);
+        }
+
         string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial))
         {
-            string err = "Pixel unreachable — check USB, LAN Wi-Fi, or Tailscale Wireless Debugging.";
+            string err = LastDeviceProblem is { } problem
+                ? problem.Describe()
+                : "Pixel unreachable — check USB, LAN Wi-Fi, or Tailscale Wireless Debugging.";
             BannerMessage?.Invoke(err);
             return (false, err);
         }
@@ -964,7 +1041,7 @@ public sealed class PixelEngine : IDisposable
                 break;
         }
 
-        var psi = CreatePinnedStartInfo(_scrcpyExePath, args);
+        var psi = CreatePinnedStartInfo(ScrcpyExecutablePath, args);
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var stderrLock = new object();
         var stderrBuf = new StringBuilder();

@@ -74,10 +74,10 @@ internal static class PixelValidation
         or "agent_allow_file_transfer" or "agent_allow_camera" or "agent_allow_connection_changes"
         or "agent_allow_device_config" or "agent_allow_mesh_config" or "unredacted_notifications"
         or "agent_unredacted_notifications" or "agent_mask_notification_codes" or "agent_tool_profile"
-        or "transfer_dir" or "mesh_hosts" or "mesh_token_origins";
+        or "transfer_dir" or "mesh_hosts" or "mesh_token_origins" or "adb_path" or "scrcpy_path";
 
     public const string GuardrailConfigHint =
-        "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. " +
+        "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. " +
         "Ask the user to edit the config file.";
 
     public const int MaxMeshUrlLength = 2048;

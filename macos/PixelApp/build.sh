@@ -23,6 +23,7 @@ swiftc -O -whole-module-optimization \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
   "${PROJECT_DIR}/Sources/PixelValidation.swift" \
+  "${PROJECT_DIR}/Sources/PixelPreflight.swift" \
   "${PROJECT_DIR}/Sources/PixelEngine.swift" \
   "${PROJECT_DIR}/Sources/PixelIpcServer.swift" \
   "${PROJECT_DIR}/Sources/PixelAgentServer.swift" \
@@ -136,3 +137,13 @@ rm -rf "$BACKUP_BUNDLE"
 mkdir -p "${HOME}/.local/bin"
 ln -sf "${APP_BUNDLE}/Contents/MacOS/Pixel" "${HOME}/.local/bin/pixel"
 ls -lh "${APP_BUNDLE}/Contents/MacOS/Pixel" "${HOME}/.local/bin/pixel"
+
+# ~/.local/bin is not on the default macOS PATH: say how to add it instead of leaving `pixel` unfound.
+case ":${PATH}:" in
+  *":${HOME}/.local/bin:"*) ;;
+  *)
+    echo "==> Note: ${HOME}/.local/bin is not on your PATH, so the 'pixel' command is not found yet. Add it with:"
+    echo "      echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zprofile && source ~/.zprofile"
+    ;;
+esac
+echo "==> Run 'pixel doctor' to check adb, scrcpy (>= 5.0) and the phone connection."

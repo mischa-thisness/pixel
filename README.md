@@ -92,7 +92,7 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http
 
 | Tool | Read-Only | Controls |
 |---|---|---|
-| `pixel_status` | Yes | Live ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions & guardrails |
+| `pixel_status` | Yes | Live ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions & guardrails, plus a `preflight` block (adb/scrcpy versions, why no device is usable and the fix); `diagnostics=true` adds the full doctor report |
 | `pixel_sessions` | No | `status` / `start` / `stop` / `toggle` for `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge` |
 | `pixel_adb_connection` | No | `list_devices`, `connect_wireless`, `switch_usb`, `reconnect` (USB/mDNS/LAN/Tailscale), `pin_serial` |
 | `pixel_notifications` | No | `list` active notifications, `post` local notification, or `dismiss` by key |
@@ -173,7 +173,7 @@ pixel/
 │   ├── PixelWin/                 # Native .NET 8 WPF tray app + Named Pipe IPC + Embedded MCP
 │   ├── update.ps1                # Zero-exposure Git-pull auto-updater (rollback-safe)
 │   ├── install-autoupdate.ps1    # One-command Windows Scheduled Task bootstrap (5-min poll)
-│   ├── bin/                      # Dynamic WinGet adb.cmd & scrcpy.cmd shims (single ADB daemon)
+│   ├── bin/                      # Optional WinGet adb.cmd & scrcpy.cmd shims for your own terminal (PixelWin does not use them)
 │   ├── raycast/                  # pixel-hud.ps1 Raycast launcher
 │   └── build.ps1                 # Atomic publish, verification, rollback & tray restart
 ├── android/
@@ -206,10 +206,31 @@ pixel/
 
 | Platform | Required | Optional |
 |---|---|---|
-| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), `adb`, `scrcpy` | Python 3.9+, `Hammerspoon`, `Beam.app`, `WarpKM`, `DeskPresence`, Raycast |
-| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build), `adb`, `scrcpy` | Python 3.9+, `BeamWin`, `WarpKMWin`, `DeskPresence`, Raycast |
-| **Linux / Headless** | Python 3.9+ (stdlib only), `adb` | `scrcpy`, KDE Connect / GSConnect |
+| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `Hammerspoon`, `Beam.app`, `WarpKM`, `DeskPresence`, Raycast |
+| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build), `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `BeamWin`, `WarpKMWin`, `DeskPresence`, Raycast |
+| **Linux / Headless** | Python 3.9+ (stdlib only), `adb` (platform-tools 31+) | `scrcpy` 5.0+, KDE Connect / GSConnect |
 | **Android** | Android 11+ with USB or Wireless Debugging enabled | Termux (`F-Droid`), Termux:Widget, Termux:Boot, Tasker, Tailscale |
+
+**Minimum versions.** Every mirror mode passes `--hwdec` (scrcpy 5.0) and Flex Display needs `--flex-display` / `--new-display`, so **scrcpy 5.0 or newer** is required; an older scrcpy is refused with a message naming the version found instead of failing with "Mirror exited immediately". Wireless debugging discovery uses `adb mdns services`, so use **Android platform-tools 31 or newer** (older adb works over USB; the doctor warns).
+
+Install them with:
+- macOS: `brew install android-platform-tools scrcpy`
+- Windows: `winget install Google.PlatformTools Genymobile.scrcpy`
+- Linux: your distribution's `adb` / `android-tools` package; distribution `scrcpy` packages are often older than 5.0, so use a [scrcpy release](https://github.com/Genymobile/scrcpy) if `--doctor` reports an old one.
+
+**Where Pixel looks for `adb` and `scrcpy`** (first match wins): the `ADB` / `SCRCPY` environment variable, `"adb_path"` / `"scrcpy_path"` in `~/.config/pixel/config.json` (absolute paths; user-only, agents cannot change them), the package locations (Homebrew `/opt/homebrew/bin` and `/usr/local/bin`, `~/.local/bin`, MacPorts `/opt/local/bin`; WinGet on Windows), the Android SDK (`$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, `~/Library/Android/sdk`, `%LOCALAPPDATA%\Android\Sdk`, `~/Android/Sdk`), then the absolute entries of `PATH`. Apps started from the Dock or at login get a minimal `PATH` on macOS, so set `"adb_path"` / `"scrcpy_path"` if your tools live somewhere else. Installing a tool while the app runs is picked up on the next *Reconnect*.
+
+### Checking your setup (`doctor`)
+
+```bash
+pixel doctor            # macOS (add --json for machine-readable output)
+PixelWin.exe doctor     # Windows
+python3 mcp/pixel_mcp.py --doctor
+```
+
+The doctor runs read-only checks and prints `PASS` / `WARN` / `FAIL` with a fix for each: config file, `adb` and `scrcpy` (path, version, minimum), the phone's `adb devices` state, whether the menu bar / tray app and its agent API port are up, the auto-updater, and the optional Beam / DeskPresence companions. It exits non-zero when something fails. The report contains no serials, IP addresses or tokens (home paths are shown as `~`), so it can be pasted into a bug report; *Copy Diagnostics Report* in the menu bar / tray menu copies the same text. Agents get it from `pixel_status(diagnostics=true)`.
+
+When no phone is usable, the apps, `reconnect` and `pixel_adb_connection(action="reconnect")` now say why instead of "Pixel not found": `adb_not_found` (install command), `device_unauthorized` (unlock the phone and accept the *Allow USB debugging?* prompt), `device_no_permissions` (Linux udev rules / `plugdev`), `device_offline`, `device_wrong_mode` (recovery/bootloader), `adb_failed`, or `no_device_found` (enable *Developer options > USB debugging*, or set `lan_ip` / `tailscale_ip`). `status --json` reports `adb_version`, `scrcpy_version` and `device_problem`.
 
 ### 2. Build & Run
 
@@ -220,6 +241,7 @@ cd pixel
 ./macos/PixelApp/build.sh
 open /Applications/Pixel.app
 ```
+`build.sh` links the `pixel` command into `~/.local/bin`, which is not on the default macOS `PATH`; it prints the line to add to `~/.zprofile` when needed. Then run `pixel doctor`.
 For optional 5-minute background auto-updates via LaunchAgent:
 ```bash
 ./macos/install-autoupdate.sh
@@ -262,7 +284,8 @@ Both `Pixel.app`, `PixelWin.exe`, and `mcp/pixel_mcp.py` share the exact same co
 
 1. **Zero-Config USB Auto-Detect:** Leave `"device_serial": ""` (default) to automatically select the first online USB device (or set `PIXEL_ADB_SERIAL` / `"device_serial"` to pin a specific device).
 2. **Wireless LAN & Tailscale ADB:** Set `"lan_ip"` (e.g. `"192.168.1.20"`) and/or `"tailscale_ip"` (e.g. `"100.64.0.20"`) for automatic rotating-port `adb mdns services` and WAN Tailscale reconnection.
-3. **AI Agent & MCP Guardrails** (user-only: none of the `agent_*` keys, `unredacted_notifications`, `transfer_dir`, `mesh_hosts` or `mesh_token_origins` can be changed through `pixel_config` or any other API call; edit the file yourself):
+   - `"adb_path"` / `"scrcpy_path"` (default `""`): absolute path of `adb` / `scrcpy` (`adb.exe` / `scrcpy.exe` on Windows) when they are not found automatically (see *Where Pixel looks for adb and scrcpy* above; the `ADB` / `SCRCPY` environment variables win). User-only: not changeable through `pixel_config`. A path that does not exist is ignored and reported by `doctor`.
+3. **AI Agent & MCP Guardrails** (user-only: none of the `agent_*` keys, `unredacted_notifications`, `transfer_dir`, `mesh_hosts`, `mesh_token_origins`, `adb_path` or `scrcpy_path` can be changed through `pixel_config` or any other API call; edit the file yourself):
    - `"agent_tool_profile"` (default `"read_only"`): `"read_only"` lets agents read state only (status, session status, device lists, notification `list`, clipboard `get`, app lists, captures without `output_path`, file `list`, mesh `list_hosts`/`probe_status`, config `get`); every other tool call answers `agent_read_only_profile`. Set `"full"` to allow the acting tools (the `agent_allow_*` switches below still apply). Any other value counts as `"read_only"`. **Upgrading:** this used to be effectively `"full"`; add `"agent_tool_profile": "full"` if your agents start mirrors, open URLs, send input or transfer files.
    - `"agent_mcp_enabled"` (default `true`): Master kill switch. When `false`, `/mcp` and `/api/v1/*` answer `503 agent_mcp_disabled` and the stdio servers refuse every tool call, also when the desktop app is not running.
    - `"agent_mcp_port"` (default `18434`, env `PIXEL_MCP_PORT`): Loopback HTTP MCP/REST/SSE port. If the port is already in use the server does not start (it never moves to another port); the reason is written to the app log.

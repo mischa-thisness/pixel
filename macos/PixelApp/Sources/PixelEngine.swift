@@ -137,6 +137,10 @@ struct PixelBridgeConfig {
     var meshHosts: [String: String] = [:]
     /// User-only: https origins (scheme://host[:port]) that may receive the mesh bearer token in probe_status.
     var meshTokenOrigins: [String] = []
+    /// User-only ("adb_path"): absolute path of adb when it is not found automatically (the ADB environment variable wins).
+    var adbPathOverride: String = ""
+    /// User-only ("scrcpy_path"): absolute path of scrcpy when it is not found automatically (the SCRCPY environment variable wins).
+    var scrcpyPathOverride: String = ""
 
     var effectiveSerial: String {
         !deviceSerial.isEmpty ? deviceSerial : usbSerial
@@ -250,8 +254,28 @@ final class PixelModel: ObservableObject {
         return URLSession(configuration: cfg)
     }()
 
-    let adbPath: String
-    let scrcpyPath: String
+    private let binLock = NSLock()
+    private var _adbPath: String = ""
+    private var _scrcpyPath: String = ""
+    private var _versionsForAdb: String? = nil
+    private var _versionsForScrcpy: String? = nil
+    private var _adbVersion: [Int]? = nil
+    private var _scrcpyVersion: [Int]? = nil
+    private var _lastDeviceProblem: DeviceProblem? = nil
+
+    /// Absolute path of adb, or "" when it is not installed (see refreshBinaryPaths()).
+    var adbPath: String {
+        binLock.lock()
+        defer { binLock.unlock() }
+        return _adbPath
+    }
+
+    /// Absolute path of scrcpy, or "" when it is not installed.
+    var scrcpyPath: String {
+        binLock.lock()
+        defer { binLock.unlock() }
+        return _scrcpyPath
+    }
     private let warpkmCLIPath = NSHomeDirectory() + "/.local/bin/warpkm"
     private var warpkmAndroidBin: String { let p = NSHomeDirectory() + "/Projects/warpkm/dist/warpkm-android"; return FileManager.default.fileExists(atPath: p) ? p : (NSHomeDirectory() + "/.warpkm/warpkm-android") }
     private let deskPresenceBinPath = "/Applications/DeskPresence.app/Contents/MacOS/DeskPresence"
@@ -259,17 +283,6 @@ final class PixelModel: ObservableObject {
     private let meshSshKeyPath = NSHomeDirectory() + "/.ssh/id_ed25519_mesh"
 
     init(startBackgroundProbes: Bool = true) {
-        self.adbPath = Self.resolveBinary("adb", preferred: [
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
-            NSHomeDirectory() + "/.local/bin/adb"
-        ])
-        self.scrcpyPath = Self.resolveBinary("scrcpy", preferred: [
-            "/opt/homebrew/bin/scrcpy",
-            "/usr/local/bin/scrcpy",
-            NSHomeDirectory() + "/.local/bin/scrcpy"
-        ])
-
         // macOS defaults to H.264 for low-CPU flicker-free OpenGL software decode on PG32UCDP,
         // while allowing users to switch to H.265 or AV1 with persistence.
         let savedCodec = (defaults.string(forKey: "videoCodec") ?? "h264").lowercased()
@@ -282,6 +295,7 @@ final class PixelModel: ObservableObject {
         self.startAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentPath)
         self.autoUpdateEnabled = FileManager.default.fileExists(atPath: Self.updaterLaunchAgentPath)
         loadConfig()
+        refreshBinaryPaths()
 
         guard startBackgroundProbes else { return }
 
@@ -296,6 +310,7 @@ final class PixelModel: ObservableObject {
 
         // One lightweight parallel probe on startup; no periodic background polling while popover is closed
         refreshAll(autoConnect: true)
+        runStartupPreflight()
     }
 
     func shutdown() {
@@ -480,6 +495,8 @@ final class PixelModel: ObservableObject {
             if let amc = obj["agent_mask_notification_codes"] as? Bool { cfg.agentMaskNotificationCodes = amc }
             if let atp = obj["agent_tool_profile"] as? String { cfg.agentToolProfile = atp }
             if let mto = obj["mesh_token_origins"] as? [String] { cfg.meshTokenOrigins = mto }
+            if let ap = obj["adb_path"] as? String { cfg.adbPathOverride = ap }
+            if let sp = obj["scrcpy_path"] as? String { cfg.scrcpyPathOverride = sp }
         }
 
         if let envSerial = ProcessInfo.processInfo.environment["PIXEL_ADB_SERIAL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envSerial.isEmpty {
@@ -550,12 +567,128 @@ final class PixelModel: ObservableObject {
         return ""
     }
 
-    private static func resolveBinary(_ name: String, preferred: [String]) -> String {
-        let fm = FileManager.default
-        for path in preferred where fm.isExecutableFile(atPath: path) {
-            return path
+    // MARK: - Dependency Preflight (adb / scrcpy paths, versions, device states)
+
+    /// Re-resolves adb and scrcpy (ADB / SCRCPY env, "adb_path" / "scrcpy_path", Homebrew, MacPorts,
+    /// ~/.local/bin, Android SDK, PATH). Runs at launch and on every reconnect, so installing a tool
+    /// while the app runs is picked up without a restart. Cached versions are dropped when a path changes.
+    func refreshBinaryPaths() {
+        let cfg = currentConfig()
+        let adb = PixelPreflight.resolveBinary("adb", configured: cfg.adbPathOverride) ?? ""
+        let scrcpy = PixelPreflight.resolveBinary("scrcpy", configured: cfg.scrcpyPathOverride) ?? ""
+        binLock.lock()
+        let changed = adb != _adbPath || scrcpy != _scrcpyPath
+        _adbPath = adb
+        _scrcpyPath = scrcpy
+        binLock.unlock()
+        if changed {
+            Self.log("[preflight] adb=\(adb.isEmpty ? "(not found)" : adb) scrcpy=\(scrcpy.isEmpty ? "(not found)" : scrcpy)")
         }
-        return preferred.first ?? "/opt/homebrew/bin/\(name)"
+    }
+
+    /// adb / scrcpy paths and versions. Versions are probed once per binary path and cached.
+    func toolVersionsSync(refresh: Bool = false) -> ToolVersions {
+        binLock.lock()
+        let adb = _adbPath
+        let scrcpy = _scrcpyPath
+        let needAdb = refresh || _versionsForAdb != adb
+        let needScrcpy = refresh || _versionsForScrcpy != scrcpy
+        binLock.unlock()
+
+        if needAdb {
+            var text = ""
+            if !adb.isEmpty {
+                let (_, o, e) = runProcess(adb, arguments: ["version"], timeoutSec: 4.0)
+                text = o + "\n" + e
+            }
+            let parsed = PixelPreflight.parseAdbVersion(text)
+            binLock.lock()
+            _versionsForAdb = adb
+            _adbVersion = parsed
+            binLock.unlock()
+        }
+        if needScrcpy {
+            var text = ""
+            if !scrcpy.isEmpty {
+                let (_, o, e) = runProcess(scrcpy, arguments: ["--version"], timeoutSec: 5.0)
+                text = o + "\n" + e
+            }
+            let parsed = PixelPreflight.parseScrcpyVersion(text)
+            binLock.lock()
+            _versionsForScrcpy = scrcpy
+            _scrcpyVersion = parsed
+            binLock.unlock()
+        }
+
+        binLock.lock()
+        defer { binLock.unlock() }
+        return ToolVersions(adbPath: _adbPath, adbVersion: _adbVersion, scrcpyPath: _scrcpyPath, scrcpyVersion: _scrcpyVersion)
+    }
+
+    /// What the last `adb devices` said when no device was usable (adb missing, unauthorized,
+    /// no permissions, offline, ...), or nil when a device was online.
+    func lastDeviceProblem() -> DeviceProblem? {
+        binLock.lock()
+        defer { binLock.unlock() }
+        return _lastDeviceProblem
+    }
+
+    private func recordDeviceProblem(exitCode: Int32, stdout: String, stderr: String) {
+        let problem = PixelPreflight.diagnoseDevices(adbFound: !adbPath.isEmpty, exitCode: exitCode, stdout: stdout, stderr: stderr)
+        binLock.lock()
+        _lastDeviceProblem = problem
+        binLock.unlock()
+    }
+
+    /// Banner / CLI text for "no device": the specific reason and next step when known.
+    func describeNoDevice() -> String {
+        lastDeviceProblem()?.describe ?? "Pixel not found on USB, LAN mDNS, or Tailscale."
+    }
+
+    /// The error a mirror start returns instead of launching a missing or too-old scrcpy, or nil.
+    func scrcpyLaunchBlockerSync() -> String? {
+        if scrcpyPath.isEmpty { refreshBinaryPaths() }
+        let v = toolVersionsSync()
+        return PixelPreflight.scrcpyLaunchBlocker(found: !v.scrcpyPath.isEmpty, version: v.scrcpyVersion)
+    }
+
+    /// Launch preflight: a missing adb, or a missing / too-old scrcpy, gets a banner with the install
+    /// command instead of every mode failing later with "Pixel not found" / "Mirror exited immediately".
+    private func runStartupPreflight() {
+        probeQueue.async { [weak self] in
+            guard let self = self else { return }
+            let v = self.toolVersionsSync()
+            let msg: String? = v.adbPath.isEmpty
+                ? PixelPreflight.adbNotFound().describe
+                : PixelPreflight.scrcpyLaunchBlocker(found: !v.scrcpyPath.isEmpty, version: v.scrcpyVersion)
+            Self.log("[preflight] adb=\(PixelPreflight.formatVersion(v.adbVersion)) scrcpy=\(PixelPreflight.formatVersion(v.scrcpyVersion))" + (msg.map { " problem: \($0)" } ?? ""))
+            if let msg = msg {
+                DispatchQueue.main.async {
+                    if self.lastBanner == nil || self.lastBanner?.isEmpty == true {
+                        self.lastBanner = msg
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs the doctor checks and copies the report (no serials, IPs or tokens) to the clipboard.
+    func copyDiagnosticsReport(context: DoctorContext?) {
+        DispatchQueue.main.async { self.busyMessage = "Running diagnostics…" }
+        actionQueue.async { [weak self] in
+            guard let self = self else { return }
+            let report = PixelDoctor.run(model: self, context: context)
+            let text = report.toText()
+            DispatchQueue.main.async {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                self.busyMessage = nil
+                self.lastBanner = report.ok
+                    ? "Diagnostics copied to the clipboard: no problems (\(report.warnings) warning(s))."
+                    : "Diagnostics copied to the clipboard: \(report.failures) problem(s), \(report.warnings) warning(s)."
+            }
+        }
     }
 
     static func log(_ msg: String) {
@@ -608,7 +741,8 @@ final class PixelModel: ObservableObject {
 
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["ADB"] = adbPath
+        let pinnedAdb = adbPath
+        if !pinnedAdb.isEmpty { env["ADB"] = pinnedAdb }
         proc.environment = env
 
         let outPipe = Pipe()
@@ -676,23 +810,22 @@ final class PixelModel: ObservableObject {
 
     @discardableResult
     func runAdb(_ arguments: [String], timeoutSec: Double = 6.0) -> (Int32, String, String) {
-        runProcess(adbPath, arguments: arguments, timeoutSec: timeoutSec)
+        let adb = adbPath
+        if adb.isEmpty { return (-1, "", "adb not found") }
+        return runProcess(adb, arguments: arguments, timeoutSec: timeoutSec)
     }
 
     private func listAdbDevices() -> (online: [String], staleOfflineTcp: [String]) {
-        let (_, devOut, _) = runAdb(["devices"], timeoutSec: 4.0)
+        let (rc, devOut, devErr) = runAdb(["devices"], timeoutSec: 4.0)
+        recordDeviceProblem(exitCode: rc, stdout: devOut, stderr: devErr)
         var online: [String] = []
         var staleOfflineTcp: [String] = []
-        for line in devOut.split(separator: "\n").dropFirst() {
-            let parts = line.split(whereSeparator: { $0.isWhitespace })
-            if parts.count >= 2 {
-                let serial = String(parts[0])
-                let state = String(parts[1])
-                if state == "device" {
-                    online.append(serial)
-                } else if state == "offline" && serial.contains(":") {
-                    staleOfflineTcp.append(serial)
-                }
+        for line in devOut.split(separator: "\n") {
+            guard let entry = PixelPreflight.parseDeviceLine(String(line)) else { continue }
+            if entry.state == "device" {
+                online.append(entry.serial)
+            } else if entry.state == "offline" && entry.serial.contains(":") {
+                staleOfflineTcp.append(entry.serial)
             }
         }
         return (online, staleOfflineTcp)
@@ -700,15 +833,16 @@ final class PixelModel: ObservableObject {
 
     func listAdbDevicesDetailed() -> (devices: [[String: String]], staleOffline: [String], preferred: String?) {
         let cfg = currentConfig()
-        let (_, devOut, _) = runAdb(["devices", "-l"], timeoutSec: 4.0)
+        let (rc, devOut, devErr) = runAdb(["devices", "-l"], timeoutSec: 4.0)
+        recordDeviceProblem(exitCode: rc, stdout: devOut, stderr: devErr)
         var devices: [[String: String]] = []
         var online: [String] = []
         var stale: [String] = []
-        for line in devOut.split(separator: "\n").dropFirst() {
+        for line in devOut.split(separator: "\n") {
+            guard let entry = PixelPreflight.parseDeviceLine(String(line)) else { continue }
             let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            guard parts.count >= 2 else { continue }
-            let serial = parts[0]
-            let state = parts[1]
+            let serial = entry.serial
+            let state = entry.state
             var meta: [String: String] = [:]
             for tok in parts.dropFirst(2) {
                 if let col = tok.firstIndex(of: ":") {
@@ -770,6 +904,11 @@ final class PixelModel: ObservableObject {
 
     /// Resolves active ADB serial (USB priority -> existing wireless -> `adb mdns services` / dns-sd fallback -> static port).
     func resolveOrReconnectADB(allowMDNS: Bool) -> String? {
+        // Pick up an adb installed (or removed) since the last look, without a restart.
+        let currentAdb = adbPath
+        if allowMDNS && (currentAdb.isEmpty || !FileManager.default.isExecutableFile(atPath: currentAdb)) {
+            refreshBinaryPaths()
+        }
         let cfg = currentConfig()
         let (online, staleOfflineTcp) = listAdbDevices()
         if let preferred = pickPreferredSerial(online, config: cfg) {
@@ -901,10 +1040,18 @@ final class PixelModel: ObservableObject {
 
             group.wait()
 
+            // Missing adb, an unaccepted USB debugging prompt or USB permissions need the user; say so
+            // instead of only showing "Offline". An absent phone alone does not raise a banner here.
+            let problem = (!newTelemetry.connected && autoConnect) ? self.lastDeviceProblem() : nil
+
             DispatchQueue.main.async {
                 self.applyBeamAudioState(newBeam, notifyMenuBar: false)
                 self.deskPresence = newDesk
                 self.telemetry = newTelemetry
+                if PixelPreflight.isActionable(problem), let p = problem,
+                   self.lastBanner == nil || self.lastBanner?.isEmpty == true {
+                    self.lastBanner = p.describe
+                }
                 self.onMenuBarNeedsUpdate?()
             }
         }
@@ -1116,8 +1263,13 @@ final class PixelModel: ObservableObject {
         includeAudioOverride: Bool? = nil
     ) -> (Bool, String) {
         _ = stopMirrorSync(killExternal: false)
+        // A missing or too-old scrcpy fails every mode with only "Mirror exited immediately", so check first.
+        if let blocker = scrcpyLaunchBlockerSync() {
+            Self.log("[scrcpy] \(blocker)")
+            return (false, blocker)
+        }
         guard let serial = resolveOrReconnectADB(allowMDNS: true) else {
-            return (false, "Pixel unreachable — check USB, LAN Wi-Fi, or Tailscale Wireless Debugging.")
+            return (false, lastDeviceProblem()?.describe ?? "Pixel unreachable — check USB, LAN Wi-Fi, or Tailscale Wireless Debugging.")
         }
 
         let rawCodec = (codecOverride ?? currentVideoCodec()).lowercased()
@@ -1941,12 +2093,13 @@ final class PixelModel: ObservableObject {
         DispatchQueue.main.async { self.busyMessage = "Scanning USB, LAN mDNS & Tailscale…" }
         actionQueue.async { [weak self] in
             guard let self = self else { return }
+            self.refreshBinaryPaths()
             let serial = self.resolveOrReconnectADB(allowMDNS: true)
             let msg: String
             if let s = serial {
                 msg = "Connected: \(s) (\(self.classifyTransport(s)))"
             } else {
-                msg = "Pixel not found on USB, LAN mDNS, or Tailscale."
+                msg = self.describeNoDevice()
             }
             DispatchQueue.main.async {
                 self.busyMessage = nil
@@ -2066,6 +2219,7 @@ final class PixelModel: ObservableObject {
                 group.leave()
             }
             group.wait()
+            let tools = toolVersionsSync()
 
             DispatchQueue.main.async {
                 self.applyBeamAudioState(b, notifyMenuBar: false)
@@ -2083,7 +2237,9 @@ final class PixelModel: ObservableObject {
                 videoCodec: currentVideoCodec(),
                 mirrorIncludesAudio: currentMirrorIncludesAudio(),
                 autoUpdateEnabled: autoUpd,
-                updater: upd
+                updater: upd,
+                tools: tools,
+                deviceProblem: lastDeviceProblem()
             )
 
         case "notifications":
@@ -2095,12 +2251,14 @@ final class PixelModel: ObservableObject {
             return PixelIpcServer.formatNotifications(telemetry: t, json: json, unredacted: currentConfig().unredactedNotifications)
 
         case "reconnect":
+            refreshBinaryPaths()
             let serial = resolveOrReconnectADB(allowMDNS: true)
+            let noDevice = describeNoDevice()
             refreshAll(autoConnect: false)
             if let s = serial {
                 return "Connected: \(s) (\(classifyTransport(s)))"
             }
-            return "ERROR: Pixel not found."
+            return "ERROR: \(noDevice)"
 
         case "beam-audio":
             let (st, msg) = toggleBeamAudioSync()

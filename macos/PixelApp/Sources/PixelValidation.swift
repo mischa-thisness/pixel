@@ -54,14 +54,14 @@ enum PixelValidation {
         "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
         "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications",
         "agent_unredacted_notifications", "agent_mask_notification_codes", "agent_tool_profile", "transfer_dir",
-        "mesh_hosts", "mesh_token_origins"
+        "mesh_hosts", "mesh_token_origins", "adb_path", "scrcpy_path"
     ]
 
     static func isAgentWritableConfigKey(_ key: String) -> Bool { agentWritableConfigKeys.contains(key) }
     static func isUserOnlyConfigKey(_ key: String) -> Bool { userOnlyConfigKeys.contains(key) }
 
     static let guardrailConfigHint =
-        "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. "
+        "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. "
         + "Ask the user to edit the config file."
 
     /// True only for a JSON true/false (JSONSerialization also bridges the numbers 0 and 1 to Bool).
@@ -78,7 +78,8 @@ enum PixelValidation {
 
     private static let configStringTypeKeys = [
         "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns", "termux_user",
-        "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir", "agent_tool_profile"
+        "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir", "agent_tool_profile",
+        "adb_path", "scrcpy_path"
     ]
     private static let configIntTypeKeys = [
         "adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port", "agent_mcp_port"

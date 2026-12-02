@@ -15,7 +15,7 @@
 - **Agent Discovery Manifest:** `http://127.0.0.1:18434/.well-known/agent.json`
 
 ## MCP Tools (12)
-- `pixel_status` (read-only): Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions, and guardrails
+- `pixel_status` (read-only): Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions, guardrails, and a preflight block (adb/scrcpy versions, why no device is usable and the fix); `diagnostics=true` adds the doctor report
 - `pixel_sessions`: Start/stop/toggle/inspect `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge`
 - `pixel_adb_connection`: `list_devices`, `connect_wireless`, `switch_usb`, `reconnect`, `pin_serial`
 - `pixel_notifications`: `list` active notifications, `post` local notification, or `dismiss` by key

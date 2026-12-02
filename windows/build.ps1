@@ -62,6 +62,7 @@ catch {
 }
 
 Write-Host "==> Published: $liveExe"
+Write-Host "==> Run '$liveExe doctor' to check adb, scrcpy (>= 5.0) and the phone connection."
 
 if ($RestartTray) {
     Write-Host "==> Restarting \PixelWin-Tray ..."

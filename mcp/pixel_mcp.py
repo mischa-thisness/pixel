@@ -17,6 +17,7 @@ Usage:
   python3 mcp/pixel_mcp.py --http --port 18434            # Start Streamable HTTP MCP + REST + SSE
   python3 mcp/pixel_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]
   python3 mcp/pixel_mcp.py --self-test                    # Isolated self-test (zero user mutation)
+  python3 mcp/pixel_mcp.py --doctor [--json]              # Check adb/scrcpy, phone, config & app port
 """
 from __future__ import annotations
 
@@ -367,9 +368,11 @@ USER_ONLY_CONFIG_KEYS = frozenset((
     "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config",
     "unredacted_notifications", "agent_unredacted_notifications", "agent_mask_notification_codes",
     "agent_tool_profile", "transfer_dir", "mesh_hosts", "mesh_token_origins",
+    # Binary overrides choose which program runs: never agent-writable.
+    "adb_path", "scrcpy_path",
 ))
 GUARDRAIL_CONFIG_HINT = (
-    "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. "
+    "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. "
     "Ask the user to edit the config file."
 )
 PORT_CONFIG_KEYS = ("adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port")
@@ -454,6 +457,7 @@ CONFIG_KEY_TYPES: Dict[str, type] = {
     "agent_allow_connection_changes": bool, "agent_allow_device_config": bool, "agent_allow_mesh_config": bool,
     "agent_unredacted_notifications": bool, "agent_mask_notification_codes": bool, "agent_tool_profile": str,
     "transfer_dir": str, "mesh_hosts": dict, "mesh_token_origins": list,
+    "adb_path": str, "scrcpy_path": str,
 }
 # What every guardrail is set to when the config file cannot be trusted.
 FAIL_CLOSED_CONFIG: Dict[str, Any] = {
@@ -823,39 +827,416 @@ def load_mesh_hosts(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
 # Binary Resolution & Safe Process Helpers
 # ---------------------------------------------------------------------------
 
-def resolve_binary(name: str) -> str:
-    env_key = "ADB" if name == "adb" else ("SCRCPY" if name == "scrcpy" else "")
-    if env_key and os.environ.get(env_key):
-        cand = os.environ[env_key]
-        if Path(cand).exists():
-            return cand
+# Minimum versions (keep identical to PixelPreflight.cs / PixelPreflight.swift). Every mirror mode
+# passes --hwdec (scrcpy 5.0) and Flex Display needs --flex-display (4.0); `adb mdns services` and
+# TLS Wireless debugging discovery need platform-tools 31.
+MIN_SCRCPY_VERSION = (5, 0, 0)
+MIN_ADB_VERSION = (31, 0, 0)
+_BINARY_CACHE_TTL = 10.0
+_BINARY_CACHE: Dict[str, Tuple[float, str, Optional[str]]] = {}
+_TOOL_VERSION_CACHE: Dict[str, Tuple[str, Optional[Tuple[int, int, int]], str]] = {}
 
+
+def _binary_env_key(name: str) -> str:
+    return "ADB" if name == "adb" else "SCRCPY"
+
+
+def _exe_name(name: str) -> str:
+    return f"{name}.exe" if os.name == "nt" else name
+
+
+def install_hint(name: str) -> str:
+    """How to install adb / scrcpy on this platform, plus the override keys."""
+    override = (
+        f" Or point the {_binary_env_key(name)} environment variable or \"{name}_path\" in "
+        f"~/.config/pixel/config.json at the {_exe_name(name)} binary."
+    )
+    if name == "adb":
+        if os.name == "nt":
+            return "Install Android platform-tools: winget install Google.PlatformTools." + override
+        if sys.platform == "darwin":
+            return "Install Android platform-tools: brew install android-platform-tools." + override
+        return "Install Android platform-tools: sudo apt install adb (or your distribution's android-tools package)." + override
     if os.name == "nt":
-        exe = f"{name}.exe"
+        return "Install scrcpy 5.0 or newer: winget install Genymobile.scrcpy." + override
+    if sys.platform == "darwin":
+        return "Install scrcpy 5.0 or newer: brew install scrcpy." + override
+    return ("Install scrcpy 5.0 or newer from https://github.com/Genymobile/scrcpy (distribution packages are often older)."
+            + override)
+
+
+def upgrade_hint(name: str) -> str:
+    if os.name == "nt":
+        return "Update scrcpy: winget upgrade Genymobile.scrcpy" if name == "scrcpy" else "Update Android platform-tools: winget upgrade Google.PlatformTools"
+    if sys.platform == "darwin":
+        return "Update scrcpy: brew upgrade scrcpy" if name == "scrcpy" else "Update Android platform-tools: brew upgrade android-platform-tools"
+    return "Update scrcpy from https://github.com/Genymobile/scrcpy" if name == "scrcpy" else "Update Android platform-tools from developer.android.com/tools/releases/platform-tools"
+
+
+def _expand_user_path(value: str) -> str:
+    return os.path.expanduser(os.path.expandvars(value.strip().strip('"')))
+
+
+def _is_usable_binary(path: str, name: str) -> bool:
+    """Absolute path to an existing executable named adb / scrcpy (adb.exe / scrcpy.exe on Windows)."""
+    if not path or not os.path.isabs(path):
+        return False
+    if os.path.basename(path).lower() != _exe_name(name).lower():
+        return False
+    return os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK))
+
+
+def _binary_candidates(name: str, configured: str) -> List[str]:
+    exe = _exe_name(name)
+    out: List[str] = []
+    env_val = os.environ.get(_binary_env_key(name), "").strip()
+    if env_val:
+        out.append(_expand_user_path(env_val))
+    if configured.strip():
+        out.append(_expand_user_path(configured))
+    sdk_roots = [os.environ.get(k, "").strip() for k in ("ANDROID_HOME", "ANDROID_SDK_ROOT")]
+    if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
-        candidates = [
-            Path(local_app) / "Microsoft" / "WinGet" / "Links" / exe if local_app else Path(),
-        ]
         if local_app:
+            out.append(str(Path(local_app) / "Microsoft" / "WinGet" / "Links" / exe))
             pkgs = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
             prefix = "Google.PlatformTools*" if name == "adb" else "Genymobile.scrcpy*"
-            if pkgs.exists():
-                for d in pkgs.glob(prefix):
-                    for found in d.rglob(exe):
-                        candidates.append(found)
-        for c in candidates:
-            if c and c.is_file():
-                return str(c)
-        return shutil.which(exe) or shutil.which(name) or exe
+            try:
+                if pkgs.exists():
+                    for d in pkgs.glob(prefix):
+                        out.extend(str(f) for f in d.rglob(exe))
+            except OSError:
+                pass
+            sdk_roots.append(str(Path(local_app) / "Android" / "Sdk"))
+    else:
+        home = Path.home()
+        out.extend([f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", str(home / ".local" / "bin" / name), f"/opt/local/bin/{name}"])
+        sdk_roots.extend([str(home / "Library" / "Android" / "sdk"), str(home / "Android" / "Sdk")])
+    if name == "adb":
+        out.extend(str(Path(r) / "platform-tools" / exe) for r in sdk_roots if r)
+    # PATH last, absolute entries only: a relative entry (or ".") resolves against the current
+    # directory, which may be writable by someone else.
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip().strip('"')
+        if d and os.path.isabs(d):
+            out.append(os.path.join(d, exe))
+    return out
 
-    for cand in (
-        f"/opt/homebrew/bin/{name}",
-        f"/usr/local/bin/{name}",
-        str(Path.home() / ".local" / "bin" / name),
-    ):
-        if os.access(cand, os.X_OK):
-            return cand
-    return shutil.which(name) or name
+
+def find_binary(name: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """
+    Absolute path of adb / scrcpy, or None. Order: ADB / SCRCPY environment variable,
+    "adb_path" / "scrcpy_path" in the config file, the platform's package locations (WinGet,
+    Homebrew, MacPorts, ~/.local/bin), the Android SDK (adb), then absolute PATH entries.
+    Results are cached for a few seconds (every adb call resolves the binary).
+    """
+    env_val = os.environ.get(_binary_env_key(name), "")
+    now = time.monotonic()
+    if cfg is None:
+        cached = _BINARY_CACHE.get(name)
+        if cached and cached[0] > now and cached[1] == env_val and (cached[2] is None or os.path.isfile(cached[2])):
+            return cached[2]
+    c = cfg if cfg is not None else load_config()
+    configured = c.get(f"{name}_path") if isinstance(c.get(f"{name}_path"), str) else ""
+    found: Optional[str] = None
+    for cand in _binary_candidates(name, configured or ""):
+        try:
+            if _is_usable_binary(cand, name):
+                found = os.path.abspath(cand)
+                break
+        except OSError:
+            continue
+    _BINARY_CACHE[name] = (now + _BINARY_CACHE_TTL, env_val, found)
+    return found
+
+
+def binary_override_problem(name: str, cfg: Dict[str, Any]) -> Optional[str]:
+    """Why an explicit ADB/SCRCPY or adb_path/scrcpy_path override is ignored, or None."""
+    env_key = _binary_env_key(name)
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val and not _is_usable_binary(_expand_user_path(env_val), name):
+        return f"{env_key}={redact_home(env_val)} is not an existing {_exe_name(name)} (absolute path); it is ignored."
+    configured = cfg.get(f"{name}_path")
+    if isinstance(configured, str) and configured.strip() and not _is_usable_binary(_expand_user_path(configured), name):
+        return f"\"{name}_path\": \"{redact_home(configured.strip())}\" is not an existing {_exe_name(name)} (absolute path); it is ignored."
+    return None
+
+
+def resolve_binary(name: str) -> str:
+    """find_binary(), or the bare name when nothing is installed (the launch then fails cleanly)."""
+    return find_binary(name) or _exe_name(name)
+
+
+def redact_home(path: str) -> str:
+    """Home directory shown as ~ so reports can be pasted into bug reports."""
+    home = str(Path.home())
+    if path and len(home) > 1 and path.lower().startswith(home.lower()):
+        return "~" + path[len(home):]
+    return path
+
+
+def parse_scrcpy_version(text: str) -> Optional[Tuple[int, int, int]]:
+    """`scrcpy --version` -> (major, minor, patch); None when the text has no version line."""
+    m = re.search(r"(?m)^\s*scrcpy\s+v?(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def parse_adb_version(text: str) -> Optional[Tuple[int, int, int]]:
+    """Platform-tools release from `adb version` ("Version 35.0.2-12147458"); None when absent."""
+    m = re.search(r"(?m)^\s*Version\s+(\d+)\.(\d+)\.(\d+)", text or "")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def format_version(v: Optional[Tuple[int, int, int]]) -> str:
+    return "" if v is None else f"{v[0]}.{v[1]}.{v[2]}"
+
+
+def scrcpy_launch_blocker(found: bool, version: Optional[Tuple[int, int, int]]) -> Optional[str]:
+    """The error a mirror start returns instead of launching a missing or too-old scrcpy."""
+    if not found:
+        return "scrcpy was not found. " + install_hint("scrcpy")
+    if version is not None and version < MIN_SCRCPY_VERSION:
+        return (f"scrcpy {format_version(version)} found, but Pixel needs scrcpy {MIN_SCRCPY_VERSION[0]}.{MIN_SCRCPY_VERSION[1]} "
+                f"or newer (--hwdec, --flex-display). {upgrade_hint('scrcpy')}")
+    return None
+
+
+def tool_versions(refresh: bool = False) -> Dict[str, Any]:
+    """adb / scrcpy paths and parsed versions; each binary path is probed once and cached."""
+    out: Dict[str, Any] = {}
+    for name, args in (("adb", ["version"]), ("scrcpy", ["--version"])):
+        path = find_binary(name) or ""
+        cached = _TOOL_VERSION_CACHE.get(name)
+        if refresh or cached is None or cached[0] != path:
+            text = ""
+            # The isolated self-test never runs real binaries.
+            if path and os.environ.get("PIXEL_SELFTEST_OFFLINE") != "1":
+                rc, so, se = run_cmd([path, *args], timeout=5.0)
+                text = (so + "\n" + se).strip()
+            ver = parse_adb_version(text) if name == "adb" else parse_scrcpy_version(text)
+            cached = (path, ver, text)
+            _TOOL_VERSION_CACHE[name] = cached
+        out[name] = {"path": cached[0], "version": cached[1], "text": cached[2]}
+    return out
+
+
+def parse_adb_device_line(raw: str) -> Optional[Tuple[str, str]]:
+    """(serial, state) of one `adb devices [-l]` line; "no permissions (...)" -> "no permissions"."""
+    line = (raw or "").strip()
+    if not line or line.lower().startswith("list of devices") or line.startswith("*"):
+        return None
+    parts = line.split()
+    if len(parts) < 2:
+        return None
+    state = parts[1]
+    if state == "no" and len(parts) > 2 and parts[2].lower().startswith("permissions"):
+        state = "no permissions"
+    return parts[0], state
+
+
+def adb_not_found_problem() -> Dict[str, str]:
+    return {"code": "adb_not_found", "message": "adb (Android platform-tools) was not found.", "hint": install_hint("adb")}
+
+
+def diagnose_adb_devices(adb_found: bool, rc: int, out: str, err: str) -> Optional[Dict[str, str]]:
+    """
+    Why no device is usable according to `adb devices`, or None when one is online. Keep codes,
+    order and wording identical to PixelPreflight.cs / PixelPreflight.swift.
+    """
+    if not adb_found:
+        return adb_not_found_problem()
+    out = out or ""
+    err = err or ""
+    if rc != 0 and "list of devices" not in out.lower():
+        detail = "timed out" if rc == -2 else next((ln.strip()[:200] for ln in err.splitlines() if ln.strip()), "")
+        detail = detail or f"exit code {rc}"
+        return {
+            "code": "adb_failed",
+            "message": f"adb is installed but 'adb devices' failed: {detail}.",
+            "hint": "Run 'adb kill-server', then reconnect. If it keeps failing, reinstall Android platform-tools.",
+        }
+    states = [e[1] for e in (parse_adb_device_line(ln) for ln in out.splitlines()) if e]
+    if "device" in states:
+        return None
+    if "unauthorized" in states or "authorizing" in states:
+        return {
+            "code": "device_unauthorized",
+            "message": "The phone is connected but USB debugging is not authorized for this computer.",
+            "hint": "Unlock the phone and accept the 'Allow USB debugging?' prompt (tick 'Always allow from this computer'). "
+                    "No prompt? Developer options > Revoke USB debugging authorizations, then replug the cable.",
+        }
+    if "no permissions" in states:
+        return {
+            "code": "device_no_permissions",
+            "message": "The phone is connected but this user has no permission to open it (USB permissions).",
+            "hint": "Linux: install udev rules for Android devices (for example the android-udev-rules package), add your user to the plugdev group, then replug. "
+                    "Elsewhere: replug the cable and accept the prompt on the phone.",
+        }
+    if "offline" in states:
+        return {
+            "code": "device_offline",
+            "message": "The phone is attached but adb reports it offline.",
+            "hint": "Replug the USB cable, or toggle USB debugging off and on in Developer options; for Wireless debugging run reconnect.",
+        }
+    mode = next((s for s in states if s in ("recovery", "sideload", "bootloader", "rescue")), None)
+    if mode:
+        return {"code": "device_wrong_mode", "message": f"The phone is in {mode} mode, not booted into Android.",
+                "hint": "Boot the phone into Android, then reconnect."}
+    return {
+        "code": "no_device_found",
+        "message": "Pixel not found on USB, LAN mDNS, or Tailscale.",
+        "hint": "Connect the phone by USB and turn on Developer options > USB debugging, or set lan_ip / tailscale_ip in ~/.config/pixel/config.json for Wireless debugging.",
+    }
+
+
+_LAST_ADB_DEVICES: Tuple[int, str, str] = (0, "List of devices attached", "")
+
+
+def last_device_problem() -> Optional[Dict[str, str]]:
+    """What the most recent `adb devices` said when no device was usable (None when one was online)."""
+    rc, out, err = _LAST_ADB_DEVICES
+    return diagnose_adb_devices(find_binary("adb") is not None, rc, out, err)
+
+
+def build_preflight_snapshot(connected: bool) -> Dict[str, Any]:
+    """Same keys as BuildPreflightSnapshotAsync (C#) and buildPreflightSnapshot (Swift)."""
+    tv = tool_versions()
+    problem = None if connected else last_device_problem()
+    return {
+        "adb_found": bool(tv["adb"]["path"]),
+        "adb_version": format_version(tv["adb"]["version"]),
+        "scrcpy_found": bool(tv["scrcpy"]["path"]),
+        "scrcpy_version": format_version(tv["scrcpy"]["version"]),
+        "min_scrcpy_version": f"{MIN_SCRCPY_VERSION[0]}.{MIN_SCRCPY_VERSION[1]}",
+        "scrcpy_problem": scrcpy_launch_blocker(bool(tv["scrcpy"]["path"]), tv["scrcpy"]["version"]),
+        "device_problem": problem["code"] if problem else None,
+        "device_problem_detail": problem["message"] if problem else None,
+        "hint": problem["hint"] if problem else None,
+    }
+
+
+def _port_listening(port: int, timeout: float = 0.7) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def run_doctor() -> Dict[str, Any]:
+    """
+    Read-only checks of everything the server depends on, each with pass/warn/fail/info/skip and a
+    fix (`--doctor [--json]` and pixel_status(diagnostics=true)). Same check ids and JSON shape as
+    `PixelWin.exe doctor` and `pixel doctor`. Never contains serials, IPs or tokens.
+    """
+    checks: List[Dict[str, str]] = []
+
+    def add(cid: str, status: str, summary: str, hint: str = "") -> None:
+        checks.append({"id": cid, "status": status, "summary": summary, "hint": hint})
+
+    cfg = load_config()
+    _BINARY_CACHE.clear()
+    tv = tool_versions(refresh=True)
+    cfg_path = primary_config_path()
+    if config_error():
+        add("config", "fail", f"config file is invalid, agent API disabled: {redact_home(config_error())}",
+            "Fix the JSON or the value named above (see config/config.example.json), or remove the file.")
+    elif not cfg_path.exists():
+        add("config", "info", f"no config file at {redact_home(str(cfg_path))}; using defaults",
+            "Optional: copy config/config.example.json there to pin a device or set Wireless debugging addresses.")
+    else:
+        add("config", "pass", f"{redact_home(str(cfg_path))} is valid")
+
+    adb_path, adb_ver = tv["adb"]["path"], tv["adb"]["version"]
+    adb_override = binary_override_problem("adb", cfg)
+    if not adb_path:
+        add("adb", "fail", "adb not found" + (f" ({adb_override})" if adb_override else ""), install_hint("adb"))
+    elif adb_ver is not None and adb_ver < MIN_ADB_VERSION:
+        add("adb", "warn", f"platform-tools {format_version(adb_ver)} at {redact_home(adb_path)} is older than "
+            f"{format_version(MIN_ADB_VERSION)}; Wireless debugging discovery (adb mdns) may not work", upgrade_hint("adb"))
+    elif adb_ver is None:
+        add("adb", "warn", f"adb at {redact_home(adb_path)} did not report a platform-tools version (very old or not adb)", upgrade_hint("adb"))
+    elif adb_override:
+        add("adb", "warn", f"platform-tools {format_version(adb_ver)} at {redact_home(adb_path)}; {adb_override}", "Fix or remove the override.")
+    else:
+        add("adb", "pass", f"platform-tools {format_version(adb_ver)} at {redact_home(adb_path)}")
+
+    sc_path, sc_ver = tv["scrcpy"]["path"], tv["scrcpy"]["version"]
+    sc_override = binary_override_problem("scrcpy", cfg)
+    if not sc_path:
+        # The Python server also runs headless (Linux), where mirroring is optional.
+        add("scrcpy", "warn", "scrcpy not found; mirroring, Flex Display and the webcam are unavailable"
+            + (f" ({sc_override})" if sc_override else ""), install_hint("scrcpy"))
+    elif sc_ver is not None and sc_ver < MIN_SCRCPY_VERSION:
+        add("scrcpy", "fail", f"scrcpy {format_version(sc_ver)} at {redact_home(sc_path)} is older than "
+            f"{MIN_SCRCPY_VERSION[0]}.{MIN_SCRCPY_VERSION[1]}; every mirror mode needs --hwdec and Flex Display needs --flex-display",
+            upgrade_hint("scrcpy"))
+    elif sc_ver is None:
+        add("scrcpy", "warn", f"scrcpy at {redact_home(sc_path)} did not report a version; mirroring may fail", upgrade_hint("scrcpy"))
+    elif sc_override:
+        add("scrcpy", "warn", f"scrcpy {format_version(sc_ver)} at {redact_home(sc_path)}; {sc_override}", "Fix or remove the override.")
+    else:
+        add("scrcpy", "pass", f"scrcpy {format_version(sc_ver)} at {redact_home(sc_path)} (all mirror modes supported)")
+
+    if not adb_path:
+        add("device", "skip", "not checked: adb is missing")
+    else:
+        devices, _ = list_adb_devices_detailed()  # read-only: no reconnect
+        problem = last_device_problem()
+        if problem is None:
+            online = [d for d in devices if d.get("state") == "device"]
+            kinds: Dict[str, int] = {}
+            for d in online:
+                kinds[d.get("transport", "?")] = kinds.get(d.get("transport", "?"), 0) + 1
+            add("device", "pass", f"{len(online)} device(s) ready ({', '.join(f'{k} x{v}' for k, v in kinds.items())})")
+        else:
+            add("device", "warn" if problem["code"] == "no_device_found" else "fail",
+                f"{problem['code']}: {problem['message']}", problem["hint"])
+
+    port = int(cfg.get("agent_mcp_port") or DEFAULT_MCP_PORT)
+    if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+        add("agent_api", "skip", "not checked in offline self-test mode")
+    elif _port_listening(port):
+        add("agent_api", "pass", f"something is listening on 127.0.0.1:{port} (normally Pixel.app / PixelWin); stdio mode proxies to it")
+    else:
+        add("agent_api", "info", f"nothing listening on 127.0.0.1:{port}; stdio mode runs standalone")
+
+    beam = probe_beam_audio()
+    add("beam", "pass" if beam.get("reachable") else "info",
+        "Beam audio bridge reachable on 127.0.0.1:18420" if beam.get("reachable") else "Beam audio bridge not reachable on 127.0.0.1:18420 (optional)")
+
+    failures = sum(1 for c in checks if c["status"] == "fail")
+    warnings = sum(1 for c in checks if c["status"] == "warn")
+    return {
+        "ok": failures == 0,
+        "version": SERVER_VERSION,
+        "platform": sys.platform,
+        "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "failures": failures,
+        "warnings": warnings,
+        "adb": {"found": bool(adb_path), "path": redact_home(adb_path), "version": format_version(adb_ver), "minimum": format_version(MIN_ADB_VERSION)},
+        "scrcpy": {"found": bool(sc_path), "path": redact_home(sc_path), "version": format_version(sc_ver),
+                   "minimum": f"{MIN_SCRCPY_VERSION[0]}.{MIN_SCRCPY_VERSION[1]}"},
+        "checks": checks,
+    }
+
+
+def format_doctor_text(report: Dict[str, Any]) -> str:
+    lines = [f"pixel_mcp.py doctor (v{report['version']})"]
+    for c in report["checks"]:
+        lines.append(f"  {c['status'].upper():<5} {c['id']:<14} {c['summary']}")
+        if c.get("hint"):
+            lines.append(f"  {'':<5} {'':<14} fix: {c['hint']}")
+    if report["ok"]:
+        lines.append(f"Result: no problems found ({report['warnings']} warning(s)).")
+    else:
+        lines.append(f"Result: {report['failures']} problem(s), {report['warnings']} warning(s).")
+    lines.append("This report contains no serials, IP addresses or tokens; home paths are shown as ~.")
+    return "\n".join(lines)
 
 
 def run_cmd(args: List[str], timeout: float = 8.0, stdin_text: Optional[str] = None) -> Tuple[int, str, str]:
@@ -890,19 +1271,19 @@ def run_adb(args: List[str], timeout: float = 7.0) -> Tuple[int, str, str]:
 
 
 def list_adb_devices_detailed() -> Tuple[List[Dict[str, str]], List[str]]:
-    rc, out, _ = run_adb(["devices", "-l"], timeout=4.0)
+    global _LAST_ADB_DEVICES
+    rc, out, err = run_adb(["devices", "-l"], timeout=4.0)
+    _LAST_ADB_DEVICES = (rc, out, err)
     devices: List[Dict[str, str]] = []
     stale_offline: List[str] = []
     if rc != 0:
         return devices, stale_offline
-    for line in out.splitlines()[1:]:
-        line = line.strip()
-        if not line:
+    for line in out.splitlines():
+        entry = parse_adb_device_line(line)
+        if not entry:
             continue
         parts = line.split()
-        if len(parts) < 2:
-            continue
-        serial, state = parts[0], parts[1]
+        serial, state = entry
         meta: Dict[str, str] = {}
         for token in parts[2:]:
             if ":" in token:
@@ -1286,6 +1667,7 @@ def build_status_snapshot(refresh: bool = True, include_notifications: bool = Fa
             "agent_allow_connection_changes": bool(cfg.get("agent_allow_connection_changes", True)),
             "agent_tool_profile": tool_profile(cfg),
         },
+        "preflight": build_preflight_snapshot(bool(telemetry["connected"])),
     }
     if include_notifications:
         payload["notifications"] = notifications
@@ -1329,10 +1711,11 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "pixel_status",
         "Get Live Pixel Device & Session Status",
-        "Read unified Android/Pixel ADB connection state, battery %, charging, thermal °C, screen/lock state, foreground app, IP/Tailscale IP, active scrcpy/Flex/Webcam/audio sessions, and safety guardrails.",
+        "Read unified Android/Pixel ADB connection state, battery %, charging, thermal °C, screen/lock state, foreground app, IP/Tailscale IP, active scrcpy/Flex/Webcam/audio sessions, safety guardrails, and a preflight block (adb/scrcpy versions, why no device is usable and the fix). diagnostics=true adds the full doctor report.",
         {
             "refresh": {"type": "boolean", "description": "Trigger fresh ADB/discovery probe (default true)."},
             "include_notifications": {"type": "boolean", "description": "Include active notification items in the response (default false)."},
+            "diagnostics": {"type": "boolean", "description": "Add the read-only doctor report: adb/scrcpy paths and versions, adb device states, config, tray, agent API port and updater, each with pass/warn/fail and a fix (default false)."},
         },
         read_only=True,
         idempotent=True,
@@ -1567,9 +1950,18 @@ def _stop_standalone_scrcpy() -> Tuple[bool, str]:
 def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE
     _stop_standalone_scrcpy()
+    # A missing or too-old scrcpy fails every mode with only an early exit, so check it first.
+    tv = tool_versions()
+    blocker = scrcpy_launch_blocker(bool(tv["scrcpy"]["path"]), tv["scrcpy"]["version"])
+    if blocker:
+        return False, {"ok": False, "error": "scrcpy_unavailable", "detail": blocker}
     serial = resolve_or_reconnect_adb(allow_discovery=True)
     if not serial:
-        return False, {"ok": False, "error": "device_offline", "hint": "Connect USB or run pixel_adb_connection(action='reconnect')."}
+        problem = last_device_problem()
+        res: Dict[str, Any] = {"ok": False, "error": "device_offline", "hint": "Connect USB or run pixel_adb_connection(action='reconnect')."}
+        if problem:
+            res.update({"problem": problem["code"], "detail": problem["message"], "hint": problem["hint"]})
+        return False, res
 
     cfg = load_config()
     codec = str(args.get("codec") or cfg.get("default_scrcpy_codec") or ("av1" if os.name == "nt" else "h264")).lower()
@@ -1872,7 +2264,10 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
     if name == "pixel_status":
         refresh = bool(args.get("refresh", True))
         inc_notif = bool(args.get("include_notifications", False))
-        return True, build_status_snapshot(refresh=refresh, include_notifications=inc_notif)
+        snapshot = build_status_snapshot(refresh=refresh, include_notifications=inc_notif)
+        if bool(args.get("diagnostics", False)):
+            snapshot["diagnostics"] = run_doctor()
+        return True, snapshot
 
     if name == "pixel_sessions":
         action = str(args.get("action") or "status").lower()
@@ -1901,10 +2296,19 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             devs, stale = list_adb_devices_detailed()
             return True, {"ok": True, "devices": devs, "stale_offline": stale, "preferred": pick_preferred_serial(devs, cfg)}
         if action == "reconnect":
+            _BINARY_CACHE.pop("adb", None)  # pick up an adb installed since the last look
             serial = resolve_or_reconnect_adb(allow_discovery=True)
             if serial:
                 return True, {"ok": True, "connected": True, "serial": serial, "transport": classify_transport(serial, cfg)}
-            return False, {"ok": False, "connected": False, "error": "no_device_found"}
+            problem = last_device_problem() or diagnose_adb_devices(True, 0, "List of devices attached", "")
+            return False, {
+                "ok": False,
+                "connected": False,
+                "error": "no_device_found",
+                "problem": problem["code"],
+                "detail": problem["message"],
+                "hint": problem["hint"],
+            }
         if action == "connect_wireless":
             host = str(args.get("host") or cfg.get("lan_ip") or cfg.get("tailscale_ip") or "").strip()
             port = int(args.get("port") or cfg.get("adb_port") or 5555)
@@ -2358,9 +2762,9 @@ def get_prompt(name: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]
         return {"description": "Launch scrcpy Flex Display workspace on Android/Pixel", "messages": [{"role": "user", "content": {"type": "text", "text": msg}}]}
     if name == "diagnose-adb-and-scrcpy":
         msg = (
-            "1. Call pixel_adb_connection(action='list_devices') and read pixel://config.\n"
-            "2. If no online device appears, call pixel_adb_connection(action='reconnect') to probe USB, LAN mDNS, and Tailscale.\n"
-            "3. Call pixel_status(refresh=true) to inspect battery, transport, and active sessions, then summarize any actionable fix."
+            "1. Call pixel_status(refresh=true, diagnostics=true) and read its preflight block and diagnostics checks (adb/scrcpy presence and versions, adb device states, config, tray, agent API, updater).\n"
+            "2. If no device is usable and the checks do not name a cause only the user can fix (adb missing, USB debugging not authorized, USB permissions), call pixel_adb_connection(action='reconnect') to probe USB, LAN mDNS, and Tailscale.\n"
+            "3. Summarize every fail and warn check with its fix, most important first. The user runs install commands and accepts prompts on the phone; do not try to work around them."
         )
         return {"description": "Diagnose ADB USB/wireless connectivity and scrcpy configuration", "messages": [{"role": "user", "content": {"type": "text", "text": msg}}]}
     if name == "capture-and-triage-phone":
@@ -3005,6 +3409,69 @@ def run_self_test() -> int:
                 pg = handle_jsonrpc({"jsonrpc": "2.0", "id": 50, "method": "prompts/get", "params": {"name": p["name"], "arguments": {}}})
                 assert pg and "messages" in pg["result"]
 
+            # 1b. Dependency preflight: versions, `adb devices` states, binary overrides, doctor
+            assert parse_scrcpy_version("scrcpy 5.0.1 <https://github.com/Genymobile/scrcpy>\n\nDependencies") == (5, 0, 1)
+            assert parse_scrcpy_version("scrcpy 3.1 <https://github.com/Genymobile/scrcpy>") == (3, 1, 0)
+            assert parse_scrcpy_version("not scrcpy") is None
+            assert parse_adb_version("Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\nInstalled as /x/adb") == (35, 0, 2)
+            assert parse_adb_version("Android Debug Bridge version 1.0.39") is None
+            assert scrcpy_launch_blocker(False, None) and "scrcpy" in scrcpy_launch_blocker(False, None)
+            assert "5.0" in (scrcpy_launch_blocker(True, (3, 1, 0)) or "")
+            assert scrcpy_launch_blocker(True, (5, 0, 0)) is None and scrcpy_launch_blocker(True, None) is None
+            hdr = "List of devices attached\n"
+            fixtures = {
+                "SERIAL0001\tunauthorized usb:1-1 transport_id:3": "device_unauthorized",
+                "SERIAL0001\tno permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html]": "device_no_permissions",
+                "192.168.1.20:5555\toffline": "device_offline",
+                "SERIAL0001\trecovery": "device_wrong_mode",
+                "": "no_device_found",
+            }
+            for line, code in fixtures.items():
+                got = diagnose_adb_devices(True, 0, hdr + line + "\n", "")
+                assert got and got["code"] == code and got["hint"], (line, got)
+            assert diagnose_adb_devices(True, 0, hdr + "SERIAL0001\tunauthorized\nSERIAL0002\tdevice product:x model:Pixel\n", "") is None
+            assert diagnose_adb_devices(False, -1, "", "")["code"] == "adb_not_found"
+            assert diagnose_adb_devices(True, -2, "", "")["code"] == "adb_failed"
+            assert "cannot connect" in diagnose_adb_devices(True, 1, "", "error: cannot connect to daemon\n")["message"]
+            assert parse_adb_device_line("SERIAL0001\tno permissions (udev); see [x]") == ("SERIAL0001", "no permissions")
+            assert parse_adb_device_line("* daemon started successfully") is None
+            fake_bin_dir = Path(td) / "fake-bin"
+            fake_bin_dir.mkdir()
+            fake_adb = fake_bin_dir / _exe_name("adb")
+            fake_adb.write_text("", encoding="utf-8")
+            fake_adb.chmod(0o755)
+            prev_adb_env = os.environ.get("ADB")
+            try:
+                os.environ["ADB"] = str(fake_adb)
+                _BINARY_CACHE.clear()
+                assert find_binary("adb") == os.path.abspath(str(fake_adb)), find_binary("adb")
+                os.environ["ADB"] = "relative/" + _exe_name("adb")
+                _BINARY_CACHE.clear()
+                assert find_binary("adb") != "relative/" + _exe_name("adb")
+                assert "ignored" in (binary_override_problem("adb", {}) or "")
+                os.environ.pop("ADB", None)
+                assert binary_override_problem("adb", {"adb_path": str(fake_adb) + ".cmd"})
+                assert binary_override_problem("adb", {"adb_path": str(fake_adb)}) is None
+            finally:
+                if prev_adb_env is None:
+                    os.environ.pop("ADB", None)
+                else:
+                    os.environ["ADB"] = prev_adb_env
+                _BINARY_CACHE.clear()
+                _TOOL_VERSION_CACHE.clear()
+            bin_locked = call_tool("pixel_config", {"action": "set", "updates": {"adb_path": str(fake_adb), "scrcpy_path": "/tmp/scrcpy"}})
+            assert sorted(bin_locked["rejected"]) == ["adb_path", "scrcpy_path"] and "user-only" in bin_locked["hint"], bin_locked
+            st_diag = call_tool("pixel_status", {"refresh": False, "diagnostics": True})
+            for key in ("adb_found", "adb_version", "scrcpy_found", "scrcpy_version", "min_scrcpy_version", "device_problem", "hint"):
+                assert key in st_diag["preflight"], key
+            assert {c["id"] for c in st_diag["diagnostics"]["checks"]} >= {"config", "adb", "scrcpy", "device", "agent_api", "beam"}
+            assert all(c["status"] in ("pass", "warn", "fail", "info", "skip") for c in st_diag["diagnostics"]["checks"])
+            assert "super-secret-test-token" not in json.dumps(st_diag["diagnostics"])
+            assert "Result:" in format_doctor_text(st_diag["diagnostics"])
+            assert "diagnostics" not in call_tool("pixel_status", {"refresh": False})
+            diag_prompt = handle_jsonrpc({"jsonrpc": "2.0", "id": 51, "method": "prompts/get", "params": {"name": "diagnose-adb-and-scrcpy", "arguments": {}}})
+            assert "diagnostics=true" in diag_prompt["result"]["messages"][0]["content"]["text"]
+
             # 2. Guardrails are user-only: pixel_config cannot change the settings that constrain the caller
             def edit_cfg(**changes: Any) -> None:
                 doc = json.loads(tmp_cfg.read_text(encoding="utf-8"))
@@ -3648,6 +4115,7 @@ def run_self_test() -> int:
             print("[PASS] tools/list (12 tools with annotations & inputSchemas)")
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
             print("[PASS] prompts/list & prompts/get (3 prompts)")
+            print("[PASS] preflight: scrcpy/adb version parsing and minimums, adb device states with fixes, user-only binary overrides, doctor report")
             print("[PASS] guardrails: agent_allow_input=false, /sdcard/ path validation, Origin: 403, kill switch 503")
             print("[PASS] guardrails are user-only: pixel_config rejects agent_*, token, redaction and mesh keys; writable keys are type-checked")
             print("[PASS] kill switch, camera, connection and input gates enforced in the tool executor (stdio fallback included)")
@@ -3679,11 +4147,17 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=int(os.environ.get("PIXEL_MCP_PORT") or DEFAULT_MCP_PORT), help="HTTP port (default 18434)")
     parser.add_argument("--print-config", choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"])
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test without mutating user config or touching real device")
+    parser.add_argument("--doctor", action="store_true", help="Check adb/scrcpy (paths, versions), the phone, config and the desktop app port, with fixes")
+    parser.add_argument("--json", action="store_true", help="With --doctor: print the report as JSON")
     args = parser.parse_args()
 
     if args.print_config:
         print_client_config(args.print_config)
         return
+    if args.doctor:
+        report = run_doctor()
+        print(json.dumps(report, indent=2) if args.json else format_doctor_text(report))
+        sys.exit(0 if report["ok"] else 1)
     if args.self_test:
         sys.exit(run_self_test())
     if args.http:

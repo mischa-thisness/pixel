@@ -4,9 +4,11 @@ Contributions, bug fixes, and platform improvements are welcome!
 
 ## Development Prerequisites
 
-- **Windows 11:** [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), Android Platform-Tools (`adb`), `scrcpy`, Python 3.9+.
-- **macOS 14+:** Xcode Command Line Tools (`swiftc`), `adb`, `scrcpy`, Python 3.9+.
-- **Linux / Headless MCP:** Python 3.9+ (stdlib only — zero pip packages required), `adb`, optional `scrcpy`.
+- **Windows 11:** [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), Android Platform-Tools 31+ (`adb`), `scrcpy` 5.0+, Python 3.9+.
+- **macOS 14+:** Xcode Command Line Tools (`swiftc`), Android Platform-Tools 31+ (`adb`), `scrcpy` 5.0+, Python 3.9+.
+- **Linux / Headless MCP:** Python 3.9+ (stdlib only — zero pip packages required), Android Platform-Tools 31+ (`adb`), optional `scrcpy` 5.0+.
+
+The minimums live in `PixelPreflight.cs`, `PixelPreflight.swift` and `MIN_SCRCPY_VERSION` / `MIN_ADB_VERSION` in `mcp/pixel_mcp.py`; keep them identical, and raise them in the same change that starts passing a newer scrcpy or adb flag. `pixel doctor`, `PixelWin.exe doctor` and `python3 mcp/pixel_mcp.py --doctor` check your local setup.
 
 ## Verification Checklist Before Opening a PR
 

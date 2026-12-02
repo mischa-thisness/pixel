@@ -410,11 +410,16 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
             var telemetry = telemetryTask.Result;
             var beam = beamTask.Result;
             var desk = deskTask.Result;
+            // Missing adb, an unaccepted USB debugging prompt or USB permissions need the user; say so
+            // instead of only showing "Offline". An absent phone alone does not raise a banner here.
+            var problem = !telemetry.Connected && allowDiscovery ? _engine.LastDeviceProblem : null;
             await _dispatcher.InvokeAsync(() =>
             {
                 ApplyBeamAudio(beam, notifyTray: false);
                 ApplyDeskPresence(desk);
                 ApplyTelemetry(telemetry);
+                if (PixelPreflight.IsActionable(problem) && string.IsNullOrEmpty(BannerText))
+                    BannerText = problem!.Describe();
             });
         }
         catch (Exception ex)
@@ -534,16 +539,75 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         BusyMessage = "Scanning USB, LAN mDNS & Tailscale…";
         try
         {
+            _engine.RefreshBinaryPaths();
             string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true);
             BannerText = serial != null
                 ? $"Connected: {serial} ({_engine.ClassifyTransport(serial)})"
-                : "Pixel not found on USB, LAN mDNS, or Tailscale.";
+                : _engine.DescribeNoDevice();
         }
         finally
         {
             BusyMessage = "";
         }
         await RefreshAsync(allowDiscovery: false);
+    }
+
+    /// <summary>
+    /// Launch preflight: a missing adb, or a missing / too-old scrcpy, gets a banner with the install
+    /// command instead of every mode failing later with "Pixel not found" / "Mirror exited immediately".
+    /// </summary>
+    public async Task RunStartupPreflightAsync()
+    {
+        try
+        {
+            var v = await _engine.GetToolVersionsAsync();
+            string? msg = v.AdbPath.Length == 0
+                ? PixelPreflight.AdbNotFound().Describe()
+                : PixelPreflight.ScrcpyLaunchBlocker(v.ScrcpyPath.Length > 0, v.ScrcpyVersion);
+            PixelEngine.Log($"[preflight] adb={PixelPreflight.FormatVersion(v.AdbVersion)} scrcpy={PixelPreflight.FormatVersion(v.ScrcpyVersion)}" +
+                            (msg != null ? $" problem: {msg}" : ""));
+            if (msg != null)
+                await _dispatcher.InvokeAsync(() => { if (string.IsNullOrEmpty(BannerText)) BannerText = msg; });
+        }
+        catch (Exception ex)
+        {
+            PixelEngine.Log($"[preflight] error: {ex.Message}");
+        }
+    }
+
+    /// <summary>Runs the doctor checks and copies the report (no serials, IPs or tokens) to the clipboard.</summary>
+    public async Task CopyDiagnosticsAsync(DoctorContext ctx)
+    {
+        BusyMessage = "Running diagnostics…";
+        try
+        {
+            var report = await Task.Run(() => PixelDoctor.RunAsync(_engine, ctx));
+            string text = report.ToText();
+            await _dispatcher.InvokeAsync(() =>
+            {
+                try
+                {
+                    System.Windows.Clipboard.SetText(text);
+                    BannerText = report.Ok
+                        ? $"Diagnostics copied to the clipboard: no problems ({report.Warnings} warning(s))."
+                        : $"Diagnostics copied to the clipboard: {report.Failures} problem(s), {report.Warnings} warning(s).";
+                }
+                catch (Exception ex)
+                {
+                    PixelEngine.Log($"[doctor] clipboard error: {ex.Message}");
+                    BannerText = "Diagnostics ran, but the clipboard is busy. Run 'PixelWin.exe doctor' in a terminal instead.";
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            PixelEngine.Log($"[doctor] error: {ex.Message}");
+            BannerText = $"Diagnostics failed: {ex.Message}";
+        }
+        finally
+        {
+            BusyMessage = "";
+        }
     }
 
     public async Task ToggleOrStartMirrorAsync(MirrorMode mode)
@@ -765,6 +829,7 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
                 var t = tTask.Result;
                 var b = bTask.Result;
                 var (autoUpd, upd) = updTask.Result;
+                var tools = await _engine.GetToolVersionsAsync();
                 await _dispatcher.InvokeAsync(() =>
                 {
                     ApplyBeamAudio(b, notifyTray: false);
@@ -772,7 +837,8 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
                     ApplyTelemetry(t);
                 });
                 return PixelIpcServer.FormatStatus(t, _activeMirrorMode, trayRunning: true, json: json,
-                    beam: b, desk: d, prefs: _engine.Prefs, autoUpdateEnabled: autoUpd, updater: upd);
+                    beam: b, desk: d, prefs: _engine.Prefs, autoUpdateEnabled: autoUpd, updater: upd,
+                    tools: tools, deviceProblem: _engine.LastDeviceProblem);
             }
 
             case "notifications":
@@ -784,9 +850,11 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
 
             case "reconnect":
             {
+                _engine.RefreshBinaryPaths();
                 string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true);
+                string noDevice = _engine.DescribeNoDevice();
                 await RefreshAsync(allowDiscovery: false);
-                return serial != null ? $"Connected: {serial} ({_engine.ClassifyTransport(serial)})" : "ERROR: Pixel not found.";
+                return serial != null ? $"Connected: {serial} ({_engine.ClassifyTransport(serial)})" : $"ERROR: {noDevice}";
             }
 
             case "beam-audio":

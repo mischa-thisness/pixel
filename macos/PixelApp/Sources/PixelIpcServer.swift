@@ -10,10 +10,10 @@ final class PixelIpcServer {
 
     private static let cliCommands: Set<String> = [
         "toggle", "status", "mirror", "flex", "webcam", "stop", "reconnect", "notifications",
-        "beam-audio", "warp", "wake", "sleep", "lock", "desk-presence", "update", "mcp", "mcp-config", "help",
+        "beam-audio", "warp", "wake", "sleep", "lock", "desk-presence", "update", "doctor", "mcp", "mcp-config", "help",
         "--toggle", "--status", "--mirror", "--flex", "--webcam", "--stop", "--reconnect",
         "--notifications", "--beam-audio", "--warp", "--wake", "--sleep", "--lock",
-        "--desk-presence", "--update", "--mcp", "--mcp-config", "--help", "-h"
+        "--desk-presence", "--update", "--doctor", "--mcp", "--mcp-config", "--help", "-h"
     ]
 
     private let handler: (String) -> String
@@ -173,6 +173,15 @@ final class PixelIpcServer {
             writeStdout(PixelAgentServer.formatMcpClientConfig(client) + "\n")
             return 0
         }
+        if primary == "doctor" {
+            // Always runs in this process: it checks whether Pixel.app is reachable, so it must not depend on it.
+            let doctorJson = args.contains { $0.lowercased() == "--json" }
+            let model = PixelModel(startBackgroundProbes: false)
+            defer { model.shutdown() }
+            let report = PixelDoctor.run(model: model)
+            writeStdout((doctorJson ? report.toJSON() : report.toText()) + "\n")
+            return report.ok ? 0 : 1
+        }
 
         var normalizedArgs = args
         if let first = normalizedArgs.first, first.hasPrefix("--") {
@@ -192,6 +201,23 @@ final class PixelIpcServer {
         }
 
         return runStandaloneCli(args)
+    }
+
+    /// True when the menu bar app's socket accepts a connection. Connecting and closing without a
+    /// command is a no-op for the app (it ignores empty requests).
+    static func isAppReachable() -> Bool {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        guard var addr = makeUnixAddress(socketPath) else { return false }
+        let connRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return connRc == 0
     }
 
     private static func tryCallSocket(_ cmdLine: String) -> String? {
@@ -252,7 +278,9 @@ final class PixelIpcServer {
                 videoCodec: model.selectedCodec,
                 mirrorIncludesAudio: model.mirrorIncludesAudio,
                 autoUpdateEnabled: autoUpd,
-                updater: upd
+                updater: upd,
+                tools: model.toolVersionsSync(),
+                deviceProblem: model.lastDeviceProblem()
             ) + "\n")
             return t.connected ? 0 : 1
 
@@ -263,7 +291,7 @@ final class PixelIpcServer {
                 writeStdout("Connected: \(serial) (\(transport))\n")
                 return 0
             } else {
-                writeStdout("Pixel not found on USB, LAN mDNS, or Tailscale.\n")
+                writeStdout(model.describeNoDevice() + "\n")
                 return 1
             }
 
@@ -356,10 +384,15 @@ final class PixelIpcServer {
         videoCodec: String,
         mirrorIncludesAudio: Bool,
         autoUpdateEnabled: Bool = false,
-        updater: UpdaterSnapshot = UpdaterSnapshot()
+        updater: UpdaterSnapshot = UpdaterSnapshot(),
+        tools: ToolVersions? = nil,
+        deviceProblem: DeviceProblem? = nil
     ) -> String {
         if json {
             let activeMirrorVal: Any = activeMirror?.rawValue ?? NSNull()
+            let adbVersion = PixelPreflight.formatVersion(tools?.adbVersion)
+            let scrcpyVersion = PixelPreflight.formatVersion(tools?.scrcpyVersion)
+            let problemCode = t.connected ? "" : (deviceProblem?.code ?? "")
             let payload: [String: Any] = [
                 "tray_running": trayRunning,
                 "connected": t.connected,
@@ -385,7 +418,10 @@ final class PixelIpcServer {
                 "notification_count": t.notifications.count,
                 "auto_update_enabled": autoUpdateEnabled,
                 "updater_status": updater.status,
-                "pending_restart": updater.pendingRestart
+                "pending_restart": updater.pendingRestart,
+                "adb_version": adbVersion,
+                "scrcpy_version": scrcpyVersion,
+                "device_problem": problemCode
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
                let str = String(data: data, encoding: .utf8) {
@@ -408,7 +444,8 @@ final class PixelIpcServer {
             let trayStr = trayRunning ? "running" : "standalone"
             let mirStr = activeMirror?.label ?? "none"
             let audStr = beam.streaming ? "on" : "off"
-            return "Pixel 10 Pro XL: OFFLINE (tray=\(trayStr), mirror=\(mirStr), beam_audio=\(audStr), auto_update=\(updLabel))"
+            let problemLines = deviceProblem.map { "\n  \($0.describe)\n  Run 'pixel doctor' for a full check." } ?? ""
+            return "Pixel 10 Pro XL: OFFLINE (tray=\(trayStr), mirror=\(mirStr), beam_audio=\(audStr), auto_update=\(updLabel))" + problemLines
         }
 
         let bat = t.batteryLevel >= 0 ? "\(t.batteryLevel)%" : "--"
@@ -525,6 +562,7 @@ final class PixelIpcServer {
       pixel wake | sleep | lock                       Control Pixel screen power / lock state
       pixel desk-presence [pause|resume|toggle]       Control DeskPresence BLE proximity daemon
       pixel update [--check]                          Check for and apply GitHub auto-updates
+      pixel doctor [--json]                           Check adb/scrcpy (paths, versions), the phone, config, app, agent API and updater
       pixel mcp                                       Run native stdio MCP server (proxies :18434 + standalone fallback)
       pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
                                                       Print ready-to-paste MCP client JSON snippet

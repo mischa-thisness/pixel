@@ -634,6 +634,7 @@ public sealed class PixelAgentServer : IDisposable
                 agent_tool_profile = ToolProfile(cfg)
             }
         };
+        dict["preflight"] = await BuildPreflightSnapshotAsync(t.Connected, ct).ConfigureAwait(false);
         if (includeNotifications)
         {
             // Agents get their own probe: the tray telemetry follows the desktop redaction setting.
@@ -643,6 +644,31 @@ public sealed class PixelAgentServer : IDisposable
         }
         return dict;
     }
+
+    /// <summary>
+    /// adb / scrcpy versions and, when no device is usable, why and what to do (same keys in
+    /// pixel_mcp.py and PixelAgentServer.swift).
+    /// </summary>
+    private async Task<Dictionary<string, object?>> BuildPreflightSnapshotAsync(bool connected, CancellationToken ct)
+    {
+        var v = await _engine.GetToolVersionsAsync(ct: ct).ConfigureAwait(false);
+        var problem = connected ? null : _engine.LastDeviceProblem;
+        return new Dictionary<string, object?>
+        {
+            ["adb_found"] = v.AdbPath.Length > 0,
+            ["adb_version"] = PixelPreflight.FormatVersion(v.AdbVersion),
+            ["scrcpy_found"] = v.ScrcpyPath.Length > 0,
+            ["scrcpy_version"] = PixelPreflight.FormatVersion(v.ScrcpyVersion),
+            ["min_scrcpy_version"] = PixelPreflight.MinScrcpyVersion,
+            ["scrcpy_problem"] = PixelPreflight.ScrcpyLaunchBlocker(v.ScrcpyPath.Length > 0, v.ScrcpyVersion),
+            ["device_problem"] = problem?.Code,
+            ["device_problem_detail"] = problem?.Message,
+            ["hint"] = problem?.Hint
+        };
+    }
+
+    private DoctorContext? SelfDoctorContext() =>
+        _vm != null ? new DoctorContext(TrayRunning: true, ApiListening: IsListening, ApiPort: Port, ApiError: StartError, HotkeyRegistered: null) : null;
 
     internal static string MaskNotificationCodes(string text) =>
         NotificationCodeRegex.Replace(text ?? "", NotificationCodeMask);
@@ -884,7 +910,10 @@ public sealed class PixelAgentServer : IDisposable
             {
                 bool refresh = GetBool(args, "refresh", true);
                 bool incNotif = GetBool(args, "include_notifications", false);
-                return (true, await BuildStatusSnapshotAsync(refresh, incNotif).ConfigureAwait(false));
+                var snapshot = (Dictionary<string, object?>)await BuildStatusSnapshotAsync(refresh, incNotif).ConfigureAwait(false);
+                if (GetBool(args, "diagnostics", false))
+                    snapshot["diagnostics"] = (await PixelDoctor.RunAsync(_engine, SelfDoctorContext()).ConfigureAwait(false)).ToDictionary();
+                return (true, snapshot);
             }
 
             case "pixel_sessions":
@@ -954,10 +983,20 @@ public sealed class PixelAgentServer : IDisposable
                 }
                 if (action == "reconnect")
                 {
+                    _engine.RefreshBinaryPaths();
                     string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
+                    var problem = _engine.LastDeviceProblem;
                     return serial != null
                         ? (true, new { ok = true, connected = true, serial, transport = _engine.ClassifyTransport(serial) })
-                        : (false, new { ok = false, connected = false, error = "no_device_found" });
+                        : (false, new
+                        {
+                            ok = false,
+                            connected = false,
+                            error = "no_device_found",
+                            problem = problem?.Code ?? "no_device_found",
+                            detail = problem?.Message ?? "Pixel not found on USB, LAN mDNS, or Tailscale.",
+                            hint = problem?.Hint ?? ""
+                        });
                 }
                 if (action == "connect_wireless")
                 {
@@ -1751,11 +1790,12 @@ public sealed class PixelAgentServer : IDisposable
         }
 
         Add("pixel_status", "Get Live Pixel Device & Session Status",
-            "Read unified Android/Pixel ADB state, battery, charging, thermal, screen/lock, foreground app, IP/Tailscale IP, sessions, and guardrails.",
+            "Read unified Android/Pixel ADB state, battery, charging, thermal, screen/lock, foreground app, IP/Tailscale IP, sessions, guardrails, and a preflight block (adb/scrcpy versions, why no device is usable and the fix). diagnostics=true adds the full doctor report.",
             new JsonObject
             {
                 ["refresh"] = new JsonObject { ["type"] = "boolean" },
-                ["include_notifications"] = new JsonObject { ["type"] = "boolean" }
+                ["include_notifications"] = new JsonObject { ["type"] = "boolean" },
+                ["diagnostics"] = new JsonObject { ["type"] = "boolean", ["description"] = "Add the read-only doctor report: adb/scrcpy paths and versions, adb device states, config, tray, agent API port and updater, each with pass/warn/fail and a fix (default false)." }
             }, ro: true, idem: true);
 
         Add("pixel_sessions", "Manage Mirror, Flex Display, Webcam & Audio Bridge Sessions",
@@ -1923,9 +1963,9 @@ public sealed class PixelAgentServer : IDisposable
                 $"2. Start Flex Display via pixel_sessions(action='start', session='flex_display', codec='{GetString(args, "codec") ?? "av1"}', resolution='{GetString(args, "resolution") ?? "1280x960/240"}').\n" +
                 $"3. Optional audio: pixel_sessions(action='start', session='audio_bridge').",
             "diagnose-adb-and-scrcpy" =>
-                "1. Call pixel_adb_connection(action='list_devices') and read pixel://config.\n" +
-                "2. Call pixel_adb_connection(action='reconnect') if offline.\n" +
-                "3. Call pixel_status(refresh=true) and summarize concrete remediation steps.",
+                "1. Call pixel_status(refresh=true, diagnostics=true) and read its preflight block and diagnostics checks (adb/scrcpy presence and versions, adb device states, config, tray, agent API, updater).\n" +
+                "2. If no device is usable and the checks do not name a cause only the user can fix (adb missing, USB debugging not authorized, USB permissions), call pixel_adb_connection(action='reconnect') to probe USB, LAN mDNS, and Tailscale.\n" +
+                "3. Summarize every fail and warn check with its fix, most important first. The user runs install commands and accepts prompts on the phone; do not try to work around them.",
             "capture-and-triage-phone" =>
                 "1. Call pixel_status(refresh=true, include_notifications=true) and pixel_apps(action='foreground').\n" +
                 "2. Optionally capture pixel_capture(mode='screenshot') or pixel_capture(mode='ui_xml').\n" +

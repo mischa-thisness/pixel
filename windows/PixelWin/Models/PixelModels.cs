@@ -145,6 +145,14 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("default_scrcpy_codec")]
     public string DefaultScrcpyCodec { get; set; } = "av1";
 
+    /// <summary>User-only: absolute path of adb.exe when it is not found automatically (the ADB environment variable wins).</summary>
+    [JsonPropertyName("adb_path")]
+    public string AdbPath { get; set; } = "";
+
+    /// <summary>User-only: absolute path of scrcpy.exe when it is not found automatically (the SCRCPY environment variable wins).</summary>
+    [JsonPropertyName("scrcpy_path")]
+    public string ScrcpyPath { get; set; } = "";
+
     /// <summary>User-only: show unredacted notification text in the tray UI and CLI. Off by default.</summary>
     [JsonPropertyName("unredacted_notifications")]
     public bool UnredactedNotifications { get; set; } = false;

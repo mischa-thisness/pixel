@@ -12,7 +12,7 @@ namespace PixelWin.Services;
 /// <summary>
 /// ACL-secured local Named Pipe control server (\\.\pipe\PixelWin_IPC_v1) + CLI runner.
 /// Supports: --tray, toggle, status [--json], mirror [off|on|flex|cam] [--codec ...], flex, webcam,
-/// stop, reconnect, notifications [--json], beam-audio, warp, wake, sleep, lock, desk-presence, update, help.
+/// stop, reconnect, notifications [--json], beam-audio, warp, wake, sleep, lock, desk-presence, update, doctor [--json], help.
 /// </summary>
 public sealed class PixelIpcServer : IDisposable
 {
@@ -22,10 +22,10 @@ public sealed class PixelIpcServer : IDisposable
     private static readonly HashSet<string> CliCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         "toggle", "status", "mirror", "flex", "webcam", "stop", "reconnect", "notifications",
-        "beam-audio", "warp", "wake", "sleep", "lock", "desk-presence", "update", "mcp", "mcp-config", "help",
+        "beam-audio", "warp", "wake", "sleep", "lock", "desk-presence", "update", "doctor", "mcp", "mcp-config", "help",
         "--toggle", "--status", "--mirror", "--flex", "--webcam", "--stop", "--reconnect",
         "--notifications", "--beam-audio", "--warp", "--wake", "--sleep", "--lock",
-        "--desk-presence", "--update", "--mcp", "--mcp-config", "--help", "-h"
+        "--desk-presence", "--update", "--doctor", "--mcp", "--mcp-config", "--help", "-h"
     };
 
     private readonly Func<string, Task<string>> _handler;
@@ -151,6 +151,13 @@ public sealed class PixelIpcServer : IDisposable
             WriteStdout(PixelAgentServer.FormatMcpClientConfig(client) + "\n");
             return 0;
         }
+        if (primary == "doctor")
+        {
+            // Always runs in this process (it checks whether the tray is reachable, so it must not
+            // depend on it), off the dispatcher thread for the same reason as --mcp.
+            bool doctorJson = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
+            return Task.Run(() => RunDoctorCliAsync(doctorJson)).GetAwaiter().GetResult();
+        }
 
         string cmdLine = string.Join(" ", args.Select((a, idx) =>
             idx == 0 && a.StartsWith("--", StringComparison.Ordinal) ? a[2..] : a));
@@ -204,6 +211,14 @@ public sealed class PixelIpcServer : IDisposable
         }
     }
 
+    private static async Task<int> RunDoctorCliAsync(bool json)
+    {
+        using var engine = new PixelEngine();
+        var report = await PixelDoctor.RunAsync(engine);
+        WriteStdout((json ? report.ToJson() : report.ToText()) + "\n");
+        return report.Ok ? 0 : 1;
+    }
+
     private static async Task<int> RunStandaloneCliAsync(string[] args)
     {
         bool json = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
@@ -220,9 +235,11 @@ public sealed class PixelIpcServer : IDisposable
                 bool autoUpd = engine.GetAutoUpdateEnabled();
                 var upd = engine.ProbeUpdaterState();
                 await Task.WhenAll(tTask, bTask);
+                var tools = await engine.GetToolVersionsAsync();
                 WriteStdout(FormatStatus(tTask.Result, activeMirror: null, trayRunning: false, json: json,
                     beam: bTask.Result, desk: d, prefs: engine.Prefs,
-                    autoUpdateEnabled: autoUpd, updater: upd) + "\n");
+                    autoUpdateEnabled: autoUpd, updater: upd,
+                    tools: tools, deviceProblem: engine.LastDeviceProblem) + "\n");
                 return tTask.Result.Connected ? 0 : 1;
             }
             case "reconnect":
@@ -230,7 +247,7 @@ public sealed class PixelIpcServer : IDisposable
                 string? serial = await engine.ResolveOrReconnectAdbAsync(allowDiscovery: true);
                 WriteStdout(serial != null
                     ? $"Connected: {serial} ({engine.ClassifyTransport(serial)})\n"
-                    : "Pixel not found on USB, LAN mDNS, or Tailscale.\n");
+                    : engine.DescribeNoDevice() + "\n");
                 return serial != null ? 0 : 1;
             }
             case "notifications":
@@ -331,11 +348,16 @@ public sealed class PixelIpcServer : IDisposable
         DeskPresenceSnapshot? desk = null,
         PixelWinPrefs? prefs = null,
         bool autoUpdateEnabled = false,
-        UpdaterSnapshot? updater = null)
+        UpdaterSnapshot? updater = null,
+        ToolVersions? tools = null,
+        DeviceProblem? deviceProblem = null)
     {
         beam ??= new BeamPixelAudioState();
         desk ??= new DeskPresenceSnapshot();
         updater ??= new UpdaterSnapshot();
+        string adbVersion = PixelPreflight.FormatVersion(tools?.AdbVersion);
+        string scrcpyVersion = PixelPreflight.FormatVersion(tools?.ScrcpyVersion);
+        string problemCode = t.Connected ? "" : deviceProblem?.Code ?? "";
 
         if (json)
         {
@@ -365,7 +387,10 @@ public sealed class PixelIpcServer : IDisposable
                 notification_count = t.Notifications.Count,
                 auto_update_enabled = autoUpdateEnabled,
                 updater_status = updater.Status,
-                pending_restart = updater.PendingRestart
+                pending_restart = updater.PendingRestart,
+                adb_version = adbVersion,
+                scrcpy_version = scrcpyVersion,
+                device_problem = problemCode
             };
             return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
         }
@@ -377,6 +402,7 @@ public sealed class PixelIpcServer : IDisposable
 
         if (!t.Connected)
             return $"Pixel 10 Pro XL: OFFLINE (tray={(trayRunning ? "running" : "standalone")}, mirror={activeMirror?.DisplayLabel() ?? "none"}, beam_audio={(beam.Streaming ? "on" : "off")}, auto_update={updLabel})\n" +
+                   (deviceProblem != null ? $"  {deviceProblem.Describe()}\n  Run 'PixelWin.exe doctor' for a full check.\n" : "") +
                    $"  Log: {PixelEngine.LogPath}";
 
         string bat = t.BatteryLevel >= 0 ? $"{t.BatteryLevel}%" : "--";
@@ -452,6 +478,7 @@ Usage:
   PixelWin.exe desk-presence [pause|resume|toggle]
                                                   Control DeskPresence BLE proximity daemon
   PixelWin.exe update [--check]                   Check for and apply GitHub auto-updates
+  PixelWin.exe doctor [--json]                    Check adb/scrcpy (paths, versions), the phone, config, tray, agent API and updater
   PixelWin.exe --mcp                              Run native stdio MCP server (proxies :18434 + standalone fallback)
   PixelWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
                                                   Print ready-to-paste MCP client JSON snippet

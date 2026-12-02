@@ -99,7 +99,7 @@ pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
 ### 12 Intent-Shaped Read & Write Tools
 | Tool | Read-Only | What It Controls |
 |---|---|---|
-| `pixel_status` | Yes | Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions & guardrails |
+| `pixel_status` | Yes | Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions & guardrails, and a `preflight` block (`adb_version`, `scrcpy_version`, `scrcpy_problem`, `device_problem` + `hint`). `diagnostics=true` adds the doctor report (`checks[]` with `id`, `status` pass/warn/fail/info/skip, `summary`, `hint`) |
 | `pixel_sessions` | No | `status` / `start` / `stop` / `toggle` for `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge` (codec, bitrate, resolution, fps) |
 | `pixel_adb_connection` | No | `list_devices`, `connect_wireless`, `switch_usb`, `reconnect` (USB → mDNS → LAN → Tailscale), and `pin_serial` |
 | `pixel_notifications` | No | `list` active notifications, `post` a local Android notification, or `dismiss` by key |
@@ -110,7 +110,7 @@ pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
 | `pixel_files` | No | Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/` (blocks path traversal); local files only inside the transfer directory (`~/Pixel/Transfers`, `transfer_dir`, `PIXEL_TRANSFER_DIR`) |
 | `pixel_system` | No | `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, and `volume` controls |
 | `pixel_mesh_command` | No | `list_hosts`, `set_host`, `remove_host` (both need user-only `agent_allow_mesh_config=true`), and non-destructive `probe_status` for peer mesh hosts. The mesh token is sent only to the https origins in user-only `mesh_token_origins`; redirects are never followed |
-| `pixel_config` | No | `get` (secrets redacted) or `set` device endpoint settings in `~/.config/pixel/config.json`. Guardrails (`agent_*`, including `agent_tool_profile`), tokens, `unredacted_notifications`, `transfer_dir`, `mesh_hosts` and `mesh_token_origins` are user-only and rejected |
+| `pixel_config` | No | `get` (secrets redacted) or `set` device endpoint settings in `~/.config/pixel/config.json`. Guardrails (`agent_*`, including `agent_tool_profile`), tokens, `unredacted_notifications`, `transfer_dir`, `mesh_hosts`, `mesh_token_origins`, `adb_path` and `scrcpy_path` are user-only and rejected |
 
 ### 4 Live Resources (`resources/read`)
 - `pixel://status` — Live unified device & session status JSON
@@ -120,8 +120,10 @@ pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
 
 ### 3 Built-In Prompts (`prompts/get`)
 - `start-flex-workspace` (`codec?`, `resolution?`, `enable_audio?`)
-- `diagnose-adb-and-scrcpy`
+- `diagnose-adb-and-scrcpy` (calls `pixel_status(refresh=true, diagnostics=true)` and summarizes each failing check with its fix)
 - `capture-and-triage-phone` (`include_screenshot?`)
+
+When no device is usable, `pixel_adb_connection(action="reconnect")` still answers `"error": "no_device_found"` and adds `problem` (`adb_not_found`, `adb_failed`, `device_unauthorized`, `device_no_permissions`, `device_offline`, `device_wrong_mode` or `no_device_found`), `detail` and `hint`. Mirror starts refuse a missing or older-than-5.0 scrcpy with a message naming the version (`scrcpy_unavailable` in the Python server).
 
 ---
 
@@ -164,3 +166,4 @@ curl -N -H "$AUTH" http://127.0.0.1:18434/api/v1/events
   ```bash
   python3 mcp/pixel_mcp.py --self-test
   ```
+- **Doctor (read-only check of your setup, with fixes):** `python3 mcp/pixel_mcp.py --doctor [--json]` checks the config file, `adb` (platform-tools 31+) and `scrcpy` (5.0+) paths and versions, the phone's `adb devices` state, whether the desktop app's port answers, and Beam. It exits non-zero when a check fails and never prints serials, IPs or tokens. `pixel doctor` / `PixelWin.exe doctor` add the menu bar / tray app, its agent API and the updater. Binaries are found via `ADB` / `SCRCPY`, user-only `"adb_path"` / `"scrcpy_path"`, the package and Android SDK locations, then absolute `PATH` entries.

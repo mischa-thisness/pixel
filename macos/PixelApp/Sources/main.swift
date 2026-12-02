@@ -148,7 +148,7 @@ final class PixelAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         } else {
             mcpState = "disabled (" + (agentServer?.startError ?? "not started") + ")"
         }
-        PixelModel.log("[boot] Pixel.app v1.4.0 started pid=\(ProcessInfo.processInfo.processIdentifier) adb=\(model.adbPath) scrcpy=\(model.scrcpyPath) ipc=\(PixelIpcServer.socketPath) mcp=\(mcpState)")
+        PixelModel.log("[boot] Pixel.app v1.4.0 started pid=\(ProcessInfo.processInfo.processIdentifier) adb=\(model.adbPath.isEmpty ? "(not found)" : model.adbPath) scrcpy=\(model.scrcpyPath.isEmpty ? "(not found)" : model.scrcpyPath) ipc=\(PixelIpcServer.socketPath) mcp=\(mcpState)")
 
         distToggleObserver = DistributedNotificationCenter.default().addObserver(
             forName: pixelToggleNotification,
@@ -281,6 +281,7 @@ final class PixelAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             menu.addItem(withTitle: "Open Termux SSH", action: #selector(termuxSshMenu), keyEquivalent: "")
             menu.addItem(withTitle: "Reconnect Wireless ADB", action: #selector(reconnectMenu), keyEquivalent: "")
             menu.addItem(withTitle: "Check for Updates", action: #selector(checkUpdatesMenu), keyEquivalent: "")
+            menu.addItem(withTitle: "Copy Diagnostics Report", action: #selector(copyDiagnosticsMenu), keyEquivalent: "")
             menu.addItem(.separator())
             menu.addItem(withTitle: "Quit Pixel", action: #selector(quitMenu), keyEquivalent: "q")
 
@@ -360,6 +361,13 @@ final class PixelAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     @objc private func termuxSshMenu() { model.openTermuxSsh() }
     @objc private func reconnectMenu() { model.reconnectWirelessADB() }
     @objc private func checkUpdatesMenu() { model.checkForUpdates() }
+    @objc private func copyDiagnosticsMenu() {
+        let srv = agentServer
+        let listening = srv?.isListening ?? false
+        let ctx = DoctorContext(trayRunning: true, apiListening: listening,
+                                apiPort: Int(srv?.port ?? 0), apiError: srv?.startError)
+        model.copyDiagnosticsReport(context: ctx)
+    }
     @objc private func quitMenu() {
         agentServer?.stop()
         ipcServer?.stop()

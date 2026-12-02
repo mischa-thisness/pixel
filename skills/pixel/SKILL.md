@@ -23,6 +23,7 @@ Use this skill whenever the user wants to inspect or control a connected Android
 ## High-Signal Tool Selection
 
 - **Read device + sessions in 1 call:** `pixel_status(refresh=true, include_notifications=false)`
+- **Phone offline or mirroring fails:** `pixel_status(refresh=true, diagnostics=true)`; each failing check carries a fix (install adb/scrcpy 5.0+, accept the USB debugging prompt, USB permissions). Tell the user the fix; do not work around it.
 - **Mirror / Flex Display / Webcam / Audio:** `pixel_sessions(action="start"|"stop"|"toggle", session="flex_display"|"screen_off_mirror"|"mirror"|"webcam"|"audio_bridge")`
 - **Auto-reconnect USB / mDNS / Tailscale:** `pixel_adb_connection(action="reconnect")`
 - **Notification triage:** `pixel_notifications(action="list"|"post"|"dismiss")`
