@@ -45,6 +45,9 @@ jobs:
           bash -n android/termux/tasker/ask-primary.sh
           bash -n android/termux/tasker/ask-secondary.sh
           bash -n android/termux/tasker/update-mesh.sh
+          bash -n android/termux/tasker/wake-lock.sh
+          bash -n android/termux/tasker/wake-unlock.sh
+          sh -n android/termux/boot/start-sshd.sh
           bash -n android/setup/finish_pixel_install.sh
           bash -n android/setup/linux-setup.sh
           bash -n android/setup/legacy-sovereign-unlock/install_daemon.sh

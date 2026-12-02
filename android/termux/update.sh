@@ -1,5 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Zero-exposure auto-updater for Android / Termux mesh CLI, shortcuts, boot & Tasker scripts.
+# Zero-exposure updater for Android / Termux mesh CLI, shortcuts, boot & Tasker scripts.
+# Runs on demand (`mesh update`, widget, Tasker) or from the optional JobScheduler job that
+# `install-autoupdate.sh --periodic` sets up; nothing polls from cron.
 # Fast-paths via `git ls-remote` (~150ms, <1 KB) and only syncs when `android/termux/` changes.
 set -euo pipefail
 
@@ -93,10 +95,47 @@ acquire_lock() {
   return 1
 }
 
+# One-time upgrade from versions that polled from cron every 10 min and held a permanent boot
+# wake lock. Updates are on demand now (install-autoupdate.sh --periodic adds a Doze-friendly
+# JobScheduler job instead) and the wake lock is opt-in (PIXEL_WAKE_LOCK=1 in config.env).
+# Runs before the up-to-date fast path so it also happens when no newer commit exists.
+migrate_legacy_power() {
+  local marker="${STATE_DIR}/legacy-power-migrated"
+  [[ -f "$marker" ]] && return 0
+
+  if command -v crontab >/dev/null 2>&1; then
+    local current rest
+    current="$(crontab -l 2>/dev/null || true)"
+    if [[ "$current" == *android/termux/update.sh* ]]; then
+      rest="$(printf '%s\n' "$current" | grep -v 'android/termux/update.sh' || true)"
+      if [[ -n "$rest" ]]; then
+        printf '%s\n' "$rest" | crontab - || true
+      else
+        crontab -r 2>/dev/null || true
+      fi
+      log "removed legacy cron poll (update with 'mesh update' or install-autoupdate.sh --periodic)"
+    fi
+  fi
+
+  local mesh_env="${PIXEL_MESH_ENV:-${HOME}/.config/pixel-mesh/config.env}" wake
+  wake="$(grep -E '^[[:space:]]*(export[[:space:]]+)?PIXEL_WAKE_LOCK=' "$mesh_env" 2>/dev/null | tail -n 1 |
+    sed -e 's/^[^=]*=//' -e 's/[[:space:]]#.*$//' -e "s/[\"'[:space:]]//g" || true)"
+  case "$wake" in
+    1|true|TRUE|yes|on) ;;
+    *)
+      if command -v termux-wake-unlock >/dev/null 2>&1; then
+        termux-wake-unlock >/dev/null 2>&1 || true
+        log "released the boot wake lock (set PIXEL_WAKE_LOCK=1 in ${mesh_env} to keep it)"
+      fi ;;
+  esac
+  : > "$marker"
+}
+
 if ! acquire_lock; then
   exit 0
 fi
 trap 'rm -rf "$LOCK_DIR"' EXIT
+migrate_legacy_power
 
 cd "$REPO_DIR"
 LOCAL_SHA="$(git rev-parse HEAD)"
@@ -195,11 +234,6 @@ done
 # Seed termux.properties only if absent (never clobber user overrides)
 if [[ ! -f "${HOME}/.termux/termux.properties" && -f "${SRC_BASE}/termux.properties.example" ]]; then
   cp "${SRC_BASE}/termux.properties.example" "${HOME}/.termux/termux.properties"
-fi
-
-# Ensure crond is alive if installed
-if command -v crond >/dev/null 2>&1 && ! pgrep -x crond >/dev/null 2>&1; then
-  crond || true
 fi
 
 NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run this once with your Pixel 10 Pro XL screen UNLOCKED to finish installing the 3 APKs
 # that Google Play Protect held behind the lockscreen (Termux, Termux:Boot, Mobilerun Portal),
-# allow Restricted Settings for the sideloaded apps that need them, and apply the Doze whitelist.
+# allow Restricted Settings for the sideloaded apps that need them, and apply the Doze whitelist
+# (Termux, Tasker and Tailscale only; PIXEL_DOZE_EXEMPT_PACKAGES adds more).
 #
 # Sensitive notification content (one-time codes) is NOT opened to any app by default. To grant
 # RECEIVE_SENSITIVE_NOTIFICATIONS to specific notification-listener apps, list them explicitly:
@@ -48,22 +49,40 @@ for pkg in ${PIXEL_SENSITIVE_NOTIFICATION_PACKAGES:-}; do
   fi
 done
 
-# Doze whitelist and active standby bucket for the background bridge apps.
+# Doze whitelist, kept to the apps that must run in the background: Termux (sshd and the mesh
+# scripts; its Termux:API/Boot/Tasker plugins share its user ID), Tasker and Tailscale. Every
+# other app keeps normal Doze and App Standby. Add more apps explicitly if you need them:
+#   PIXEL_DOZE_EXEMPT_PACKAGES="org.kde.kdeconnect_tp" ./finish_pixel_install.sh
+doze_keep="com.termux net.dinglisch.android.taskerm com.tailscale.ipn"
+for pkg in ${PIXEL_DOZE_EXEMPT_PACKAGES:-}; do
+  if [[ "$pkg" =~ $pkg_re ]]; then
+    doze_keep="$doze_keep $pkg"
+  else
+    echo "==> Skipping invalid package name: $pkg" >&2
+  fi
+done
+for pkg in $doze_keep; do
+  if installed "$pkg"; then
+    adb shell dumpsys deviceidle whitelist +"$pkg" 2>/dev/null || true
+  fi
+done
+
+# Earlier versions of this script also exempted these apps from Doze and pinned them to the
+# 'active' standby bucket; undo that unless they are listed above. Android re-ranks the standby
+# bucket from real usage once it is no longer pinned.
 for pkg in \
-  com.termux \
   com.termux.api \
   com.termux.boot \
   com.termux.tasker \
   com.mobilerun.portal \
   org.kde.kdeconnect_tp \
-  net.dinglisch.android.taskerm \
   moe.shizuku.privileged.api \
-  com.tailscale.ipn \
   com.google.android.apps.messaging \
   me.kavishdevar.librepods; do
+  case " $doze_keep " in *" $pkg "*) continue ;; esac
   if installed "$pkg"; then
-    adb shell dumpsys deviceidle whitelist +"$pkg" 2>/dev/null || true
-    adb shell am set-standby-bucket "$pkg" active 2>/dev/null || true
+    adb shell dumpsys deviceidle whitelist -"$pkg" >/dev/null 2>&1 || true
+    adb shell am set-standby-bucket "$pkg" working_set 2>/dev/null || true
   fi
 done
 

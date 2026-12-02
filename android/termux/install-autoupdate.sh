@@ -1,15 +1,41 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# One-time Termux bootstrap on Android to enable automatic updates from mischa-thisness/pixel.
+# One-time Termux bootstrap on Android to enable updates from mischa-thisness/pixel.
+#
+# Usage: install-autoupdate.sh [--periodic[=HOURS]]
+#   (default)            On-demand updates only: `mesh update`, the "10 Update All Devices" widget
+#                        or Termux:Tasker update-mesh.sh. Nothing polls in the background.
+#   --periodic[=HOURS]   Also check every HOURS (default 6) through Android's JobScheduler
+#                        (termux-job-scheduler, needs the Termux:API app). The job only runs on an
+#                        unmetered network while charging, so it respects Doze and needs no wake lock.
+# Re-running this script removes the 10-minute cron poll that earlier versions installed.
 set -euo pipefail
 
 REPO_SLUG="mischa-thisness/pixel"
 REPO_DIR="${PIXEL_REPO_DIR:-${HOME}/pixel}"
 DEPLOY_KEY="${HOME}/.ssh/id_ed25519_pixel_ro"
-INTERVAL_MIN="${1:-10}"
+JOB_ID=4317
+PERIODIC_HOURS=0
 
-echo "==> 1. Ensuring git, openssh, and cronie are installed..."
+for arg in "$@"; do
+  case "$arg" in
+    --periodic) PERIODIC_HOURS=6 ;;
+    --periodic=*) PERIODIC_HOURS="${arg#--periodic=}" ;;
+    ''|*[!0-9]*)
+      echo "Unknown argument: $arg (usage: install-autoupdate.sh [--periodic[=HOURS]])" >&2
+      exit 64 ;;
+    *)
+      echo "Note: the cron poll interval argument ($arg) is no longer used; updates are on demand." >&2
+      echo "      Use --periodic[=HOURS] for a Doze-friendly background check." >&2 ;;
+  esac
+done
+if [[ ! "$PERIODIC_HOURS" =~ ^[0-9]+$ ]]; then
+  echo "--periodic expects a whole number of hours, got: ${PERIODIC_HOURS}" >&2
+  exit 64
+fi
+
+echo "==> 1. Ensuring git, openssh, and python are installed..."
 pkg update -y >/dev/null 2>&1 || true
-pkg install -y git openssh cronie python >/dev/null
+pkg install -y git openssh python >/dev/null
 
 mkdir -p "${HOME}/.ssh"
 chmod 700 "${HOME}/.ssh"
@@ -43,19 +69,47 @@ fi
 
 chmod +x "${REPO_DIR}/android/termux/update.sh" "${REPO_DIR}/android/termux/install-autoupdate.sh"
 
-echo "==> 4. Installing Termux crontab (every ${INTERVAL_MIN} min)..."
-CRON_LINE="*/${INTERVAL_MIN} * * * * ${REPO_DIR}/android/termux/update.sh >/dev/null 2>&1"
-EXISTING="$(crontab -l 2>/dev/null | grep -v 'android/termux/update.sh' || true)"
-{
-  [[ -n "$EXISTING" ]] && printf '%s\n' "$EXISTING"
-  printf '%s\n' "$CRON_LINE"
-} | crontab -
+echo "==> 4. Configuring update checks..."
+# Remove the every-10-minutes cron poll installed by earlier versions of this script.
+if command -v crontab >/dev/null 2>&1; then
+  CURRENT_CRON="$(crontab -l 2>/dev/null || true)"
+  if [[ "$CURRENT_CRON" == *android/termux/update.sh* ]]; then
+    REST_CRON="$(printf '%s\n' "$CURRENT_CRON" | grep -v 'android/termux/update.sh' || true)"
+    if [[ -n "$REST_CRON" ]]; then
+      printf '%s\n' "$REST_CRON" | crontab -
+    else
+      crontab -r 2>/dev/null || true
+    fi
+    echo "    Removed the legacy cron poll."
+  fi
+fi
 
-if ! pgrep -x crond >/dev/null 2>&1; then
-  crond
+if [[ "$PERIODIC_HOURS" -gt 0 ]]; then
+  if ! command -v termux-job-scheduler >/dev/null 2>&1; then
+    pkg install -y termux-api >/dev/null 2>&1 || true
+  fi
+  if ! command -v termux-job-scheduler >/dev/null 2>&1; then
+    echo "termux-job-scheduler is missing: install the Termux:API app and 'pkg install termux-api'," >&2
+    echo "or re-run without --periodic for on-demand updates only." >&2
+    exit 3
+  fi
+  termux-job-scheduler --job-id "$JOB_ID" \
+    --script "${REPO_DIR}/android/termux/update.sh" \
+    --period-ms $((PERIODIC_HOURS * 3600000)) \
+    --network unmetered --charging true --persisted true
+  echo "    Scheduled a check every ${PERIODIC_HOURS} h (unmetered network, while charging)."
+else
+  if command -v termux-job-scheduler >/dev/null 2>&1; then
+    termux-job-scheduler --cancel --job-id "$JOB_ID" >/dev/null 2>&1 || true
+  fi
+  echo "    On-demand only: run 'mesh update' (or the Update widget / Tasker task) to update."
 fi
 
 echo "==> 5. Running initial sync..."
 "${REPO_DIR}/android/termux/update.sh" --force
 
-echo "==> Done! Your device will now auto-update every ${INTERVAL_MIN} min (and via 'mesh update all')."
+if [[ "$PERIODIC_HOURS" -gt 0 ]]; then
+  echo "==> Done! Update with 'mesh update all'; a background check also runs every ${PERIODIC_HOURS} h while charging."
+else
+  echo "==> Done! Update on demand with 'mesh update all' (re-run with --periodic for background checks)."
+fi

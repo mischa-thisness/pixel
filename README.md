@@ -179,11 +179,11 @@ pixel/
 ├── android/
 │   ├── termux/
 │   │   ├── bin/mesh              # Config-driven Termux CLI (status, update, ask, exec, display, bookcast, apollo)
-│   │   ├── boot/                 # Termux:Boot sshd + crond + wake-lock launcher
+│   │   ├── boot/                 # Termux:Boot sshd launcher (wake lock opt-in: PIXEL_WAKE_LOCK=1)
 │   │   ├── shortcuts/            # Termux:Widget home-screen actions
 │   │   ├── tasker/               # Termux:Tasker automation entrypoints
 │   │   ├── update.sh             # Zero-exposure Termux updater (read-only deploy key, secret-safe)
-│   │   ├── install-autoupdate.sh # Termux cronie + deploy-key bootstrap
+│   │   ├── install-autoupdate.sh # Termux deploy-key bootstrap (on-demand; --periodic = JobScheduler)
 │   │   └── termux.properties.example
 │   └── setup/                    # Provisioning helpers (finish_pixel_install.sh, linux-setup.sh,
 │                                 # ai-voice-bridge/voice_bridge.py, legacy-sovereign-unlock/)
@@ -275,6 +275,13 @@ cp config/pixel-mesh.env.example ~/.config/pixel-mesh/config.env
 # Edit ~/.config/pixel-mesh/config.env with your own peer URLs, then bootstrap:
 bash ~/pixel/android/termux/install-autoupdate.sh
 ```
+
+The phone side is built to let Android deep-sleep:
+- **Updates are on demand** (`mesh update`, the *10 Update All Devices* widget, or Termux:Tasker `update-mesh.sh`). For a background check, run `install-autoupdate.sh --periodic` (every 6 h, or `--periodic=HOURS`): it uses `termux-job-scheduler` (Termux:API app required) and only runs on an unmetered network while charging.
+- **The Termux wake lock is opt-in.** Without it sshd may not answer while the phone dozes (this affects the Termux SSH clipboard tier). Set `PIXEL_WAKE_LOCK=1` in `~/.config/pixel-mesh/config.env` to hold it from boot, or hold it only while charging with a Tasker *Power: Any* profile that runs `~/.termux/tasker/wake-lock.sh` (exit task `wake-unlock.sh`).
+- **`android/setup/finish_pixel_install.sh` exempts only Termux, Tasker and Tailscale from Doze.** List more apps with `PIXEL_DOZE_EXEMPT_PACKAGES="pkg1 pkg2"`.
+
+**Upgrading:** earlier versions polled GitHub from cron every 10 minutes, held a wake lock permanently and exempted 11 apps from Doze. The first update after this change removes the cron entry and releases the wake lock once (unless `PIXEL_WAKE_LOCK=1` is set); re-run `finish_pixel_install.sh` to drop the extra Doze exemptions.
 
 ---
 
