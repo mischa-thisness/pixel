@@ -131,6 +131,9 @@ struct PixelBridgeConfig {
     var agentUnredactedNotifications: Bool = false
     /// User-only: mask digit codes (one-time codes) in notification text handed to agents. On by default.
     var agentMaskNotificationCodes: Bool = true
+    /// User-only: "read_only" (default) lets agents read state only; "full" also allows the tools and
+    /// actions that change the phone or the config. Any other value means read_only.
+    var agentToolProfile: String = "read_only"
     var meshHosts: [String: String] = [:]
     /// User-only: https origins (scheme://host[:port]) that may receive the mesh bearer token in probe_status.
     var meshTokenOrigins: [String] = []
@@ -153,6 +156,7 @@ struct PixelBridgeConfig {
         cfg.unredactedNotifications = false
         cfg.agentUnredactedNotifications = false
         cfg.agentMaskNotificationCodes = true
+        cfg.agentToolProfile = "read_only"
         return cfg
     }
 }
@@ -474,6 +478,7 @@ final class PixelModel: ObservableObject {
             if let am = obj["agent_allow_mesh_config"] as? Bool { cfg.agentAllowMeshConfig = am }
             if let aun = obj["agent_unredacted_notifications"] as? Bool { cfg.agentUnredactedNotifications = aun }
             if let amc = obj["agent_mask_notification_codes"] as? Bool { cfg.agentMaskNotificationCodes = amc }
+            if let atp = obj["agent_tool_profile"] as? String { cfg.agentToolProfile = atp }
             if let mto = obj["mesh_token_origins"] as? [String] { cfg.meshTokenOrigins = mto }
         }
 

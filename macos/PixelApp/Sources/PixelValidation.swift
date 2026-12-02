@@ -53,7 +53,7 @@ enum PixelValidation {
         "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input",
         "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
         "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications",
-        "agent_unredacted_notifications", "agent_mask_notification_codes", "transfer_dir",
+        "agent_unredacted_notifications", "agent_mask_notification_codes", "agent_tool_profile", "transfer_dir",
         "mesh_hosts", "mesh_token_origins"
     ]
 
@@ -78,7 +78,7 @@ enum PixelValidation {
 
     private static let configStringTypeKeys = [
         "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns", "termux_user",
-        "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir"
+        "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir", "agent_tool_profile"
     ]
     private static let configIntTypeKeys = [
         "adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port", "agent_mcp_port"

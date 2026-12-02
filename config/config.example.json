@@ -30,6 +30,7 @@
   "agent_allow_mesh_config": false,
   "agent_unredacted_notifications": false,
   "agent_mask_notification_codes": true,
+  "agent_tool_profile": "read_only",
   "mesh_hosts": {
     "primary": "https://studio-mac.tailnet.ts.net:8443",
     "secondary": "https://desk-pc.tailnet.ts.net:8443",

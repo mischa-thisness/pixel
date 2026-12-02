@@ -73,7 +73,7 @@ internal static class PixelValidation
         "agent_mcp_enabled" or "agent_mcp_port" or "agent_remote_token" or "agent_allow_input"
         or "agent_allow_file_transfer" or "agent_allow_camera" or "agent_allow_connection_changes"
         or "agent_allow_device_config" or "agent_allow_mesh_config" or "unredacted_notifications"
-        or "agent_unredacted_notifications" or "agent_mask_notification_codes"
+        or "agent_unredacted_notifications" or "agent_mask_notification_codes" or "agent_tool_profile"
         or "transfer_dir" or "mesh_hosts" or "mesh_token_origins";
 
     public const string GuardrailConfigHint =

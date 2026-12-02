@@ -195,6 +195,13 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("agent_mask_notification_codes")]
     public bool AgentMaskNotificationCodes { get; set; } = true;
 
+    /// <summary>
+    /// User-only: "read_only" (default) lets agents read state only; "full" also allows the tools and
+    /// actions that change the phone or the config. Any other value means read_only.
+    /// </summary>
+    [JsonPropertyName("agent_tool_profile")]
+    public string AgentToolProfile { get; set; } = "read_only";
+
     [JsonPropertyName("mesh_hosts")]
     public Dictionary<string, string> MeshHosts { get; set; } = new();
 

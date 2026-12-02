@@ -108,7 +108,8 @@ public sealed class PixelEngine : IDisposable
         AgentAllowMeshConfig = false,
         UnredactedNotifications = false,
         AgentUnredactedNotifications = false,
-        AgentMaskNotificationCodes = true
+        AgentMaskNotificationCodes = true,
+        AgentToolProfile = "read_only"
     };
 
     public void LoadConfig()
