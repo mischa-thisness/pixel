@@ -37,6 +37,17 @@ enum MirrorMode: String, CaseIterable, Identifiable {
         case .webcam: return "camera.fill"
         }
     }
+
+    /// The pixel_sessions `session` value for this mode. MCP/REST payloads report active_mirror in this
+    /// vocabulary on all three servers, so an agent can pass it straight back to pixel_sessions.
+    var sessionName: String {
+        switch self {
+        case .screenOff: return "screen_off_mirror"
+        case .screenOn: return "mirror"
+        case .flexDisplay: return "flex_display"
+        case .webcam: return "webcam"
+        }
+    }
 }
 
 struct PixelNotificationItem: Identifiable, Equatable, Encodable {

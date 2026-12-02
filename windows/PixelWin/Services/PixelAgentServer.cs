@@ -375,13 +375,7 @@ public sealed class PixelAgentServer : IDisposable
             }
             if (path == "/api/v1/sessions")
             {
-                var beam = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false);
-                return JsonResp(200, new
-                {
-                    ok = true,
-                    mirror = new { active_mirror = _engine.ActiveMirrorMode?.CliName(), codec = _engine.Prefs.VideoCodec, include_audio = _engine.Prefs.MirrorIncludesAudio },
-                    beam_audio = beam
-                });
+                return JsonResp(200, await BuildSessionsSnapshotAsync().ConfigureAwait(false));
             }
             if (path == "/api/v1/devices")
             {
@@ -617,12 +611,19 @@ public sealed class PixelAgentServer : IDisposable
             ["notification_count"] = t.Notifications.Count,
             ["sessions"] = new
             {
-                active_mirror = _engine.ActiveMirrorMode?.CliName(),
+                active_mirror = _engine.ActiveMirrorMode?.SessionName(),
                 video_codec = _engine.Prefs.VideoCodec,
                 mirror_includes_audio = _engine.Prefs.MirrorIncludesAudio,
                 beam_audio = beam
             },
-            ["desk_presence"] = desk,
+            ["desk_presence"] = new
+            {
+                running = desk.Running,
+                enabled = desk.Enabled,
+                pixel_seen = desk.PixelSeen,
+                pixel_rssi = Math.Round(desk.PixelRssi, 1),
+                pixel_docked = desk.PixelDocked
+            },
             ["agent_guardrails"] = new
             {
                 agent_mcp_enabled = cfg.AgentMcpEnabled,
@@ -922,16 +923,7 @@ public sealed class PixelAgentServer : IDisposable
                 string session = (GetString(args, "session") ?? "screen_off_mirror").ToLowerInvariant();
 
                 if (action == "status")
-                {
-                    var beam = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false);
-                    return (true, new
-                    {
-                        ok = true,
-                        active_mirror = _engine.ActiveMirrorMode?.CliName(),
-                        video_codec = _engine.Prefs.VideoCodec,
-                        beam_audio = beam
-                    });
-                }
+                    return (true, await BuildSessionsSnapshotAsync().ConfigureAwait(false));
 
                 if (session == "audio_bridge")
                 {
@@ -970,7 +962,7 @@ public sealed class PixelAgentServer : IDisposable
                 bool? incAudio = GetNullableBool(args, "include_audio");
 
                 var (ok, startMsg) = await _engine.StartMirrorAsync(targetMode, codec, incAudio, default, bitrate, res, maxFps).ConfigureAwait(false);
-                return (ok, new { ok, session, message = startMsg, active_mirror = _engine.ActiveMirrorMode?.CliName() });
+                return (ok, new { ok, session, message = startMsg, active_mirror = _engine.ActiveMirrorMode?.SessionName() });
             }
 
             case "pixel_adb_connection":
@@ -1204,7 +1196,10 @@ public sealed class PixelAgentServer : IDisposable
                 }
                 if (action == "keyevent")
                 {
-                    string kc = (GetString(args, "keycode") ?? GetInt(args, "keycode")?.ToString(CultureInfo.InvariantCulture) ?? "").Trim();
+                    // string|integer, like pixel_mcp.py and the Swift server (GetString throws on a JSON number).
+                    string kc = ((args.TryGetPropertyValue("keycode", out var kcNode) && kcNode is JsonValue kcVal && kcVal.TryGetValue<string>(out string? kcStr)
+                        ? kcStr
+                        : GetInt(args, "keycode")?.ToString(CultureInfo.InvariantCulture)) ?? "").Trim();
                     if (!KeycodeRegex.IsMatch(kc)) return (false, new { ok = false, error = "invalid_keycode" });
                     var cmd = new List<string> { "-s", serial, "shell", "input", "keyevent" };
                     if (GetBool(args, "long_press", false)) cmd.Add("--longpress");
@@ -1732,13 +1727,7 @@ public sealed class PixelAgentServer : IDisposable
         object? data = uri switch
         {
             "pixel://status" => await BuildStatusSnapshotAsync(refresh: false, includeNotifications: false).ConfigureAwait(false),
-            "pixel://sessions" => new
-            {
-                ok = true,
-                active_mirror = _engine.ActiveMirrorMode?.CliName(),
-                video_codec = _engine.Prefs.VideoCodec,
-                beam_audio = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false)
-            },
+            "pixel://sessions" => await BuildSessionsSnapshotAsync().ConfigureAwait(false),
             "pixel://devices" => await BuildDevicesResourceAsync().ConfigureAwait(false),
             "pixel://config" => new { ok = true, path = PixelEngine.ResolvePrimaryConfigPath(), config = BuildRedactedConfigNode() },
             _ => null
@@ -1751,6 +1740,23 @@ public sealed class PixelAgentServer : IDisposable
             {
                 new JsonObject { ["uri"] = uri, ["mimeType"] = "application/json", ["text"] = txt }
             }
+        };
+    }
+
+    /// <summary>
+    /// One sessions shape for GET /api/v1/sessions, pixel://sessions and pixel_sessions(status), identical in
+    /// PixelAgentServer.swift and pixel_mcp.py. active_mirror uses the pixel_sessions session names.
+    /// </summary>
+    private async Task<object> BuildSessionsSnapshotAsync()
+    {
+        var beam = await _engine.ProbeBeamAudioAsync().ConfigureAwait(false);
+        return new
+        {
+            ok = true,
+            active_mirror = _engine.ActiveMirrorMode?.SessionName(),
+            video_codec = _engine.Prefs.VideoCodec,
+            mirror_includes_audio = _engine.Prefs.MirrorIncludesAudio,
+            beam_audio = beam
         };
     }
 
@@ -1864,7 +1870,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["y2"] = new JsonObject { ["type"] = "integer" },
                 ["duration_ms"] = new JsonObject { ["type"] = "integer" },
                 ["text"] = new JsonObject { ["type"] = "string" },
-                ["keycode"] = new JsonObject { ["type"] = "string" },
+                ["keycode"] = new JsonObject { ["type"] = new JsonArray("string", "integer"), ["description"] = "Android keycode number (e.g. 3=HOME, 4=BACK) or KEYCODE_* name." },
                 ["long_press"] = new JsonObject { ["type"] = "boolean" }
             }, new[] { "action" }, ro: false, idem: false);
 
@@ -2032,34 +2038,69 @@ public sealed class PixelAgentServer : IDisposable
         };
     }
 
-    private object BuildOpenApiSchema()
+    /// <summary>OpenAPI 3.1 document; same paths, summaries and request schemas as pixel_mcp.py and PixelAgentServer.swift.</summary>
+    private JsonObject BuildOpenApiSchema()
     {
-        string baseUrl = $"http://127.0.0.1:{Port}";
-        return new
+        static JsonObject Op(string summary, string response) => new()
         {
-            openapi = "3.1.0",
-            info = new { title = ServerTitle, version = ServerVersion },
-            servers = new[] { new { url = baseUrl } },
-            paths = new Dictionary<string, object>
+            ["summary"] = summary,
+            ["responses"] = new JsonObject { ["200"] = new JsonObject { ["description"] = response } }
+        };
+
+        var paths = new JsonObject
+        {
+            ["/.well-known/agent.json"] = new JsonObject { ["get"] = Op("Agent discovery manifest", "Manifest JSON") },
+            ["/openapi.json"] = new JsonObject { ["get"] = Op("OpenAPI 3.1 schema", "OpenAPI JSON") },
+            ["/mcp"] = new JsonObject { ["post"] = Op("Streamable HTTP MCP JSON-RPC 2.0", "JSON-RPC response") },
+            ["/api/v1/status"] = new JsonObject { ["get"] = Op("Unified live device & session status", "Status JSON") },
+            ["/api/v1/sessions"] = new JsonObject
             {
-                ["/.well-known/agent.json"] = new { get = new { summary = "Agent discovery manifest" } },
-                ["/openapi.json"] = new { get = new { summary = "OpenAPI 3.1 schema" } },
-                ["/mcp"] = new { post = new { summary = "Streamable HTTP MCP JSON-RPC 2.0" } },
-                ["/api/v1/status"] = new { get = new { summary = "Unified live status" } },
-                ["/api/v1/sessions"] = new { get = new { summary = "Active sessions" }, post = new { summary = "Control mirror/Flex/Webcam/audio sessions" } },
-                ["/api/v1/devices"] = new { get = new { summary = "ADB devices" } },
-                ["/api/v1/config"] = new { get = new { summary = "Redacted config" }, post = new { summary = "Update device endpoint settings; guardrails are user-only" } },
-                ["/api/v1/events"] = new { get = new { summary = "Live SSE status stream" } },
-                ["/api/v1/adb"] = new { post = new { summary = "Manage ADB connection" } },
-                ["/api/v1/notifications"] = new { post = new { summary = "List/post/dismiss notifications" } },
-                ["/api/v1/clipboard"] = new { post = new { summary = "Get/set clipboard" } },
-                ["/api/v1/apps"] = new { post = new { summary = "List/launch/stop apps & open URLs" } },
-                ["/api/v1/input"] = new { post = new { summary = "Inject tap/swipe/text/keyevent (guarded)" } },
-                ["/api/v1/capture"] = new { post = new { summary = "Capture screenshot or UI XML" } },
-                ["/api/v1/files"] = new { post = new { summary = "Safe /sdcard/ file operations" } },
-                ["/api/v1/system"] = new { post = new { summary = "Device toggles, brightness, power, volume" } },
-                ["/api/v1/mesh"] = new { post = new { summary = "Mesh host config & status probe" } }
-            }
+                ["get"] = Op("Active mirror & audio sessions", "Sessions JSON"),
+                ["post"] = Op("Control mirror/Flex/Webcam/audio sessions (pixel_sessions)", "Result JSON")
+            },
+            ["/api/v1/devices"] = new JsonObject { ["get"] = Op("Connected ADB devices", "Devices JSON") },
+            ["/api/v1/config"] = new JsonObject
+            {
+                ["get"] = Op("Redacted configuration", "Config JSON"),
+                ["post"] = Op("Update device endpoint settings (pixel_config); guardrails are user-only", "Result JSON")
+            },
+            ["/api/v1/events"] = new JsonObject { ["get"] = Op("Server-Sent Events live status stream", "text/event-stream") }
+        };
+        var routeMap = new (string Path, string Tool)[]
+        {
+            ("/api/v1/adb", "pixel_adb_connection"),
+            ("/api/v1/notifications", "pixel_notifications"),
+            ("/api/v1/clipboard", "pixel_clipboard"),
+            ("/api/v1/apps", "pixel_apps"),
+            ("/api/v1/input", "pixel_input"),
+            ("/api/v1/capture", "pixel_capture"),
+            ("/api/v1/files", "pixel_files"),
+            ("/api/v1/system", "pixel_system"),
+            ("/api/v1/mesh", "pixel_mesh_command")
+        };
+        foreach (var (routePath, tool) in routeMap)
+            paths[routePath] = new JsonObject { ["post"] = Op($"Invoke {tool}", "Tool result JSON") };
+        foreach (var node in BuildToolsList())
+        {
+            if (node is not JsonObject t) continue;
+            var op = Op(t["title"]?.GetValue<string>() ?? "", "Tool result JSON");
+            op["description"] = t["description"]?.GetValue<string>() ?? "";
+            op["requestBody"] = new JsonObject
+            {
+                ["content"] = new JsonObject
+                {
+                    ["application/json"] = new JsonObject { ["schema"] = t["inputSchema"]?.DeepClone() }
+                }
+            };
+            paths[$"/api/v1/tool/{t["name"]?.GetValue<string>()}"] = new JsonObject { ["post"] = op };
+        }
+
+        return new JsonObject
+        {
+            ["openapi"] = "3.1.0",
+            ["info"] = new JsonObject { ["title"] = ServerTitle, ["version"] = ServerVersion },
+            ["servers"] = new JsonArray { new JsonObject { ["url"] = $"http://127.0.0.1:{Port}" } },
+            ["paths"] = paths
         };
     }
 

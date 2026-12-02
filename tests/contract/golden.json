@@ -1,0 +1,687 @@
+{
+  "full_profile_guardrails": {
+    "initialize": {
+      "capabilities": {
+        "prompts": {
+          "listChanged": false
+        },
+        "resources": {
+          "listChanged": false,
+          "subscribe": false
+        },
+        "tools": {
+          "listChanged": false
+        }
+      },
+      "has_instructions": true,
+      "protocolVersion": "2025-11-25",
+      "serverInfo.name": "pixel"
+    },
+    "pixel_config set guardrail key": {
+      "applied": [],
+      "has_hint": true,
+      "isError": false,
+      "ok": true,
+      "rejected": [
+        "agent_allow_input"
+      ]
+    },
+    "pixel_files list (agent_allow_file_transfer=false)": {
+      "error": "agent_file_transfer_disabled",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_input tap (agent_allow_input=false)": {
+      "error": "agent_input_disabled",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_mesh_command set_host (user-only)": {
+      "error": "agent_mesh_config_disabled",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_sessions start webcam (camera off by default)": {
+      "error": "agent_camera_disabled",
+      "isError": true,
+      "ok": false
+    }
+  },
+  "read_only_default": {
+    "initialize": {
+      "capabilities": {
+        "prompts": {
+          "listChanged": false
+        },
+        "resources": {
+          "listChanged": false,
+          "subscribe": false
+        },
+        "tools": {
+          "listChanged": false
+        }
+      },
+      "has_instructions": true,
+      "protocolVersion": "2025-06-18",
+      "serverInfo.name": "pixel"
+    },
+    "ping": {},
+    "pixel_config set (read_only profile)": {
+      "error": "agent_read_only_profile",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_files list outside /sdcard": {
+      "error": "invalid_remote_path",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_input tap (read_only profile)": {
+      "error": "agent_read_only_profile",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_sessions status": {
+      "isError": false,
+      "sessions": {
+        "active_mirror": null,
+        "beam_audio": {
+          "connecting": "boolean",
+          "reachable": "boolean",
+          "route": "string",
+          "status": "string",
+          "streaming": "boolean"
+        },
+        "keys": [
+          "active_mirror",
+          "beam_audio",
+          "mirror_includes_audio",
+          "ok",
+          "video_codec"
+        ],
+        "mirror_includes_audio": "boolean",
+        "video_codec": "string"
+      }
+    },
+    "prompts/list": [
+      {
+        "arguments": [
+          "include_screenshot"
+        ],
+        "name": "capture-and-triage-phone"
+      },
+      {
+        "arguments": [],
+        "name": "diagnose-adb-and-scrcpy"
+      },
+      {
+        "arguments": [
+          "codec",
+          "enable_audio",
+          "resolution"
+        ],
+        "name": "start-flex-workspace"
+      }
+    ],
+    "resources/list": [
+      {
+        "mimeType": "application/json",
+        "uri": "pixel://config"
+      },
+      {
+        "mimeType": "application/json",
+        "uri": "pixel://devices"
+      },
+      {
+        "mimeType": "application/json",
+        "uri": "pixel://sessions"
+      },
+      {
+        "mimeType": "application/json",
+        "uri": "pixel://status"
+      }
+    ],
+    "resources/read pixel://sessions": {
+      "active_mirror": null,
+      "beam_audio": {
+        "connecting": "boolean",
+        "reachable": "boolean",
+        "route": "string",
+        "status": "string",
+        "streaming": "boolean"
+      },
+      "keys": [
+        "active_mirror",
+        "beam_audio",
+        "mirror_includes_audio",
+        "ok",
+        "video_codec"
+      ],
+      "mirror_includes_audio": "boolean",
+      "video_codec": "string"
+    },
+    "resources/read pixel://status": {
+      "agent_guardrails": [
+        "agent_allow_camera",
+        "agent_allow_connection_changes",
+        "agent_allow_file_transfer",
+        "agent_allow_input",
+        "agent_mcp_enabled",
+        "agent_mcp_port",
+        "agent_tool_profile"
+      ],
+      "desk_presence": {
+        "enabled": "boolean",
+        "pixel_docked": "boolean",
+        "pixel_rssi": "number",
+        "pixel_seen": "boolean",
+        "running": "boolean"
+      },
+      "keys": [
+        "agent_guardrails",
+        "battery_percent",
+        "charging",
+        "connected",
+        "desk_presence",
+        "device_ip",
+        "foreground_app",
+        "lan_ip",
+        "locked",
+        "mode",
+        "notification_count",
+        "ok",
+        "platform",
+        "preflight",
+        "screen_on",
+        "serial",
+        "sessions",
+        "tailscale_ip",
+        "temp_c",
+        "transport",
+        "ts_utc",
+        "version",
+        "warp_peer_running"
+      ],
+      "sessions": {
+        "active_mirror": null,
+        "beam_audio": {
+          "connecting": "boolean",
+          "reachable": "boolean",
+          "route": "string",
+          "status": "string",
+          "streaming": "boolean"
+        },
+        "keys": [
+          "active_mirror",
+          "beam_audio",
+          "mirror_includes_audio",
+          "video_codec"
+        ],
+        "mirror_includes_audio": "boolean",
+        "video_codec": "string"
+      }
+    },
+    "tools/list": [
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_adb_connection",
+        "properties": {
+          "action": {
+            "enum": [
+              "list_devices",
+              "connect_wireless",
+              "switch_usb",
+              "reconnect",
+              "pin_serial"
+            ],
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "serial": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_apps",
+        "properties": {
+          "action": {
+            "enum": [
+              "list_installed",
+              "foreground",
+              "launch",
+              "force_stop",
+              "open_url"
+            ],
+            "type": "string"
+          },
+          "filter": {
+            "type": "string"
+          },
+          "package": {
+            "type": "string"
+          },
+          "third_party_only": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_capture",
+        "properties": {
+          "include_xml": {
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "screenshot",
+              "ui_xml"
+            ],
+            "type": "string"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_clipboard",
+        "properties": {
+          "action": {
+            "enum": [
+              "get",
+              "set"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_config",
+        "properties": {
+          "action": {
+            "enum": [
+              "get",
+              "set"
+            ],
+            "type": "string"
+          },
+          "updates": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_files",
+        "properties": {
+          "action": {
+            "enum": [
+              "list",
+              "push",
+              "pull"
+            ],
+            "type": "string"
+          },
+          "local_path": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "remote_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_input",
+        "properties": {
+          "action": {
+            "enum": [
+              "tap",
+              "swipe",
+              "text",
+              "keyevent"
+            ],
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "keycode": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "long_press": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "x2": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          },
+          "y2": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": true,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_mesh_command",
+        "properties": {
+          "action": {
+            "enum": [
+              "list_hosts",
+              "set_host",
+              "remove_host",
+              "probe_status"
+            ],
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_notifications",
+        "properties": {
+          "action": {
+            "enum": [
+              "list",
+              "post",
+              "dismiss"
+            ],
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "package": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_sessions",
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "start",
+              "stop",
+              "toggle"
+            ],
+            "type": "string"
+          },
+          "bitrate": {
+            "type": "string"
+          },
+          "codec": {
+            "enum": [
+              "av1",
+              "h265",
+              "h264"
+            ],
+            "type": "string"
+          },
+          "include_audio": {
+            "type": "boolean"
+          },
+          "max_fps": {
+            "type": "integer"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "session": {
+            "enum": [
+              "mirror",
+              "screen_off_mirror",
+              "flex_display",
+              "webcam",
+              "audio_bridge"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_status",
+        "properties": {
+          "diagnostics": {
+            "type": "boolean"
+          },
+          "include_notifications": {
+            "type": "boolean"
+          },
+          "refresh": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "schema_type": "object"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "has_description": true,
+        "has_title": true,
+        "name": "pixel_system",
+        "properties": {
+          "action": {
+            "enum": [
+              "wifi",
+              "bluetooth",
+              "dnd",
+              "brightness",
+              "stay_awake",
+              "wake",
+              "sleep",
+              "volume"
+            ],
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "stream": {
+            "enum": [
+              "media",
+              "ring",
+              "alarm",
+              "notification"
+            ],
+            "type": "string"
+          },
+          "value": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "schema_type": "object"
+      }
+    ],
+    "unknown method": {
+      "error.code": -32601
+    },
+    "unknown tool": {
+      "error": "unknown_tool",
+      "isError": true,
+      "ok": false
+    }
+  }
+}

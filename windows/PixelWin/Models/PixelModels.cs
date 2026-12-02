@@ -38,6 +38,19 @@ public static class MirrorModeExtensions
         MirrorMode.Webcam => "webcam",
         _ => "screenOff"
     };
+
+    /// <summary>
+    /// The pixel_sessions `session` value for this mode. MCP/REST payloads report active_mirror in this
+    /// vocabulary on all three servers, so an agent can pass it straight back to pixel_sessions.
+    /// </summary>
+    public static string SessionName(this MirrorMode mode) => mode switch
+    {
+        MirrorMode.ScreenOff => "screen_off_mirror",
+        MirrorMode.ScreenOn => "mirror",
+        MirrorMode.FlexDisplay => "flex_display",
+        MirrorMode.Webcam => "webcam",
+        _ => "screen_off_mirror"
+    };
 }
 
 public sealed class PixelNotificationItem
@@ -88,22 +101,43 @@ public sealed class PixelTelemetry
     public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
 }
 
+// Serialized into MCP/REST payloads: snake_case keys, same as PixelAgentServer.swift and pixel_mcp.py.
 public sealed class DeskPresenceSnapshot
 {
+    [JsonPropertyName("running")]
     public bool Running { get; set; }
+
+    [JsonPropertyName("enabled")]
     public bool Enabled { get; set; } = true;
+
+    [JsonPropertyName("pixel_seen")]
     public bool PixelSeen { get; set; }
+
+    [JsonPropertyName("pixel_rssi")]
     public double PixelRssi { get; set; } = -127;
+
+    [JsonPropertyName("pixel_docked")]
     public bool PixelDocked { get; set; }
+
+    [JsonIgnore]
     public string LastEvent { get; set; } = "";
 }
 
 public sealed class BeamPixelAudioState
 {
+    [JsonPropertyName("reachable")]
     public bool Reachable { get; set; }
+
+    [JsonPropertyName("streaming")]
     public bool Streaming { get; set; }
+
+    [JsonPropertyName("connecting")]
     public bool Connecting { get; set; }
+
+    [JsonPropertyName("route")]
     public string Route { get; set; } = "";
+
+    [JsonPropertyName("status")]
     public string Status { get; set; } = "";
 }
 

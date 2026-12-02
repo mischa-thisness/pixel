@@ -68,6 +68,10 @@ jobs:
       - name: Run Python MCP Server Isolated Self-Test
         run: python3 mcp/pixel_mcp.py --self-test
 
+      # The same JSON-RPC script runs against `Pixel mcp` (macos-build) and `PixelWin.exe --mcp` (windows-build).
+      - name: MCP contract test (Python stdio server vs tests/contract/golden.json)
+        run: python3 tests/contract/mcp_contract.py -- python3 mcp/pixel_mcp.py
+
       - name: Assert 1:1 macOS <-> Windows CLI & JSON schema parity
         run: |
           python3 - <<'PY'
@@ -144,6 +148,10 @@ jobs:
           chmod +x macos/PixelApp/build.sh
           macos/PixelApp/build.sh --stage-only
 
+      - name: MCP contract test (Pixel mcp vs tests/contract/golden.json)
+        timeout-minutes: 10
+        run: python3 tests/contract/mcp_contract.py -- macos/PixelApp/dist/Pixel.app/Contents/MacOS/Pixel mcp
+
   windows-build:
     name: Windows Single-File Publish + CLI Smoke Test
     runs-on: windows-latest
@@ -196,6 +204,11 @@ jobs:
           if ($st.tray_running -ne $false) { throw "status --json reports a tray on the CI runner" }
           Write-Host "PixelWin.exe CLI smoke test passed"
           exit 0
+
+      - name: MCP contract test (PixelWin.exe --mcp vs tests/contract/golden.json)
+        shell: pwsh
+        timeout-minutes: 10
+        run: python tests/contract/mcp_contract.py -- windows/PixelWin/publish_stage/PixelWin.exe --mcp
 
   promote-stable:
     # The updaters on every device follow `stable`, never `main`. Fast-forward it only when every job passed.

@@ -25,7 +25,14 @@ The minimums live in `PixelPreflight.cs`, `PixelPreflight.swift` and `MIN_SCRCPY
    python3 mcp/pixel_mcp.py --self-test
    ```
 4. **1:1 Cross-OS Parity:** Any CLI command token added to `PixelIpcServer.cs` must also be added to `PixelIpcServer.swift`, and `status --json` / `notifications --json` schemas must remain 1:1 identical (enforced by CI).
-5. **Zero-PII Hygiene:** Never commit personal hostnames, real LAN/Tailscale IPs, USB device serials, emails, tokens, or hardcoded user home directories. Use RFC 5737 / RFC 6598 example addresses (`192.168.1.20`, `100.64.0.20`) and generic host labels (`studio-mac`, `desk-pc`, `my-phone`).
+5. **MCP Contract Test:** the three stdio MCP servers answer the same JSON-RPC script identically (tool schemas, resources, prompts, guardrail refusals, sessions/status shapes). CI runs it against each one; locally (offline, temporary config, no proxying):
+   ```bash
+   python3 tests/contract/mcp_contract.py -- python3 mcp/pixel_mcp.py
+   python3 tests/contract/mcp_contract.py -- macos/PixelApp/dist/Pixel.app/Contents/MacOS/Pixel mcp   # after build.sh --stage-only
+   python  tests/contract/mcp_contract.py -- windows/PixelWin/publish_stage/PixelWin.exe --mcp          # after build.ps1 -StageOnly
+   ```
+   A deliberate change to the shared contract updates `tests/contract/golden.json` (`--update` with the Python server) and all three servers in the same pull request.
+6. **Zero-PII Hygiene:** Never commit personal hostnames, real LAN/Tailscale IPs, USB device serials, emails, tokens, or hardcoded user home directories. Use RFC 5737 / RFC 6598 example addresses (`192.168.1.20`, `100.64.0.20`) and generic host labels (`studio-mac`, `desk-pc`, `my-phone`).
 
 ## Pull Request Process
 

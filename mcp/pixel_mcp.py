@@ -486,6 +486,7 @@ DEVICE_CONFIG_HINT = (
 _SESSION_LOCK = threading.Lock()
 _SCRCPY_PROC: Optional[subprocess.Popen] = None
 _ACTIVE_MIRROR_MODE: Optional[str] = None
+_ACTIVE_MIRROR_AUDIO = False
 _SESSION_ID = f"pixel-py-{os.getpid()}"
 
 
@@ -1527,15 +1528,34 @@ def parse_foreground_app(raw: str) -> str:
 
 
 def get_active_mirror_state() -> Dict[str, Any]:
-    global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE
+    global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
     with _SESSION_LOCK:
         if _SCRCPY_PROC is not None and _SCRCPY_PROC.poll() is not None:
             _SCRCPY_PROC = None
             _ACTIVE_MIRROR_MODE = None
+            _ACTIVE_MIRROR_AUDIO = False
         return {
             "active_mirror": _ACTIVE_MIRROR_MODE,
+            "include_audio": _ACTIVE_MIRROR_AUDIO,
             "pid": _SCRCPY_PROC.pid if _SCRCPY_PROC is not None else None,
         }
+
+
+def default_video_codec(cfg: Dict[str, Any]) -> str:
+    return str(cfg.get("default_scrcpy_codec") or ("av1" if os.name == "nt" else "h264"))
+
+
+def build_sessions_snapshot() -> Dict[str, Any]:
+    """One sessions shape for GET /api/v1/sessions, pixel://sessions and pixel_sessions(status), identical in
+    PixelAgentServer.cs / PixelAgentServer.swift. active_mirror uses the pixel_sessions session names."""
+    mir = get_active_mirror_state()
+    return {
+        "ok": True,
+        "active_mirror": mir["active_mirror"],
+        "video_codec": default_video_codec(load_config()),
+        "mirror_includes_audio": mir["include_audio"],
+        "beam_audio": probe_beam_audio(),
+    }
 
 
 # Runs of 4-10 digits, optionally split by single spaces or dashes ("123456", "123-456", "12 34 56"):
@@ -1566,8 +1586,8 @@ def agent_notification_items(items: List[Dict[str, str]], cfg: Dict[str, Any]) -
 
 def build_status_snapshot(refresh: bool = True, include_notifications: bool = False) -> Dict[str, Any]:
     cfg = load_config()
-    beam = probe_beam_audio()
-    mir = get_active_mirror_state()
+    sessions = build_sessions_snapshot()
+    sessions.pop("ok", None)
     serial = resolve_or_reconnect_adb(allow_discovery=refresh) if refresh else resolve_or_reconnect_adb(allow_discovery=False)
 
     telemetry: Dict[str, Any] = {
@@ -1652,12 +1672,9 @@ def build_status_snapshot(refresh: bool = True, include_notifications: bool = Fa
         **telemetry,
         "lan_ip": str(cfg.get("lan_ip") or ""),
         "tailscale_ip": str(cfg.get("tailscale_ip") or ""),
-        "sessions": {
-            "active_mirror": mir["active_mirror"],
-            "mirror_pid": mir["pid"],
-            "video_codec": str(cfg.get("default_scrcpy_codec") or ("av1" if os.name == "nt" else "h264")),
-            "beam_audio": beam,
-        },
+        "sessions": sessions,
+        # DeskPresence is a desktop companion; the headless server reports it as not running.
+        "desk_presence": {"running": False, "enabled": False, "pixel_seen": False, "pixel_rssi": -127.0, "pixel_docked": False},
         "agent_guardrails": {
             "agent_mcp_enabled": bool(cfg.get("agent_mcp_enabled", True)),
             "agent_mcp_port": int(cfg.get("agent_mcp_port") or DEFAULT_MCP_PORT),
@@ -1928,12 +1945,13 @@ def _validate_sdcard_path(remote_path: str) -> Tuple[bool, str]:
 
 
 def _stop_standalone_scrcpy() -> Tuple[bool, str]:
-    global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE
+    global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
     stopped = False
     with _SESSION_LOCK:
         proc = _SCRCPY_PROC
         _SCRCPY_PROC = None
         _ACTIVE_MIRROR_MODE = None
+        _ACTIVE_MIRROR_AUDIO = False
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
@@ -1948,7 +1966,7 @@ def _stop_standalone_scrcpy() -> Tuple[bool, str]:
 
 
 def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
-    global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE
+    global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
     _stop_standalone_scrcpy()
     # A missing or too-old scrcpy fails every mode with only an early exit, so check it first.
     tv = tool_versions()
@@ -2036,7 +2054,62 @@ def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, 
     with _SESSION_LOCK:
         _SCRCPY_PROC = proc
         _ACTIVE_MIRROR_MODE = session
-    return True, {"ok": True, "session": session, "serial": serial, "codec": codec, "pid": proc.pid, "include_audio": include_audio}
+        _ACTIVE_MIRROR_AUDIO = include_audio
+    return True, {
+        "ok": True, "session": session, "message": f"Started {session} ({codec}).", "active_mirror": session,
+        "serial": serial, "codec": codec, "pid": proc.pid, "include_audio": include_audio,
+    }
+
+
+MESH_SSH_KEY_PATH = Path.home() / ".ssh" / "id_ed25519_mesh"
+
+
+def build_termux_ssh_args(host: str, cfg: Dict[str, Any]) -> Optional[List[str]]:
+    """ssh arguments for the Termux sshd, as PixelEngine.cs / PixelEngine.swift build them: the login goes
+    through -l and the host follows "--", so neither can be read as an ssh option. None when either fails
+    validation."""
+    user = str(cfg.get("termux_user") or "").strip()
+    if not is_valid_host(host) or (user and not is_valid_ssh_user(user)):
+        return None
+    try:
+        port = int(cfg.get("termux_ssh_port") or 8022)
+    except (TypeError, ValueError):
+        port = 8022
+    args = ["-p", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-o", "StrictHostKeyChecking=accept-new"]
+    if MESH_SSH_KEY_PATH.is_file():
+        args += ["-i", str(MESH_SSH_KEY_PATH), "-o", "IdentitiesOnly=yes"]
+    if user:
+        args += ["-l", user]
+    return args + ["--", host]
+
+
+def _termux_ssh(remote_cmd: str, stdin_text: Optional[str] = None, timeout: float = 5.0) -> Tuple[bool, str]:
+    """Clipboard tier 2 (Termux sshd :8022), tried on lan_ip then tailscale_ip. Text goes over stdin."""
+    if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+        return False, ""
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return False, ""
+    cfg = load_config()
+    hosts: List[str] = []
+    for h in (str(cfg.get("lan_ip") or "").strip(), str(cfg.get("tailscale_ip") or "").strip()):
+        if h and h not in hosts:
+            hosts.append(h)
+    for host in hosts:
+        args = build_termux_ssh_args(host, cfg)
+        if args is None:
+            continue
+        try:
+            r = subprocess.run(
+                [ssh_bin, *args, remote_cmd],
+                input=(stdin_text.encode("utf-8") if stdin_text is not None else b""),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+            )
+        except Exception:
+            continue
+        if r.returncode == 0:
+            return True, r.stdout.decode("utf-8", errors="replace")
+    return False, ""
 
 
 def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
@@ -2061,6 +2134,10 @@ def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
                     return True, {"ok": True, "tier": "tasker", "chars": len(text)}
         except Exception:
             pass
+
+    ssh_ok, _ = _termux_ssh("termux-clipboard-set", stdin_text=text)
+    if ssh_ok:
+        return True, {"ok": True, "tier": "termux_ssh", "chars": len(text)}
 
     serial = resolve_or_reconnect_adb(allow_discovery=True)
     if serial:
@@ -2098,6 +2175,11 @@ def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
                     return True, {"ok": True, "tier": "tasker", "text": val, "chars": len(val)}
         except Exception:
             pass
+
+    ssh_ok, ssh_out = _termux_ssh("termux-clipboard-get")
+    ssh_val = ssh_out.rstrip("\r\n")
+    if ssh_ok and ssh_val:
+        return True, {"ok": True, "tier": "termux_ssh", "text": ssh_val, "chars": len(ssh_val)}
 
     serial = resolve_or_reconnect_adb(allow_discovery=True)
     if serial:
@@ -2273,7 +2355,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         action = str(args.get("action") or "status").lower()
         session = str(args.get("session") or "screen_off_mirror").lower()
         if action == "status":
-            return True, {"ok": True, "mirror": get_active_mirror_state(), "beam_audio": probe_beam_audio()}
+            return True, build_sessions_snapshot()
         if session == "audio_bridge":
             res = request_beam_audio_action(action)
             return bool(res.get("ok")), res
@@ -2738,7 +2820,7 @@ def read_resource(uri: str) -> Optional[Dict[str, Any]]:
     if uri == "pixel://status":
         data = build_status_snapshot(refresh=False, include_notifications=False)
     elif uri == "pixel://sessions":
-        data = {"ok": True, "mirror": get_active_mirror_state(), "beam_audio": probe_beam_audio()}
+        data = build_sessions_snapshot()
     elif uri == "pixel://devices":
         devs, stale = list_adb_devices_detailed()
         data = {"ok": True, "devices": devs, "stale_offline": stale, "preferred": pick_preferred_serial(devs)}
@@ -3085,7 +3167,7 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, build_status_snapshot(refresh=refresh, include_notifications=False))
             return
         if path == "/api/v1/sessions":
-            self._send_json(200, {"ok": True, "mirror": get_active_mirror_state(), "beam_audio": probe_beam_audio()})
+            self._send_json(200, build_sessions_snapshot())
             return
         if path == "/api/v1/devices":
             devs, stale = list_adb_devices_detailed()

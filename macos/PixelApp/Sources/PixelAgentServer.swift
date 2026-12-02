@@ -508,7 +508,7 @@ final class PixelAgentServer: @unchecked Sendable {
             }
         }
 
-        let activeMirrorVal: Any = m.currentMirrorMode()?.rawValue ?? NSNull()
+        let activeMirrorVal: Any = m.currentMirrorMode()?.sessionName ?? NSNull()
         let df = ISO8601DateFormatter()
         var out: [String: Any] = [
             "ok": true,
@@ -637,7 +637,7 @@ final class PixelAgentServer: @unchecked Sendable {
     private func buildSessionsSnapshot() -> [String: Any] {
         guard let m = model else { return ["ok": false] }
         let beam = m.probeBeamAudioSync()
-        let activeMirrorVal: Any = m.currentMirrorMode()?.rawValue ?? NSNull()
+        let activeMirrorVal: Any = m.currentMirrorMode()?.sessionName ?? NSNull()
         return [
             "ok": true,
             "active_mirror": activeMirrorVal,
@@ -861,7 +861,7 @@ final class PixelAgentServer: @unchecked Sendable {
                 return (st.reachable, [
                     "ok": st.reachable,
                     "message": msg,
-                    "beam_audio": ["reachable": st.reachable, "streaming": st.streaming, "route": st.route, "status": st.status]
+                    "beam_audio": ["reachable": st.reachable, "streaming": st.streaming, "connecting": st.connecting, "route": st.route, "status": st.status]
                 ])
             }
             if action == "stop" {
@@ -898,7 +898,7 @@ final class PixelAgentServer: @unchecked Sendable {
                 maxFpsOverride: maxFps,
                 includeAudioOverride: incAudio
             )
-            let activeVal: Any = m.currentMirrorMode()?.rawValue ?? NSNull()
+            let activeVal: Any = m.currentMirrorMode()?.sessionName ?? NSNull()
             return (ok, ["ok": ok, "session": session, "message": msg, "active_mirror": activeVal])
 
         case "pixel_adb_connection":
@@ -1655,7 +1655,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "x2": ["type": "integer"], "y2": ["type": "integer"],
                         "duration_ms": ["type": "integer"],
                         "text": ["type": "string"],
-                        "keycode": ["type": "string"],
+                        "keycode": ["type": ["string", "integer"], "description": "Android keycode number (e.g. 3=HOME, 4=BACK) or KEYCODE_* name."],
                         "long_press": ["type": "boolean"]
                      ], required: ["action"], idempotent: false),
             toolSpec("pixel_capture", "Capture Device Screenshot or UI XML Hierarchy",
@@ -1792,31 +1792,54 @@ final class PixelAgentServer: @unchecked Sendable {
         ]
     }
 
+    /// OpenAPI 3.1 document; same paths, summaries and request schemas as pixel_mcp.py and PixelAgentServer.cs.
     private func buildOpenApiSchema() -> [String: Any] {
         let base = "http://127.0.0.1:\(port)"
+        func op(_ summary: String, _ response: String) -> [String: Any] {
+            return ["summary": summary, "responses": ["200": ["description": response]]]
+        }
+        var paths: [String: Any] = [
+            "/.well-known/agent.json": ["get": op("Agent discovery manifest", "Manifest JSON")],
+            "/openapi.json": ["get": op("OpenAPI 3.1 schema", "OpenAPI JSON")],
+            "/mcp": ["post": op("Streamable HTTP MCP JSON-RPC 2.0", "JSON-RPC response")],
+            "/api/v1/status": ["get": op("Unified live device & session status", "Status JSON")],
+            "/api/v1/sessions": [
+                "get": op("Active mirror & audio sessions", "Sessions JSON"),
+                "post": op("Control mirror/Flex/Webcam/audio sessions (pixel_sessions)", "Result JSON")
+            ],
+            "/api/v1/devices": ["get": op("Connected ADB devices", "Devices JSON")],
+            "/api/v1/config": [
+                "get": op("Redacted configuration", "Config JSON"),
+                "post": op("Update device endpoint settings (pixel_config); guardrails are user-only", "Result JSON")
+            ],
+            "/api/v1/events": ["get": op("Server-Sent Events live status stream", "text/event-stream")]
+        ]
+        let routeMap: [(String, String)] = [
+            ("/api/v1/adb", "pixel_adb_connection"),
+            ("/api/v1/notifications", "pixel_notifications"),
+            ("/api/v1/clipboard", "pixel_clipboard"),
+            ("/api/v1/apps", "pixel_apps"),
+            ("/api/v1/input", "pixel_input"),
+            ("/api/v1/capture", "pixel_capture"),
+            ("/api/v1/files", "pixel_files"),
+            ("/api/v1/system", "pixel_system"),
+            ("/api/v1/mesh", "pixel_mesh_command")
+        ]
+        for (routePath, tool) in routeMap {
+            paths[routePath] = ["post": op("Invoke \(tool)", "Tool result JSON")]
+        }
+        for t in Self.buildToolsList() {
+            guard let name = t["name"] as? String else { continue }
+            var toolOp = op((t["title"] as? String) ?? "", "Tool result JSON")
+            toolOp["description"] = (t["description"] as? String) ?? ""
+            toolOp["requestBody"] = ["content": ["application/json": ["schema": t["inputSchema"] ?? [String: Any]()]]]
+            paths["/api/v1/tool/\(name)"] = ["post": toolOp]
+        }
         return [
             "openapi": "3.1.0",
             "info": ["title": Self.serverTitle, "version": Self.serverVersion],
             "servers": [["url": base]],
-            "paths": [
-                "/.well-known/agent.json": ["get": ["summary": "Agent discovery manifest"]],
-                "/openapi.json": ["get": ["summary": "OpenAPI 3.1 schema"]],
-                "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0"]],
-                "/api/v1/status": ["get": ["summary": "Unified live status"]],
-                "/api/v1/sessions": ["get": ["summary": "Active sessions"], "post": ["summary": "Control mirror/Flex/Webcam/audio sessions"]],
-                "/api/v1/devices": ["get": ["summary": "ADB devices"]],
-                "/api/v1/config": ["get": ["summary": "Redacted config"], "post": ["summary": "Update device endpoint settings; guardrails are user-only"]],
-                "/api/v1/events": ["get": ["summary": "Live SSE status stream"]],
-                "/api/v1/adb": ["post": ["summary": "Manage ADB connection"]],
-                "/api/v1/notifications": ["post": ["summary": "List/post/dismiss notifications"]],
-                "/api/v1/clipboard": ["post": ["summary": "Get/set clipboard"]],
-                "/api/v1/apps": ["post": ["summary": "List/launch/stop apps & open URLs"]],
-                "/api/v1/input": ["post": ["summary": "Inject tap/swipe/text/keyevent (guarded)"]],
-                "/api/v1/capture": ["post": ["summary": "Capture screenshot or UI XML"]],
-                "/api/v1/files": ["post": ["summary": "Safe /sdcard/ file operations"]],
-                "/api/v1/system": ["post": ["summary": "Device toggles, brightness, power, volume"]],
-                "/api/v1/mesh": ["post": ["summary": "Mesh host config & status probe"]]
-            ]
+            "paths": paths
         ]
     }
 
@@ -1859,6 +1882,8 @@ final class PixelAgentServer: @unchecked Sendable {
         // explicit PIXEL_MCP_TOKEN / agent_remote_token.
         let localTarget = isLoopbackUrl(baseUrl)
         let proxyTimeout = stdioProxyTimeout()
+        // PIXEL_NO_PROXY=1 always answers in this process (as PixelWin.exe --mcp and pixel_mcp.py do).
+        let noProxy = ProcessInfo.processInfo.environment["PIXEL_NO_PROXY"] == "1"
 
         while let rawLine = readLine(strippingNewline: true) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1867,7 +1892,8 @@ final class PixelAgentServer: @unchecked Sendable {
             // 1. Proxy to running Pixel.app HTTP MCP if reachable. Only a failed connect falls back to the
             //    standalone path: once the request was delivered it is never re-run locally, so a slow or
             //    failed Pixel.app call cannot execute its side effects twice.
-            if let url = URL(string: baseUrl + "/mcp"),
+            if !noProxy,
+               let url = URL(string: baseUrl + "/mcp"),
                let body = line.data(using: .utf8) {
                 var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: proxyTimeout)
                 req.httpMethod = "POST"
