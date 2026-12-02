@@ -238,6 +238,7 @@ For optional 5-minute background auto-updates via Scheduled Task:
 ```powershell
 .\windows\install-autoupdate.ps1
 ```
+Run PixelWin and these scripts as your normal user; PixelWin refuses to run elevated and registers its scheduled tasks with `RunLevel Limited`. **Upgrading:** older versions registered `\PixelWin-Tray` / `\PixelWin-Updater` with `RunLevel Highest` when started as administrator. The first elevated start of a newer build (for example the old `Highest` tray task at the next logon, or `build.ps1 -RestartTray`) switches both tasks to `Limited` and restarts the tray unelevated. To do it by hand, run `install-autoupdate.ps1` once from an elevated PowerShell, or delete the tasks in Task Scheduler and turn *Start at Login* / auto-update on again.
 
 #### Cross-Platform Headless / Linux MCP Server
 ```bash

@@ -162,6 +162,14 @@ public sealed class PixelAgentServer : IDisposable
         if (_listener != null || _disposed) return;
         _cts = new CancellationTokenSource();
 
+        // An elevated process must not serve requests from unelevated callers (privilege escalation).
+        if (PixelEngine.IsUacElevated())
+        {
+            StartError = "process is elevated (run PixelWin without administrator rights)";
+            PixelEngine.Log($"[mcp] listener disabled: {StartError}");
+            return;
+        }
+
         string? hostEnv = Environment.GetEnvironmentVariable("PIXEL_MCP_HOST")?.Trim();
         bool wantsAny = hostEnv is "0.0.0.0" or "::" && !string.IsNullOrWhiteSpace(ExplicitToken(_engine));
         IPAddress bindIp = wantsAny ? IPAddress.Any : IPAddress.Loopback;

@@ -1251,11 +1251,102 @@ public sealed class PixelEngine : IDisposable
         catch { return false; }
     }
 
+    // Absolute system paths: an elevated process must never resolve these through the exe directory.
+    private static readonly string PowerShellExePath = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+    private static readonly string SchtasksExePath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+
+    private const int TokenElevationTypeClass = 18;   // TOKEN_INFORMATION_CLASS.TokenElevationType
+    private const int TokenElevationTypeFull = 2;     // TOKEN_ELEVATION_TYPE.TokenElevationTypeFull
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass, out int tokenInformation, int tokenInformationLength, out int returnLength);
+
+    /// <summary>
+    /// True when this process runs with the full token of a UAC split-token administrator ("Run as
+    /// administrator" or a RunLevel Highest task). PixelWin loads code from user-writable locations
+    /// (its own publish folder, update.ps1/build.ps1, the WinGet adb/scrcpy paths), so running it
+    /// elevated would let any process of the same user gain admin rights without a UAC prompt.
+    /// With UAC turned off there is no split token and no integrity boundary, so this stays false.
+    /// </summary>
+    public static bool IsUacElevated()
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            return GetTokenInformation(id.Token, TokenElevationTypeClass, out int type, sizeof(int), out _)
+                && type == TokenElevationTypeFull;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Older builds registered \PixelWin-Tray and \PixelWin-Updater with RunLevel Highest. Switch any
+    /// such task to Limited, keeping its triggers, action and settings. Changing a Highest task needs
+    /// an elevated caller, so this is run from an elevated start. TrayTaskReady is true when the tray
+    /// task exists, now runs Limited and is enabled, so it can be started to relaunch unelevated.
+    /// </summary>
+    public static (bool TrayTaskReady, string Report) DowngradeHighestScheduledTasks()
+    {
+        string ps = $@"
+$ErrorActionPreference = 'Stop'
+$out = @()
+$ready = $false
+foreach ($name in @('{ScheduledTaskName}', '{UpdaterTaskName}')) {{
+    $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if ($null -eq $t) {{ $out += ""$name=absent""; continue }}
+    if ([string]$t.Principal.RunLevel -eq 'Highest') {{
+        try {{
+            $t.Principal.RunLevel = 'Limited'
+            Set-ScheduledTask -InputObject $t | Out-Null
+            $out += ""$name=downgraded""
+        }} catch {{ $out += ""$name=downgrade_failed""; continue }}
+    }} else {{ $out += ""$name="" + [string]$t.Principal.RunLevel }}
+    if ($name -eq '{ScheduledTaskName}') {{
+        # Re-read: only relaunch through a task that really runs Limited, or the restart would loop.
+        $now = Get-ScheduledTask -TaskName $name
+        if ([string]$now.Principal.RunLevel -eq 'Limited' -and [string]$now.State -ne 'Disabled') {{ $ready = $true }}
+    }}
+}}
+$out -join ' '
+if ($ready) {{ 'TRAY_READY' }}";
+        var (ok, stdout) = RunHiddenPowerShellCapture(ps, timeoutMs: 20_000);
+        string report = string.Join(" ", stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(l => l != "TRAY_READY"));
+        bool ready = ok && stdout.Split('\n').Any(l => l.Trim() == "TRAY_READY");
+        return (ready, ok ? report : $"task check failed ({report})");
+    }
+
+    /// <summary>
+    /// Starts \PixelWin-Tray a few seconds from now, after this (elevated) instance has exited and
+    /// released the single-instance mutex. The Task Scheduler starts it with the task's own Limited
+    /// run level, so the new instance runs unelevated.
+    /// </summary>
+    public static bool ScheduleTrayTaskRestart()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(PowerShellExePath)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-WindowStyle");
+            psi.ArgumentList.Add("Hidden");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add($"Start-Sleep -Seconds 4; Start-ScheduledTask -TaskName '{ScheduledTaskName}'");
+            using var p = Process.Start(psi);
+            return p != null;
+        }
+        catch { return false; }
+    }
+
     private static bool IsScheduledTaskEnabled(string taskName = ScheduledTaskName)
     {
         try
         {
-            var psi = new ProcessStartInfo("schtasks.exe", $"/Query /TN \"{taskName}\" /FO LIST")
+            var psi = new ProcessStartInfo(SchtasksExePath, $"/Query /TN \"{taskName}\" /FO LIST")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -1301,10 +1392,12 @@ public sealed class PixelEngine : IDisposable
 
                 if (IsElevatedProcess())
                 {
+                    // PixelWin never needs admin rights: the task always runs Limited, never Highest,
+                    // even when the process registering it is an administrator.
                     string ps = $@"
 $action = New-ScheduledTaskAction -Execute '{exePath.Replace("'", "''")}' -Argument '--tray'
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
-$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel Highest
+$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null";
                     if (RunHiddenPowerShellSync(ps))
@@ -1388,7 +1481,9 @@ Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger 
             {
                 string? script = ResolveUpdateScriptPath();
                 if (string.IsNullOrWhiteSpace(script)) return false;
-                string runLevel = IsElevatedProcess() ? "Highest" : "Limited";
+                // Always Limited: update.ps1 and build.ps1 live in the user-writable checkout, so
+                // running them elevated would hand admin rights to anything that can edit them.
+                const string runLevel = "Limited";
                 string escaped = script.Replace("'", "''");
                 string ps = $@"
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{escaped}""'
@@ -1413,6 +1508,10 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
     public async Task<(bool Ok, string Message)> CheckAndTriggerUpdateAsync(bool checkOnly = false, bool runInline = false, CancellationToken ct = default)
     {
+        // update.ps1 pulls and runs build.ps1 from the user-writable checkout: never run it elevated.
+        if (IsUacElevated())
+            return (false, "Refusing to run the updater from an elevated (administrator) process. Run PixelWin without administrator rights.");
+
         string? script = ResolveUpdateScriptPath();
         if (string.IsNullOrWhiteSpace(script))
             return (false, "Updater script not found (expected windows\\update.ps1).");
@@ -1421,14 +1520,14 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         {
             var args = new List<string> { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script };
             if (checkOnly) args.Add("-CheckOnly");
-            var (rc, stdout, stderr) = await RunProcessAsync("powershell.exe", args, timeoutMs: 120_000, ct: ct);
+            var (rc, stdout, stderr) = await RunProcessAsync(PowerShellExePath, args, timeoutMs: 120_000, ct: ct);
             string detail = !string.IsNullOrWhiteSpace(stdout) ? stdout : stderr;
             return (rc == 0, string.IsNullOrWhiteSpace(detail) ? (rc == 0 ? "Update complete." : $"Update failed (exit {rc}).") : detail);
         }
 
         // Fast ~120ms pre-check first; only spawn detached background updater if an update/restart is needed
         var (checkRc, checkOut, checkErr) = await RunProcessAsync(
-            "powershell.exe",
+            PowerShellExePath,
             new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-CheckOnly" },
             timeoutMs: 8000,
             ct: ct);
@@ -1452,7 +1551,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         // Launch update.ps1 detached so it can safely rebuild and restart PixelWin without killing this IPC reply
         try
         {
-            var psi = new ProcessStartInfo("powershell.exe")
+            var psi = new ProcessStartInfo(PowerShellExePath)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true
@@ -1476,11 +1575,43 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         }
     }
 
+    private static (bool Ok, string Stdout) RunHiddenPowerShellCapture(string script, int timeoutMs)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(PowerShellExePath)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-WindowStyle");
+            psi.ArgumentList.Add("Hidden");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(script);
+            using var p = Process.Start(psi);
+            if (p == null) return (false, "");
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            _ = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return (false, "timed out");
+            }
+            string stdout = stdoutTask.Wait(1000) ? stdoutTask.Result : "";
+            return (p.ExitCode == 0, stdout.Trim());
+        }
+        catch (Exception ex) { return (false, ex.Message); }
+    }
+
     private static bool RunHiddenPowerShellSync(string script)
     {
         try
         {
-            var psi = new ProcessStartInfo("powershell.exe")
+            var psi = new ProcessStartInfo(PowerShellExePath)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,

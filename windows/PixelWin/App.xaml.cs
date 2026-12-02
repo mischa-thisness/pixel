@@ -75,6 +75,14 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // 2b. Never run the tray elevated: it loads code from user-writable paths and would serve
+        //     unelevated callers. Fix old RunLevel Highest tasks, then hand over to an unelevated start.
+        if (PixelEngine.IsUacElevated())
+        {
+            ExitElevatedStart();
+            return;
+        }
+
         _toggleEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ToggleEventName);
         _toggleReg = ThreadPool.RegisterWaitForSingleObject(
             _toggleEvent,
@@ -114,6 +122,27 @@ public partial class App : System.Windows.Application
         {
             _window.ShowFlyout(_tray.TryGetAnchorPoint());
         }
+    }
+
+    private void ExitElevatedStart()
+    {
+        var (trayTaskReady, report) = PixelEngine.DowngradeHighestScheduledTasks();
+        bool relaunching = trayTaskReady && PixelEngine.ScheduleTrayTaskRestart();
+        PixelEngine.Log($"[boot] PixelWin started elevated (pid={Environment.ProcessId}); not running elevated. tasks: {report}; " +
+                        (relaunching ? "restarting unelevated via the \\PixelWin-Tray task" : "no usable \\PixelWin-Tray task to restart from"));
+
+        if (!relaunching)
+        {
+            System.Windows.MessageBox.Show(
+                "PixelWin does not need administrator rights and will not run elevated.\n\n" +
+                "Start it again normally (not with \"Run as administrator\").",
+                "PixelWin",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+
+        // OnExit releases the single-instance mutex before the delayed task start fires.
+        Shutdown(0);
     }
 
     private void UpdateTrayVisuals()

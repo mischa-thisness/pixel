@@ -13,10 +13,20 @@ $ErrorActionPreference = 'Stop'
 $updateScript = Join-Path $PSScriptRoot 'update.ps1'
 $taskName     = 'PixelWin-Updater'
 
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator
-)
-$runLevel = if ($isAdmin) { 'Highest' } else { 'Limited' }
+# Always Limited, even from an elevated shell: update.ps1 and build.ps1 live in this user-writable
+# checkout, so a Highest task would let anything that can edit them run as administrator.
+$runLevel = 'Limited'
+
+$existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($existing -and [string]$existing.Principal.RunLevel -eq 'Highest') {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
+    if (-not $isAdmin) {
+        throw "\$taskName was registered with RunLevel Highest by an older version. Run this script once from an elevated PowerShell to re-register it as Limited (or delete the task in Task Scheduler)."
+    }
+    Write-Host "==> Replacing RunLevel Highest task \$taskName with RunLevel Limited..."
+}
 
 $psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$updateScript`""
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $psArgs

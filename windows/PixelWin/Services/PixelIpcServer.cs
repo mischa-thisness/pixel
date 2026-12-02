@@ -35,6 +35,13 @@ public sealed class PixelIpcServer : IDisposable
     public PixelIpcServer(Func<string, Task<string>> handler)
     {
         _handler = handler;
+        // An elevated tray must not take commands (such as `update`) from unelevated clients.
+        if (PixelEngine.IsUacElevated())
+        {
+            PixelEngine.Log("[ipc] pipe server disabled: process is elevated (run PixelWin without administrator rights)");
+            _loopTask = Task.CompletedTask;
+            return;
+        }
         _loopTask = Task.Run(ListenLoopAsync);
     }
 
@@ -46,7 +53,7 @@ public sealed class PixelIpcServer : IDisposable
             PipeAccessRights.FullControl,
             AccessControlType.Allow));
 
-        // Same user SID works across UAC split-token (unelevated CLI/Raycast -> elevated tray) without opening to other local accounts
+        // Current user SID only, so other local accounts cannot connect. The tray never serves this pipe while elevated.
         SecurityIdentifier? currentUserSid = null;
         try { currentUserSid = WindowsIdentity.GetCurrent().User; } catch { }
         ps.AddAccessRule(new PipeAccessRule(
