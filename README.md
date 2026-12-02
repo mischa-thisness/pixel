@@ -232,6 +232,8 @@ cd pixel\windows
 .\build.ps1
 .\PixelWin\publish\PixelWin.exe --tray
 ```
+PixelWin keeps its preferences and startup status in `%LOCALAPPDATA%\PixelWin\` and its log in `%LOCALAPPDATA%\PixelWin\Logs\pixelwin.log` (`PixelWin.exe status` and `PixelWin.exe help` print the path). Builds before this kept them in `PixelWin\publish\data\`; the first start of a newer build copies the preferences and log across once and leaves the old folder in place.
+
 For optional 5-minute background auto-updates via Scheduled Task:
 ```powershell
 .\windows\install-autoupdate.ps1

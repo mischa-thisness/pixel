@@ -366,7 +366,8 @@ public sealed class PixelIpcServer : IDisposable
         string updLabel = (autoUpdateEnabled ? "On" : "Off") + updSuffix;
 
         if (!t.Connected)
-            return $"Pixel 10 Pro XL: OFFLINE (tray={(trayRunning ? "running" : "standalone")}, mirror={activeMirror?.DisplayLabel() ?? "none"}, beam_audio={(beam.Streaming ? "on" : "off")}, auto_update={updLabel})";
+            return $"Pixel 10 Pro XL: OFFLINE (tray={(trayRunning ? "running" : "standalone")}, mirror={activeMirror?.DisplayLabel() ?? "none"}, beam_audio={(beam.Streaming ? "on" : "off")}, auto_update={updLabel})\n" +
+                   $"  Log: {PixelEngine.LogPath}";
 
         string bat = t.BatteryLevel >= 0 ? $"{t.BatteryLevel}%" : "--";
         string chg = string.IsNullOrEmpty(t.ChargingLabel) ? "" : $" ({t.ChargingLabel})";
@@ -381,7 +382,8 @@ public sealed class PixelIpcServer : IDisposable
         return $"Pixel 10 Pro XL [{t.TransportLabel} · {t.Serial}]\n" +
                $"  Battery: {bat}{chg}{tmp} | Screen: {scr} · {lck}\n" +
                $"  WarpKM: {warp} | Mirror: {mir} ({(prefs?.VideoCodec ?? "av1").ToUpperInvariant()}) | Beam Audio: {aud} | DeskPresence: {dp}\n" +
-               $"  Notifications: {t.Notifications.Count} | Tray: {(trayRunning ? "Running" : "Standalone")} | Auto-Update: {updLabel}";
+               $"  Notifications: {t.Notifications.Count} | Tray: {(trayRunning ? "Running" : "Standalone")} | Auto-Update: {updLabel}\n" +
+               $"  Log: {PixelEngine.LogPath}";
     }
 
     public static string FormatNotifications(PixelTelemetry t, bool json, bool unredacted = true)
@@ -419,8 +421,8 @@ public sealed class PixelIpcServer : IDisposable
         }
     }
 
-    private const string HelpText =
-"""
+    private static string HelpText =>
+$"""
 PixelWin — Android & Pixel Windows 11 Tray, Mirroring & MCP Suite (v1.4.0)
 
 Usage:
@@ -446,6 +448,10 @@ Usage:
 
 Global Hotkey (when tray is running):
   Ctrl+Alt+P                                      Toggle PixelWin Flyout
+
+Files:
+  Preferences / status                            {PixelEngine.DataDir}
+  Log                                             {PixelEngine.LogPath}
 """;
 
     public void Dispose()

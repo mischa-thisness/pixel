@@ -37,10 +37,52 @@ public sealed class PixelEngine : IDisposable
     private static readonly string MeshSshKeyPath = Path.Combine(UserHome, ".ssh", "id_ed25519_mesh");
     private static readonly string SshExePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
 
-    public static string DataDir => Path.Combine(AppContext.BaseDirectory, "data");
+    /// <summary>
+    /// Per-user state lives in %LOCALAPPDATA%\PixelWin (prefs, status) and %LOCALAPPDATA%\PixelWin\Logs,
+    /// never next to the executable: the exe usually sits inside the git checkout (publish\), where
+    /// `git clean` or a rebuild would wipe it, and a read-only install location would make it unwritable.
+    /// </summary>
+    public static string DataDir => DataDirs.Value.Data;
+    public static string LogDir => DataDirs.Value.Logs;
     public static string PrefsPath => Path.Combine(DataDir, "pixelwin-prefs.json");
     public static string StatusPath => Path.Combine(DataDir, "pixelwin-status.json");
-    public static string LogPath => Path.Combine(DataDir, "pixelwin.log");
+    public static string LogPath => Path.Combine(LogDir, "pixelwin.log");
+
+    /// <summary>Where builds before this change kept prefs, status and logs (publish\data).</summary>
+    private static string LegacyDataDir => Path.Combine(AppContext.BaseDirectory, "data");
+
+    private static readonly Lazy<(string Data, string Logs)> DataDirs = new(InitDataDirs, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static (string Data, string Logs) InitDataDirs()
+    {
+        string localAppData = "";
+        try { localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); } catch { }
+        if (string.IsNullOrWhiteSpace(localAppData))
+            return (LegacyDataDir, LegacyDataDir);
+
+        string data = Path.Combine(localAppData, "PixelWin");
+        string logs = Path.Combine(data, "Logs");
+        try
+        {
+            Directory.CreateDirectory(logs);
+            MigrateLegacyFile(Path.Combine(LegacyDataDir, "pixelwin-prefs.json"), Path.Combine(data, "pixelwin-prefs.json"));
+            MigrateLegacyFile(Path.Combine(LegacyDataDir, "pixelwin.log"), Path.Combine(logs, "pixelwin.log"));
+            MigrateLegacyFile(Path.Combine(LegacyDataDir, "pixelwin.log.1"), Path.Combine(logs, "pixelwin.log.1"));
+        }
+        catch { }
+        return (data, logs);
+    }
+
+    /// <summary>One-time copy from the old publish\data location; never overwrites newer state.</summary>
+    private static void MigrateLegacyFile(string from, string to)
+    {
+        try
+        {
+            if (File.Exists(from) && !File.Exists(to))
+                File.Copy(from, to, overwrite: false);
+        }
+        catch { }
+    }
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
@@ -1872,7 +1914,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         {
             try
             {
-                Directory.CreateDirectory(DataDir);
+                Directory.CreateDirectory(LogDir);
                 if (File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
                 {
                     string rotated = LogPath + ".1";
