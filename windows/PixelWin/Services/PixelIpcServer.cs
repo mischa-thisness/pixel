@@ -140,7 +140,10 @@ public sealed class PixelIpcServer : IDisposable
         }
         if (primary == "mcp")
         {
-            return PixelAgentServer.RunStdioMcp();
+            // RunCli is called from App.OnStartup on the WPF dispatcher thread. The stdio loop blocks on
+            // async engine calls, so it must run on a thread-pool thread with no SynchronizationContext,
+            // or the first adb/HTTP-backed tool call deadlocks waiting for the blocked dispatcher.
+            return Task.Run(PixelAgentServer.RunStdioMcp).GetAwaiter().GetResult();
         }
         if (primary == "mcp-config")
         {

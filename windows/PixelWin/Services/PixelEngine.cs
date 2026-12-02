@@ -415,7 +415,7 @@ public sealed class PixelEngine : IDisposable
         {
             if (stdinText != null)
             {
-                await proc.StandardInput.WriteAsync(stdinText);
+                await proc.StandardInput.WriteAsync(stdinText).ConfigureAwait(false);
             }
             proc.StandardInput.Close();
         }
@@ -429,7 +429,7 @@ public sealed class PixelEngine : IDisposable
 
         try
         {
-            await proc.WaitForExitAsync(cts.Token);
+            await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -437,8 +437,8 @@ public sealed class PixelEngine : IDisposable
             return (-2, "", "timed out");
         }
 
-        string stdout = await stdoutTask;
-        string stderr = await stderrTask;
+        string stdout = await stdoutTask.ConfigureAwait(false);
+        string stderr = await stderrTask.ConfigureAwait(false);
         return (proc.ExitCode, stdout.TrimEnd('\r', '\n'), stderr.TrimEnd('\r', '\n'));
     }
 
@@ -450,7 +450,7 @@ public sealed class PixelEngine : IDisposable
 
     public async Task<string?> ResolveOrReconnectAdbAsync(bool allowDiscovery, CancellationToken ct = default)
     {
-        var (online, staleOfflineTcp) = await ListAdbDevicesAsync(ct);
+        var (online, staleOfflineTcp) = await ListAdbDevicesAsync(ct).ConfigureAwait(false);
         string? preferred = PickPreferredSerial(online);
         if (preferred != null)
         {
@@ -463,11 +463,11 @@ public sealed class PixelEngine : IDisposable
 
         // Clean up ghost offline wireless endpoints from prior port rotations
         foreach (string stale in staleOfflineTcp)
-            _ = await RunAdbAsync(new[] { "disconnect", stale }, timeoutMs: 1500, ct: ct);
+            _ = await RunAdbAsync(new[] { "disconnect", stale }, timeoutMs: 1500, ct: ct).ConfigureAwait(false);
 
         // Auto-discover Pixel rotating Android Wireless Debugging TLS port via native `adb mdns services`
         var targets = new List<string>();
-        var (_, mdnsOut, _) = await RunAdbAsync(new[] { "mdns", "services" }, timeoutMs: 4000, ct: ct);
+        var (_, mdnsOut, _) = await RunAdbAsync(new[] { "mdns", "services" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
         foreach (string line in mdnsOut.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             string trimmed = line.Trim();
@@ -505,11 +505,11 @@ public sealed class PixelEngine : IDisposable
 
         foreach (string target in targets)
         {
-            var (rc, outStr, _) = await RunAdbAsync(new[] { "connect", target }, timeoutMs: 2500, ct: ct);
+            var (rc, outStr, _) = await RunAdbAsync(new[] { "connect", target }, timeoutMs: 2500, ct: ct).ConfigureAwait(false);
             if (rc == 0 && (outStr.Contains("connected to", StringComparison.OrdinalIgnoreCase)
                          || outStr.Contains("already connected", StringComparison.OrdinalIgnoreCase)))
             {
-                var (updated, _) = await ListAdbDevicesAsync(ct);
+                var (updated, _) = await ListAdbDevicesAsync(ct).ConfigureAwait(false);
                 string? found = PickPreferredSerial(updated);
                 if (found != null)
                 {
@@ -519,7 +519,7 @@ public sealed class PixelEngine : IDisposable
             }
         }
 
-        var (finalOnline, _) = await ListAdbDevicesAsync(ct);
+        var (finalOnline, _) = await ListAdbDevicesAsync(ct).ConfigureAwait(false);
         string? finalFound = PickPreferredSerial(finalOnline);
         if (finalFound != null) _lastActiveSerial = finalFound;
         return finalFound;
@@ -529,7 +529,7 @@ public sealed class PixelEngine : IDisposable
     {
         var online = new List<string>();
         var staleOfflineTcp = new List<string>();
-        var (_, outStr, _) = await RunAdbAsync(new[] { "devices" }, timeoutMs: 4000, ct: ct);
+        var (_, outStr, _) = await RunAdbAsync(new[] { "devices" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
         foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
         {
             var parts = Regex.Split(rawLine.Trim(), @"\s+");
@@ -589,7 +589,7 @@ public sealed class PixelEngine : IDisposable
         var devices = new List<Dictionary<string, string>>();
         var stale = new List<string>();
         var online = new List<string>();
-        var (_, outStr, _) = await RunAdbAsync(new[] { "devices", "-l" }, timeoutMs: 4000, ct: ct);
+        var (_, outStr, _) = await RunAdbAsync(new[] { "devices", "-l" }, timeoutMs: 4000, ct: ct).ConfigureAwait(false);
         foreach (string rawLine in outStr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
         {
             var parts = Regex.Split(rawLine.Trim(), @"\s+");
@@ -623,7 +623,7 @@ public sealed class PixelEngine : IDisposable
 
     public async Task<PixelTelemetry> ProbeTelemetryAsync(bool allowDiscovery = true, CancellationToken ct = default)
     {
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery, ct);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial))
         {
             return new PixelTelemetry
@@ -642,7 +642,7 @@ public sealed class PixelEngine : IDisposable
             "echo ===WARP===; ps -A | grep -q '[w]arpkm-android' && echo RUNNING || echo STOPPED; " +
             $"echo ===NOTIF===; dumpsys notification{notifFlag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 240";
 
-        var (rc, outStr, _) = await RunAdbAsync(new[] { "-s", serial, "shell", shellProbe }, timeoutMs: 7000, ct: ct);
+        var (rc, outStr, _) = await RunAdbAsync(new[] { "-s", serial, "shell", shellProbe }, timeoutMs: 7000, ct: ct).ConfigureAwait(false);
         if (rc != 0 && string.IsNullOrWhiteSpace(outStr))
         {
             return new PixelTelemetry
@@ -874,7 +874,7 @@ public sealed class PixelEngine : IDisposable
     {
         StopMirror(killExternal: false);
 
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true, ct);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial))
         {
             string err = "Pixel unreachable — check USB, LAN Wi-Fi, or Tailscale Wireless Debugging.";
@@ -891,7 +891,7 @@ public sealed class PixelEngine : IDisposable
         string camRes = !string.IsNullOrWhiteSpace(resolutionOverride) ? resolutionOverride.Trim() : "1920x1080";
 
         // Live anti-collision check against BeamWin's native Pixel audio mixer (127.0.0.1:18420)
-        var liveBeam = await ProbeBeamAudioAsync(ct);
+        var liveBeam = await ProbeBeamAudioAsync(ct).ConfigureAwait(false);
         BeamAudioStateChanged?.Invoke(liveBeam);
         bool beamAudioBusy = liveBeam.Streaming;
         bool includeAudio = !beamAudioBusy && (includeAudioOverride ?? Prefs.MirrorIncludesAudio);
@@ -1036,7 +1036,7 @@ public sealed class PixelEngine : IDisposable
             MirrorStateChanged?.Invoke(mode);
 
         // Give scrcpy 450ms to surface instant startup failures (e.g. disconnected device)
-        await Task.Delay(450, ct);
+        await Task.Delay(450, ct).ConfigureAwait(false);
         bool hasExitedNow = Volatile.Read(ref exitedFlag) != 0;
         if (!hasExitedNow)
         {
@@ -1084,9 +1084,9 @@ public sealed class PixelEngine : IDisposable
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(timeoutMs);
             using var req = new HttpRequestMessage(method, BeamApiBase + path);
-            using var resp = await SharedHttp.SendAsync(req, cts.Token);
+            using var resp = await SharedHttp.SendAsync(req, cts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
-            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             return new BeamPixelAudioState
@@ -1106,17 +1106,17 @@ public sealed class PixelEngine : IDisposable
 
     public async Task<BeamPixelAudioState> ProbeBeamAudioAsync(CancellationToken ct = default)
     {
-        var st = await RequestBeamAudioAsync("/pixel-audio", HttpMethod.Get, timeoutMs: 450, ct: ct);
+        var st = await RequestBeamAudioAsync("/pixel-audio", HttpMethod.Get, timeoutMs: 450, ct: ct).ConfigureAwait(false);
         return st ?? new BeamPixelAudioState { Reachable = false };
     }
 
     public async Task<(BeamPixelAudioState State, string Message)> ControlBeamAudioAsync(string action, CancellationToken ct = default)
     {
         string norm = action.ToLowerInvariant();
-        if (norm == "toggle") return await ToggleBeamAudioAsync(ct);
+        if (norm == "toggle") return await ToggleBeamAudioAsync(ct).ConfigureAwait(false);
         string path = norm == "start" ? "/pixel-audio/start" : (norm == "stop" ? "/pixel-audio/stop" : "/pixel-audio");
         HttpMethod method = path == "/pixel-audio" ? HttpMethod.Get : HttpMethod.Post;
-        var st = await RequestBeamAudioAsync(path, method, timeoutMs: 1000, ct: ct);
+        var st = await RequestBeamAudioAsync(path, method, timeoutMs: 1000, ct: ct).ConfigureAwait(false);
         if (st != null)
         {
             BeamAudioStateChanged?.Invoke(st);
@@ -1127,18 +1127,18 @@ public sealed class PixelEngine : IDisposable
 
     public async Task<(BeamPixelAudioState State, string Banner)> ToggleBeamAudioAsync(CancellationToken ct = default)
     {
-        var st = await RequestBeamAudioAsync("/pixel-audio/toggle", HttpMethod.Post, timeoutMs: 1000, ct: ct);
+        var st = await RequestBeamAudioAsync("/pixel-audio/toggle", HttpMethod.Post, timeoutMs: 1000, ct: ct).ConfigureAwait(false);
         if (st == null)
         {
             // Try starting BeamWin tray silently via its Scheduled Task if not running
-            _ = await RunProcessAsync("schtasks.exe", new[] { "/Run", "/TN", "BeamWin-Tray" }, timeoutMs: 3000, ct: ct);
+            _ = await RunProcessAsync("schtasks.exe", new[] { "/Run", "/TN", "BeamWin-Tray" }, timeoutMs: 3000, ct: ct).ConfigureAwait(false);
             for (int i = 0; i < 12; i++)
             {
-                await Task.Delay(200, ct);
-                var probe = await RequestBeamAudioAsync("/pixel-audio", HttpMethod.Get, timeoutMs: 350, ct: ct);
+                await Task.Delay(200, ct).ConfigureAwait(false);
+                var probe = await RequestBeamAudioAsync("/pixel-audio", HttpMethod.Get, timeoutMs: 350, ct: ct).ConfigureAwait(false);
                 if (probe != null)
                 {
-                    st = await RequestBeamAudioAsync("/pixel-audio/start", HttpMethod.Post, timeoutMs: 1000, ct: ct);
+                    st = await RequestBeamAudioAsync("/pixel-audio/start", HttpMethod.Post, timeoutMs: 1000, ct: ct).ConfigureAwait(false);
                     break;
                 }
             }
@@ -1203,9 +1203,9 @@ public sealed class PixelEngine : IDisposable
 
         if (!string.IsNullOrEmpty(exePath))
         {
-            var (rc, _, _) = await RunProcessAsync(exePath, new[] { flag }, timeoutMs: 3000, ct: ct);
+            var (rc, _, _) = await RunProcessAsync(exePath, new[] { flag }, timeoutMs: 3000, ct: ct).ConfigureAwait(false);
             applied = rc == 0;
-            await Task.Delay(280, ct);
+            await Task.Delay(280, ct).ConfigureAwait(false);
         }
         else
         {
@@ -1222,7 +1222,7 @@ public sealed class PixelEngine : IDisposable
                         node[key] = enable;
                         File.WriteAllText(cfgPath, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                         applied = true;
-                        await Task.Delay(1100, ct);
+                        await Task.Delay(1100, ct).ConfigureAwait(false);
                     }
                 }
             }
@@ -1520,7 +1520,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         {
             var args = new List<string> { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script };
             if (checkOnly) args.Add("-CheckOnly");
-            var (rc, stdout, stderr) = await RunProcessAsync(PowerShellExePath, args, timeoutMs: 120_000, ct: ct);
+            var (rc, stdout, stderr) = await RunProcessAsync(PowerShellExePath, args, timeoutMs: 120_000, ct: ct).ConfigureAwait(false);
             string detail = !string.IsNullOrWhiteSpace(stdout) ? stdout : stderr;
             return (rc == 0, string.IsNullOrWhiteSpace(detail) ? (rc == 0 ? "Update complete." : $"Update failed (exit {rc}).") : detail);
         }
@@ -1530,7 +1530,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             PowerShellExePath,
             new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-CheckOnly" },
             timeoutMs: 8000,
-            ct: ct);
+            ct: ct).ConfigureAwait(false);
 
         if (checkRc != 0)
         {
@@ -1690,15 +1690,15 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         {
             using var client = new NamedPipeClientStream(".", "WarpKMWin_IPC_v1", PipeDirection.InOut, PipeOptions.Asynchronous);
             using var cts = new CancellationTokenSource(timeoutMs);
-            await client.ConnectAsync(cts.Token);
+            await client.ConnectAsync(cts.Token).ConfigureAwait(false);
 
             byte[] req = Utf8NoBom.GetBytes(command + "\n");
-            await client.WriteAsync(req, cts.Token);
+            await client.WriteAsync(req, cts.Token).ConfigureAwait(false);
 
             using var ms = new MemoryStream();
             var buf = new byte[2048];
             int n;
-            while ((n = await client.ReadAsync(buf, cts.Token)) > 0)
+            while ((n = await client.ReadAsync(buf, cts.Token).ConfigureAwait(false)) > 0)
             {
                 ms.Write(buf, 0, n);
             }
@@ -1712,15 +1712,15 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
     public async Task<string> JumpCursorToPixelAsync()
     {
-        string? reply = await SendWarpKmIpcAsync("jump pixel", timeoutMs: 2500);
+        string? reply = await SendWarpKmIpcAsync("jump pixel", timeoutMs: 2500).ConfigureAwait(false);
         if (reply == null)
             return "WarpKMWin is not running — launch WarpKMWin to warp cursor.";
 
         if (reply.Contains("offline", StringComparison.OrdinalIgnoreCase))
         {
-            _ = await SendWarpKmIpcAsync("pixel-start", timeoutMs: 8000);
-            await Task.Delay(1300);
-            string? retry = await SendWarpKmIpcAsync("jump pixel", timeoutMs: 2500);
+            _ = await SendWarpKmIpcAsync("pixel-start", timeoutMs: 8000).ConfigureAwait(false);
+            await Task.Delay(1300).ConfigureAwait(false);
+            string? retry = await SendWarpKmIpcAsync("jump pixel", timeoutMs: 2500).ConfigureAwait(false);
             return retry != null && retry.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase)
                 ? "WarpKM cursor live on Pixel! (Ctrl+Alt+Win+Esc to release)"
                 : "Started Pixel WarpKM peer — wait 1s & click Warp again.";
@@ -1733,7 +1733,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
     public async Task<string> RestartWarpPeerAsync()
     {
-        string? reply = await SendWarpKmIpcAsync("pixel-start", timeoutMs: 8000);
+        string? reply = await SendWarpKmIpcAsync("pixel-start", timeoutMs: 8000).ConfigureAwait(false);
         if (reply == null)
             return "WarpKMWin not reachable on IPC pipe — launch WarpKMWin first.";
         if (reply.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase))
@@ -1747,22 +1747,22 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
     public async Task<string> SendKeyEventAsync(int keyCode, string label, bool longPress = false)
     {
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline — click Reconnect.";
 
         var cmd = longPress
             ? new[] { "-s", serial, "shell", "input", "keyevent", "--longpress", keyCode.ToString(CultureInfo.InvariantCulture) }
             : new[] { "-s", serial, "shell", "input", "keyevent", keyCode.ToString(CultureInfo.InvariantCulture) };
 
-        var (rc, _, err) = await RunAdbAsync(cmd, timeoutMs: 4000);
+        var (rc, _, err) = await RunAdbAsync(cmd, timeoutMs: 4000).ConfigureAwait(false);
         return rc == 0 ? label : $"Keyevent failed: {err}";
     }
 
     public async Task<string> MediaPlayPauseAsync()
     {
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline.";
-        var (rc, _, err) = await RunAdbAsync(new[] { "-s", serial, "shell", "cmd", "media_session", "dispatch", "play-pause" }, 4000);
+        var (rc, _, err) = await RunAdbAsync(new[] { "-s", serial, "shell", "cmd", "media_session", "dispatch", "play-pause" }, 4000).ConfigureAwait(false);
         return rc == 0 ? "Toggled Pixel media play/pause" : $"Media toggle failed: {err}";
     }
 
@@ -1772,22 +1772,22 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             return "Windows clipboard is empty.";
 
         // Tier 1: Tasker HTTP (:1821)
-        if (await TryTaskerPostAsync("/clipboard/set", new { text }))
+        if (await TryTaskerPostAsync("/clipboard/set", new { text }).ConfigureAwait(false))
             return $"Sent {text.Length} chars to Pixel clipboard (Tasker)";
 
         // Tier 2: Termux SSH (:8022) via stdin (safe for arbitrary unicode/quotes)
-        var (sshOk, _) = await TryTermuxSshAsync("termux-clipboard-set", stdinText: text, timeoutMs: 5000);
+        var (sshOk, _) = await TryTermuxSshAsync("termux-clipboard-set", stdinText: text, timeoutMs: 5000).ConfigureAwait(false);
         if (sshOk)
             return $"Sent {text.Length} chars to Pixel clipboard (Termux)";
 
         // Tier 3: Mobilerun / Droidrun Portal ContentProvider over ADB
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(serial))
         {
             string escaped = text.Replace("'", "'\"'\"'");
             var (rc, outStr, errStr) = await RunAdbAsync(
                 new[] { "-s", serial, "shell", $"content call --uri content://com.droidrun.portal/ --method set_clipboard --arg '{escaped}'" },
-                timeoutMs: 5000);
+                timeoutMs: 5000).ConfigureAwait(false);
             if (rc == 0 && !outStr.Contains("Could not find provider", StringComparison.OrdinalIgnoreCase)
                         && !errStr.Contains("Could not find provider", StringComparison.OrdinalIgnoreCase))
             {
@@ -1801,22 +1801,22 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
     public async Task<(bool Ok, string Text, string Status)> PullClipboardFromPixelAsync()
     {
         // Tier 1: Tasker HTTP (:1821)
-        string? taskerClip = await TryTaskerGetClipboardAsync();
+        string? taskerClip = await TryTaskerGetClipboardAsync().ConfigureAwait(false);
         if (!string.IsNullOrEmpty(taskerClip))
             return (true, taskerClip, $"Pulled {taskerClip.Length} chars from Pixel (Tasker)");
 
         // Tier 2: Termux SSH (:8022)
-        var (sshOk, sshOut) = await TryTermuxSshAsync("termux-clipboard-get", stdinText: null, timeoutMs: 5000);
+        var (sshOk, sshOut) = await TryTermuxSshAsync("termux-clipboard-get", stdinText: null, timeoutMs: 5000).ConfigureAwait(false);
         if (sshOk && !string.IsNullOrEmpty(sshOut))
             return (true, sshOut, $"Pulled {sshOut.Length} chars from Pixel (Termux)");
 
         // Tier 3: Portal ContentProvider over ADB
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(serial))
         {
             var (rc, outStr, _) = await RunAdbAsync(
                 new[] { "-s", serial, "shell", "content call --uri content://com.droidrun.portal/ --method get_clipboard" },
-                timeoutMs: 5000);
+                timeoutMs: 5000).ConfigureAwait(false);
             int idx = outStr.IndexOf("result=", StringComparison.OrdinalIgnoreCase);
             if (rc == 0 && idx >= 0)
             {
@@ -1874,11 +1874,11 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
     public async Task<string> LaunchPackageOnPixelAsync(string packageName, string? displayName = null)
     {
         if (string.IsNullOrWhiteSpace(packageName)) return "No package specified.";
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline.";
         var (rc, _, err) = await RunAdbAsync(
             new[] { "-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1" },
-            timeoutMs: 5000);
+            timeoutMs: 5000).ConfigureAwait(false);
         string shown = string.IsNullOrWhiteSpace(displayName) ? packageName : displayName;
         return rc == 0 ? $"Opened {shown} on Pixel" : $"Launch failed for {packageName}: {err}";
     }
@@ -1888,13 +1888,13 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         if (string.IsNullOrWhiteSpace(item.Key))
             return "Notification key unavailable for dismissal.";
 
-        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true);
+        string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial)) return "Pixel offline.";
 
         string escapedKey = item.Key.Replace("'", "'\"'\"'");
         var (rc, outStr, errStr) = await RunAdbAsync(
             new[] { "-s", serial, "shell", $"cmd notification snooze --for 86400000 '{escapedKey}'" },
-            timeoutMs: 5000);
+            timeoutMs: 5000).ConfigureAwait(false);
 
         bool hasErr = errStr.Contains("Exception", StringComparison.OrdinalIgnoreCase)
                    || outStr.Contains("Exception", StringComparison.OrdinalIgnoreCase)
@@ -1944,7 +1944,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
                     req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
                     req.Headers.TryAddWithoutValidation("X-Token", token);
                 }
-                using var resp = await SharedHttp.SendAsync(req);
+                using var resp = await SharedHttp.SendAsync(req).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                     return true;
             }
@@ -1967,9 +1967,9 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
                     req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
                     req.Headers.TryAddWithoutValidation("X-Token", token);
                 }
-                using var resp = await SharedHttp.SendAsync(req);
+                using var resp = await SharedHttp.SendAsync(req).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) continue;
-                string body = (await resp.Content.ReadAsStringAsync()).TrimEnd('\r', '\n');
+                string body = (await resp.Content.ReadAsStringAsync().ConfigureAwait(false)).TrimEnd('\r', '\n');
                 if (string.IsNullOrEmpty(body)) continue;
                 if (body.TrimStart().StartsWith('{'))
                 {
@@ -2031,7 +2031,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             }
             args.Add(remoteCmd);
 
-            var (rc, stdout, _) = await RunProcessAsync(sshBin, args, timeoutMs, stdinText);
+            var (rc, stdout, _) = await RunProcessAsync(sshBin, args, timeoutMs, stdinText).ConfigureAwait(false);
             if (rc == 0)
                 return (true, stdout);
         }
