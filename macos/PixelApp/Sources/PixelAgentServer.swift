@@ -558,11 +558,48 @@ final class PixelAgentServer: @unchecked Sendable {
             ]
         ]
         if includeNotifications {
-            out["notifications"] = t.notifications.map { n in
+            // Agents get their own probe: the menu bar telemetry follows the desktop redaction setting.
+            let items = (t.connected && !t.serial.isEmpty) ? listAgentNotifications(serial: t.serial, cfg: cfg, limit: 25).items : []
+            out["notifications"] = items.map { n in
                 ["id": n.id, "key": n.key, "package": n.package, "app": n.app, "title": n.title, "text": n.text]
             }
         }
         return out
+    }
+
+    /// Runs of 4-10 digits, optionally split by single spaces or dashes: the shape of one-time codes.
+    /// Keep identical to NOTIFICATION_CODE_RE in mcp/pixel_mcp.py and PixelAgentServer.cs.
+    private static let notificationCodeRegex = try? NSRegularExpression(pattern: #"(?<![0-9])[0-9](?:[ -]?[0-9]){3,9}(?![0-9])"#)
+    private static let notificationCodeMask = "[code hidden]"
+
+    static func maskNotificationCodes(_ text: String) -> String {
+        guard let re = notificationCodeRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return re.stringByReplacingMatches(in: text, options: [], range: range,
+                                           withTemplate: NSRegularExpression.escapedTemplate(for: notificationCodeMask))
+    }
+
+    /// Notifications as agents see them: Android's redacted view unless the user set
+    /// agent_unredacted_notifications (independent of the desktop unredacted_notifications), and
+    /// digit codes masked unless the user turned agent_mask_notification_codes off.
+    private func listAgentNotifications(serial: String, cfg: PixelBridgeConfig, limit: Int) -> (ok: Bool, items: [PixelNotificationItem], error: String) {
+        guard let m = model else { return (false, [], "model_unavailable") }
+        let flag = cfg.agentUnredactedNotifications ? " --noredact" : ""
+        let (rc, out, err) = m.runAdb([
+            "-s", serial, "shell",
+            "dumpsys notification\(flag) | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"
+        ], timeoutSec: 7.0)
+        if rc != 0 && out.isEmpty {
+            return (false, [], err)
+        }
+        var items = PixelModel.parseNotifications(out.components(separatedBy: "\n"), maxItems: limit)
+        if cfg.agentMaskNotificationCodes {
+            items = items.map { n in
+                PixelNotificationItem(id: n.id, key: n.key, package: n.package, app: n.app,
+                                      title: Self.maskNotificationCodes(n.title), text: Self.maskNotificationCodes(n.text))
+            }
+        }
+        return (true, items, "")
     }
 
     private func buildSessionsSnapshot() -> [String: Any] {
@@ -774,22 +811,19 @@ final class PixelAgentServer: @unchecked Sendable {
             case "list":
                 let limit = max(1, min(100, (args["limit"] as? Int) ?? 25))
                 let pkgFilter = ((args["package"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let flag = cfg.unredactedNotifications ? " --noredact" : ""
-                let (rc, out, err) = m.runAdb([
-                    "-s", serial, "shell",
-                    "dumpsys notification\(flag) | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"
-                ], timeoutSec: 7.0)
-                if rc != 0 && out.isEmpty {
-                    return (false, ["ok": false, "error": "dumpsys_failed: \(err)"])
+                let listed = listAgentNotifications(serial: serial, cfg: cfg, limit: limit)
+                if !listed.ok {
+                    return (false, ["ok": false, "error": "dumpsys_failed: \(listed.error)"])
                 }
-                var items = PixelModel.parseNotifications(out.components(separatedBy: "\n"), maxItems: limit)
+                var items = listed.items
                 if !pkgFilter.isEmpty {
                     items = items.filter {
                         $0.package.lowercased().contains(pkgFilter) || $0.app.lowercased().contains(pkgFilter)
                     }
                 }
                 let arr = items.map { ["id": $0.id, "key": $0.key, "package": $0.package, "app": $0.app, "title": $0.title, "text": $0.text] }
-                return (true, ["ok": true, "count": arr.count, "unredacted": cfg.unredactedNotifications, "notifications": arr])
+                return (true, ["ok": true, "count": arr.count, "unredacted": cfg.agentUnredactedNotifications,
+                               "codes_masked": cfg.agentMaskNotificationCodes, "notifications": arr])
             case "post":
                 let title = ((args["title"] as? String) ?? "Pixel Agent").trimmingCharacters(in: .whitespacesAndNewlines)
                 let text = ((args["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1436,7 +1470,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "serial": ["type": "string"]
                      ], required: ["action"]),
             toolSpec("pixel_notifications", "Read, Post & Dismiss Android Notifications",
-                     "List active notifications, post a local notification, or dismiss/snooze by key.",
+                     "List active notifications, post a local notification, or dismiss/snooze by key. Listed text is Android's redacted view unless the user enabled agent_unredacted_notifications, and digit codes are masked unless the user disabled agent_mask_notification_codes.",
                      [
                         "action": ["type": "string", "enum": ["list", "post", "dismiss"]],
                         "limit": ["type": "integer"],

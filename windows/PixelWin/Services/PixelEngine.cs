@@ -106,7 +106,9 @@ public sealed class PixelEngine : IDisposable
         AgentAllowConnectionChanges = false,
         AgentAllowDeviceConfig = false,
         AgentAllowMeshConfig = false,
-        UnredactedNotifications = false
+        UnredactedNotifications = false,
+        AgentUnredactedNotifications = false,
+        AgentMaskNotificationCodes = true
     };
 
     public void LoadConfig()

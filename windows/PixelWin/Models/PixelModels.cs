@@ -145,8 +145,9 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("default_scrcpy_codec")]
     public string DefaultScrcpyCodec { get; set; } = "av1";
 
+    /// <summary>User-only: show unredacted notification text in the tray UI and CLI. Off by default.</summary>
     [JsonPropertyName("unredacted_notifications")]
-    public bool UnredactedNotifications { get; set; } = true;
+    public bool UnredactedNotifications { get; set; } = false;
 
     [JsonPropertyName("warpkm_peers")]
     public string WarpkmPeers { get; set; } = "";
@@ -185,6 +186,14 @@ public sealed class PixelBridgeConfig
     /// <summary>User-only: lets pixel_mesh_command set_host / remove_host change mesh_hosts. Off by default.</summary>
     [JsonPropertyName("agent_allow_mesh_config")]
     public bool AgentAllowMeshConfig { get; set; } = false;
+
+    /// <summary>User-only: hand agents unredacted notification text (independent of unredacted_notifications). Off by default.</summary>
+    [JsonPropertyName("agent_unredacted_notifications")]
+    public bool AgentUnredactedNotifications { get; set; } = false;
+
+    /// <summary>User-only: mask digit codes (one-time codes) in notification text handed to agents. On by default.</summary>
+    [JsonPropertyName("agent_mask_notification_codes")]
+    public bool AgentMaskNotificationCodes { get; set; } = true;
 
     [JsonPropertyName("mesh_hosts")]
     public Dictionary<string, string> MeshHosts { get; set; } = new();

@@ -52,7 +52,8 @@ enum PixelValidation {
     private static let userOnlyConfigKeys: Set<String> = [
         "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input",
         "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
-        "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications", "transfer_dir",
+        "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications",
+        "agent_unredacted_notifications", "agent_mask_notification_codes", "transfer_dir",
         "mesh_hosts", "mesh_token_origins"
     ]
 
@@ -84,7 +85,8 @@ enum PixelValidation {
     ]
     private static let configBoolTypeKeys = [
         "unredacted_notifications", "agent_mcp_enabled", "agent_allow_input", "agent_allow_file_transfer",
-        "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config"
+        "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config",
+        "agent_unredacted_notifications", "agent_mask_notification_codes"
     ]
 
     /// Checks the JSON type of every known key in a parsed config file. Returns nil when all are

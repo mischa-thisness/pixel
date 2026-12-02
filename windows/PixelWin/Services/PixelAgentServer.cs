@@ -45,6 +45,10 @@ public sealed class PixelAgentServer : IDisposable
     private static readonly Regex SafeResRegex = new(@"^[0-9]{3,4}x[0-9]{3,4}(?:/[0-9]{2,3})?$", RegexOptions.Compiled);
     private static readonly Regex SafeHostRegex = new(@"^[a-zA-Z0-9._:-]{1,253}$", RegexOptions.Compiled);
     private static readonly Regex SafeAliasRegex = new(@"^[a-z0-9_-]{1,32}$", RegexOptions.Compiled);
+    // Runs of 4-10 digits, optionally split by single spaces or dashes: the shape of one-time codes.
+    // Keep identical to NOTIFICATION_CODE_RE in mcp/pixel_mcp.py and PixelAgentServer.swift.
+    private static readonly Regex NotificationCodeRegex = new(@"(?<![0-9])[0-9](?:[ -]?[0-9]){3,9}(?![0-9])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private const string NotificationCodeMask = "[code hidden]";
 
     private static readonly JsonSerializerOptions CompactJson = new()
     {
@@ -621,8 +625,48 @@ public sealed class PixelAgentServer : IDisposable
             }
         };
         if (includeNotifications)
-            dict["notifications"] = t.Notifications;
+        {
+            // Agents get their own probe: the tray telemetry follows the desktop redaction setting.
+            dict["notifications"] = t.Connected && !string.IsNullOrWhiteSpace(t.Serial)
+                ? (await ListAgentNotificationsAsync(t.Serial, cfg, 25, ct).ConfigureAwait(false)).Items
+                : new List<PixelNotificationItem>();
+        }
         return dict;
+    }
+
+    internal static string MaskNotificationCodes(string text) =>
+        NotificationCodeRegex.Replace(text ?? "", NotificationCodeMask);
+
+    /// <summary>
+    /// Notifications as agents see them: Android's redacted view unless the user set
+    /// agent_unredacted_notifications (independent of the desktop unredacted_notifications), and
+    /// digit codes masked unless the user turned agent_mask_notification_codes off.
+    /// </summary>
+    private async Task<(bool Ok, List<PixelNotificationItem> Items, string Error)> ListAgentNotificationsAsync(
+        string serial, PixelBridgeConfig cfg, int limit, CancellationToken ct = default)
+    {
+        string flag = cfg.AgentUnredactedNotifications ? " --noredact" : "";
+        var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[]
+        {
+            "-s", serial, "shell",
+            $"dumpsys notification{flag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"
+        }, 7000, ct).ConfigureAwait(false);
+        if (rc != 0 && string.IsNullOrWhiteSpace(stdout))
+            return (false, new List<PixelNotificationItem>(), stderr);
+        var items = PixelEngine.ParseNotifications(stdout.Split('\n').ToList(), limit);
+        if (cfg.AgentMaskNotificationCodes)
+        {
+            items = items.Select(n => new PixelNotificationItem
+            {
+                Id = n.Id,
+                Key = n.Key,
+                Package = n.Package,
+                App = n.App,
+                Title = MaskNotificationCodes(n.Title),
+                Text = MaskNotificationCodes(n.Text)
+            }).ToList();
+        }
+        return (true, items, "");
     }
 
     private const string ConfigFileHint = "in ~/.config/pixel/config.json (user-only; not changeable through pixel_config).";
@@ -815,19 +859,20 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     int limit = Math.Clamp(GetInt(args, "limit") ?? 25, 1, 100);
                     string pkgFilter = (GetString(args, "package") ?? "").Trim().ToLowerInvariant();
-                    string flag = cfg.UnredactedNotifications ? " --noredact" : "";
-                    var (rc, stdout, stderr) = await _engine.RunAdbAsync(new[]
-                    {
-                        "-s", serial, "shell",
-                        $"dumpsys notification{flag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"
-                    }, 7000).ConfigureAwait(false);
-                    if (rc != 0 && string.IsNullOrWhiteSpace(stdout))
-                        return (false, new { ok = false, error = $"dumpsys_failed: {stderr}" });
-                    var items = PixelEngine.ParseNotifications(stdout.Split('\n').ToList(), limit);
+                    var (listOk, items, listErr) = await ListAgentNotificationsAsync(serial, cfg, limit).ConfigureAwait(false);
+                    if (!listOk)
+                        return (false, new { ok = false, error = $"dumpsys_failed: {listErr}" });
                     if (!string.IsNullOrEmpty(pkgFilter))
                         items = items.Where(n => n.Package.Contains(pkgFilter, StringComparison.OrdinalIgnoreCase)
                                               || n.App.Contains(pkgFilter, StringComparison.OrdinalIgnoreCase)).ToList();
-                    return (true, new { ok = true, count = items.Count, unredacted = cfg.UnredactedNotifications, notifications = items });
+                    return (true, new
+                    {
+                        ok = true,
+                        count = items.Count,
+                        unredacted = cfg.AgentUnredactedNotifications,
+                        codes_masked = cfg.AgentMaskNotificationCodes,
+                        notifications = items
+                    });
                 }
                 if (action == "post")
                 {
@@ -1592,7 +1637,7 @@ public sealed class PixelAgentServer : IDisposable
             }, new[] { "action" }, ro: false, idem: true);
 
         Add("pixel_notifications", "Read, Post & Dismiss Android Notifications",
-            "List active notifications, post a local notification, or dismiss/snooze by key.",
+            "List active notifications, post a local notification, or dismiss/snooze by key. Listed text is Android's redacted view unless the user enabled agent_unredacted_notifications, and digit codes are masked unless the user disabled agent_mask_notification_codes.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "post", "dismiss") },

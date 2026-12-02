@@ -155,6 +155,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18434/api/v1/events
 - **Master Kill Switch:** `"agent_mcp_enabled": false` returns `503` on `/mcp` and `/api/v1/*`, and makes the stdio servers refuse tool calls even when they run standalone.
 - **Invalid Config = Disabled:** a config file that does not parse, or has a known key of the wrong type, disables the API (`503 agent_config_invalid`) instead of falling back to defaults.
 - **Capability Guardrails (user-only, not changeable through `pixel_config`):** `"agent_allow_input"` (also gates `force_stop`), `"agent_allow_camera"` (default `false`, gates the `webcam` session), `"agent_allow_connection_changes"` (Wi-Fi/Bluetooth toggles, `connect_wireless`, `switch_usb`, `pin_serial`), `"agent_allow_file_transfer"`, strict `/sdcard/` path checks, a local transfer-directory sandbox for `pixel_files` / `pixel_capture` (no symlinks, no overwrite unless `overwrite: true`), user-only device address keys (`agent_allow_device_config`, default `false`), and automatic token redaction.
+- **Notification Privacy (user-only):** agents get Android's redacted notification view unless `"agent_unredacted_notifications": true` (default `false`, separate from the desktop `"unredacted_notifications"`, also `false` by default), and one-time-code-shaped digit runs are replaced with `[code hidden]` unless `"agent_mask_notification_codes": false`. `pixel_notifications` `list` reports both as `unredacted` and `codes_masked`.
 - **Isolated Self-Test (zero device or config mutation):**
   ```bash
   python3 mcp/pixel_mcp.py --self-test

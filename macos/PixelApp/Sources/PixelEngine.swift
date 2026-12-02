@@ -109,7 +109,8 @@ struct PixelBridgeConfig {
     var portalWsPort: Int = 8081
     var termuxSshPort: Int = 8022
     var termuxUser: String = ""
-    var unredactedNotifications: Bool = true
+    /// User-only: show unredacted notification text in the menu bar UI and CLI. Off by default.
+    var unredactedNotifications: Bool = false
     var warpkmPeers: String = ""
     var agentMcpEnabled: Bool = true
     var agentMcpPort: Int = 18434
@@ -126,6 +127,10 @@ struct PixelBridgeConfig {
     var transferDir: String = ""
     /// User-only: lets pixel_mesh_command set_host / remove_host change mesh_hosts. Off by default.
     var agentAllowMeshConfig: Bool = false
+    /// User-only: hand agents unredacted notification text (independent of unredactedNotifications). Off by default.
+    var agentUnredactedNotifications: Bool = false
+    /// User-only: mask digit codes (one-time codes) in notification text handed to agents. On by default.
+    var agentMaskNotificationCodes: Bool = true
     var meshHosts: [String: String] = [:]
     /// User-only: https origins (scheme://host[:port]) that may receive the mesh bearer token in probe_status.
     var meshTokenOrigins: [String] = []
@@ -146,6 +151,8 @@ struct PixelBridgeConfig {
         cfg.agentAllowDeviceConfig = false
         cfg.agentAllowMeshConfig = false
         cfg.unredactedNotifications = false
+        cfg.agentUnredactedNotifications = false
+        cfg.agentMaskNotificationCodes = true
         return cfg
     }
 }
@@ -162,7 +169,7 @@ final class PixelModel: ObservableObject {
     @Published var beamAudioConnecting: Bool = false
     @Published var beamAudioRoute: String = ""
     @Published var beamAppReachable: Bool = false
-    @Published var unredactedNotifications: Bool = true
+    @Published var unredactedNotifications: Bool = false
 
     // Preferences
     @Published var selectedCodec: String {
@@ -465,6 +472,8 @@ final class PixelModel: ObservableObject {
                 cfg.meshHosts = clean
             }
             if let am = obj["agent_allow_mesh_config"] as? Bool { cfg.agentAllowMeshConfig = am }
+            if let aun = obj["agent_unredacted_notifications"] as? Bool { cfg.agentUnredactedNotifications = aun }
+            if let amc = obj["agent_mask_notification_codes"] as? Bool { cfg.agentMaskNotificationCodes = amc }
             if let mto = obj["mesh_token_origins"] as? [String] { cfg.meshTokenOrigins = mto }
         }
 

@@ -13,7 +13,7 @@
   "airpods_name": "AirPods Pro",
   "studio_mic_name": "Built-in Microphone",
   "default_scrcpy_codec": "av1",
-  "unredacted_notifications": true,
+  "unredacted_notifications": false,
   "tailscale_dns": "my-phone.tailnet.ts.net",
   "mac_tailscale_ip": "100.64.0.10",
   "mac_tailscale_dns": "studio-mac.tailnet.ts.net",
@@ -28,6 +28,8 @@
   "agent_allow_device_config": false,
   "transfer_dir": "",
   "agent_allow_mesh_config": false,
+  "agent_unredacted_notifications": false,
+  "agent_mask_notification_codes": true,
   "mesh_hosts": {
     "primary": "https://studio-mac.tailnet.ts.net:8443",
     "secondary": "https://desk-pc.tailnet.ts.net:8443",

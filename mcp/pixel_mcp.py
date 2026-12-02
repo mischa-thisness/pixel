@@ -339,7 +339,8 @@ ALLOWED_CONFIG_KEYS = {
 USER_ONLY_CONFIG_KEYS = frozenset((
     "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input", "agent_allow_file_transfer",
     "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config",
-    "unredacted_notifications", "transfer_dir", "mesh_hosts", "mesh_token_origins",
+    "unredacted_notifications", "agent_unredacted_notifications", "agent_mask_notification_codes",
+    "transfer_dir", "mesh_hosts", "mesh_token_origins",
 ))
 GUARDRAIL_CONFIG_HINT = (
     "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. "
@@ -397,7 +398,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "termux_ssh_port": 8022,
     "termux_user": "",
     "default_scrcpy_codec": "av1" if os.name == "nt" else "h264",
-    "unredacted_notifications": True,
+    "unredacted_notifications": False,
     "warpkm_peers": "",
     "agent_mcp_enabled": True,
     "agent_mcp_port": DEFAULT_MCP_PORT,
@@ -408,6 +409,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agent_allow_connection_changes": True,
     "agent_allow_device_config": False,
     "agent_allow_mesh_config": False,
+    "agent_unredacted_notifications": False,
+    "agent_mask_notification_codes": True,
     "transfer_dir": "",
     "mesh_hosts": {},
     "mesh_token_origins": [],
@@ -422,6 +425,7 @@ CONFIG_KEY_TYPES: Dict[str, type] = {
     "agent_mcp_enabled": bool, "agent_mcp_port": int, "agent_remote_token": str,
     "agent_allow_input": bool, "agent_allow_file_transfer": bool, "agent_allow_camera": bool,
     "agent_allow_connection_changes": bool, "agent_allow_device_config": bool, "agent_allow_mesh_config": bool,
+    "agent_unredacted_notifications": bool, "agent_mask_notification_codes": bool,
     "transfer_dir": str, "mesh_hosts": dict, "mesh_token_origins": list,
 }
 # What every guardrail is set to when the config file cannot be trusted.
@@ -434,6 +438,8 @@ FAIL_CLOSED_CONFIG: Dict[str, Any] = {
     "agent_allow_device_config": False,
     "agent_allow_mesh_config": False,
     "unredacted_notifications": False,
+    "agent_unredacted_notifications": False,
+    "agent_mask_notification_codes": True,
     "agent_remote_token": "",
 }
 
@@ -1123,6 +1129,32 @@ def get_active_mirror_state() -> Dict[str, Any]:
         }
 
 
+# Runs of 4-10 digits, optionally split by single spaces or dashes ("123456", "123-456", "12 34 56"):
+# the shape of one-time codes. Keep identical to PixelAgentServer.cs / PixelAgentServer.swift.
+NOTIFICATION_CODE_RE = re.compile(r"(?<![0-9])[0-9](?:[ -]?[0-9]){3,9}(?![0-9])")
+NOTIFICATION_CODE_MASK = "[code hidden]"
+
+
+def agent_notification_flag(cfg: Dict[str, Any]) -> str:
+    """
+    dumpsys flag for notification text handed to agents. Agents get Android's redacted view unless
+    the user set agent_unredacted_notifications=true (independent of the desktop UI setting
+    unredacted_notifications).
+    """
+    return " --noredact" if bool(cfg.get("agent_unredacted_notifications", False)) else ""
+
+
+def mask_notification_codes(text: str) -> str:
+    return NOTIFICATION_CODE_RE.sub(NOTIFICATION_CODE_MASK, text or "")
+
+
+def agent_notification_items(items: List[Dict[str, str]], cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Notification items as agents see them: digit codes masked unless the user turned that off."""
+    if not bool(cfg.get("agent_mask_notification_codes", True)):
+        return items
+    return [{**it, "title": mask_notification_codes(it.get("title", "")), "text": mask_notification_codes(it.get("text", ""))} for it in items]
+
+
 def build_status_snapshot(refresh: bool = True, include_notifications: bool = False) -> Dict[str, Any]:
     cfg = load_config()
     beam = probe_beam_audio()
@@ -1146,7 +1178,7 @@ def build_status_snapshot(refresh: bool = True, include_notifications: bool = Fa
     notifications: List[Dict[str, str]] = []
 
     if serial:
-        notif_flag = " --noredact" if cfg.get("unredacted_notifications", True) else ""
+        notif_flag = agent_notification_flag(cfg)
         probe = (
             "echo ===BAT===; dumpsys battery | grep -E 'level:|temperature:|AC powered:|USB powered:|Wireless powered:'; "
             "echo ===PWR===; dumpsys power | grep -E 'mWakefulness=' | head -n 1; "
@@ -1199,7 +1231,7 @@ def build_status_snapshot(refresh: bool = True, include_notifications: bool = Fa
                 elif sec == "===NOTIF===":
                     notif_lines.append(raw_ln)
             telemetry["foreground_app"] = parse_foreground_app("\n".join(fg_lines))
-            notifications = parse_notifications(notif_lines, max_items=25)
+            notifications = agent_notification_items(parse_notifications(notif_lines, max_items=25), cfg)
             telemetry["notification_count"] = len(notifications)
 
     payload: Dict[str, Any] = {
@@ -1310,7 +1342,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "pixel_notifications",
         "Read, Post & Dismiss Android Notifications",
-        "List active Android notifications (respecting unredacted_notifications config), post a local notification, or dismiss/snooze a notification by key.",
+        "List active Android notifications, post a local notification, or dismiss/snooze a notification by key. Listed text is Android's redacted view unless the user enabled agent_unredacted_notifications, and digit codes are masked unless the user disabled agent_mask_notification_codes.",
         {
             "action": {"type": "string", "enum": ["list", "post", "dismiss"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -1786,14 +1818,21 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
         if action == "list":
             limit = max(1, min(100, int(args.get("limit") or 25)))
             pkg_filter = str(args.get("package") or "").strip().lower()
-            flag = " --noredact" if cfg.get("unredacted_notifications", True) else ""
+            flag = agent_notification_flag(cfg)
             rc, out, err = run_adb(["-s", serial, "shell", f"dumpsys notification{flag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"], timeout=7.0)
             if rc != 0 and not out:
                 return False, {"ok": False, "error": f"dumpsys_failed: {err}"}
             items = parse_notifications(out.splitlines(), max_items=limit)
             if pkg_filter:
                 items = [it for it in items if pkg_filter in it["package"].lower() or pkg_filter in it["app"].lower()]
-            return True, {"ok": True, "count": len(items), "unredacted": bool(cfg.get("unredacted_notifications", True)), "notifications": items}
+            items = agent_notification_items(items, cfg)
+            return True, {
+                "ok": True,
+                "count": len(items),
+                "unredacted": bool(cfg.get("agent_unredacted_notifications", False)),
+                "codes_masked": bool(cfg.get("agent_mask_notification_codes", True)),
+                "notifications": items,
+            }
         if action == "post":
             title = str(args.get("title") or "Pixel Agent").strip()[:120]
             text = str(args.get("text") or "").strip()[:500]
@@ -2764,7 +2803,8 @@ def run_self_test() -> int:
             guard_updates = {
                 "agent_mcp_enabled": False, "agent_mcp_port": 20000, "agent_remote_token": "attacker-chosen-token-000000000000",
                 "agent_allow_input": False, "agent_allow_file_transfer": False, "agent_allow_camera": True,
-                "agent_allow_connection_changes": False, "agent_allow_shell": True, "unredacted_notifications": False,
+                "agent_allow_connection_changes": False, "agent_allow_shell": True, "unredacted_notifications": True,
+                "agent_unredacted_notifications": True, "agent_mask_notification_codes": False,
                 "mesh_hosts": {"primary": "http://attacker.example"}, "not_a_key": 1,
             }
             locked_guard = call_tool("pixel_config", {"action": "set", "updates": guard_updates})
@@ -2832,6 +2872,8 @@ def run_self_test() -> int:
                 json.dumps({**json.loads(good_cfg_text), "mesh_hosts": ["http://x.example"]}),
                 json.dumps({**json.loads(good_cfg_text), "mesh_hosts": {"primary": 5}}),
                 json.dumps({**json.loads(good_cfg_text), "unredacted_notifications": None}),
+                json.dumps({**json.loads(good_cfg_text), "agent_unredacted_notifications": 1}),
+                json.dumps({**json.loads(good_cfg_text), "agent_mask_notification_codes": "no"}),
             ]
             _stderr = sys.stderr
             sys.stderr = open(os.devnull, "w", encoding="utf-8")
@@ -2841,8 +2883,10 @@ def run_self_test() -> int:
                     closed = load_config()
                     assert config_error(), repr(bad_text[:40])
                     for guard_key in ("agent_mcp_enabled", "agent_allow_input", "agent_allow_file_transfer", "agent_allow_camera",
-                                      "agent_allow_connection_changes", "agent_allow_device_config", "unredacted_notifications"):
+                                      "agent_allow_connection_changes", "agent_allow_device_config", "unredacted_notifications",
+                                      "agent_unredacted_notifications"):
                         assert closed[guard_key] is False, (guard_key, bad_text[:40])
+                    assert closed["agent_mask_notification_codes"] is True
                     assert closed["agent_remote_token"] == "" and closed["mesh_hosts"] == {}
                     for tool_spec in TOOLS_SPEC:
                         assert call_tool(tool_spec["name"], {"action": "set", "updates": {"adb_port": 5555}})["error"] == "agent_config_invalid", tool_spec["name"]
@@ -2858,6 +2902,30 @@ def run_self_test() -> int:
             assert not load_config().get("_") and not config_error(), "unknown keys are not an error"
             tmp_cfg.write_text(good_cfg_text, encoding="utf-8")
             assert call_tool("pixel_config", {"action": "get"})["ok"] is True and not config_error()
+
+            # 2a-iiii. Notification privacy: redacted and code-masked for agents unless the user opts out
+            assert DEFAULT_CONFIG["unredacted_notifications"] is False and DEFAULT_CONFIG["agent_unredacted_notifications"] is False
+            assert DEFAULT_CONFIG["agent_mask_notification_codes"] is True
+            assert agent_notification_flag(load_config()) == ""
+            edit_cfg(unredacted_notifications=True)
+            assert agent_notification_flag(load_config()) == "", "the desktop setting does not unredact agent output"
+            edit_cfg(agent_unredacted_notifications=True)
+            assert agent_notification_flag(load_config()) == " --noredact"
+            edit_cfg(unredacted_notifications=False, agent_unredacted_notifications=False)
+            for raw_txt, want_txt in (
+                ("Your code is 482913", "Your code is [code hidden]"), ("G-123456 is your code", "G-[code hidden] is your code"),
+                ("Code: 123-456", "Code: [code hidden]"), ("PIN 12 34 56.", "PIN [code hidden]."), ("Use 4821", "Use [code hidden]"),
+                ("Room 101 at 9:30", "Room 101 at 9:30"), ("v1.2.3", "v1.2.3"), ("", ""),
+            ):
+                assert mask_notification_codes(raw_txt) == want_txt, (raw_txt, mask_notification_codes(raw_txt))
+            sample_items = [{"id": "0|pkg|1234567|null|10001", "key": "0|pkg|1234567|null|10001", "package": "com.example.sms", "app": "Messages",
+                             "title": "From 55501234", "text": "Your login code is 908172"}]
+            masked_items = agent_notification_items(sample_items, load_config())
+            assert masked_items[0]["text"] == "Your login code is [code hidden]" and masked_items[0]["title"] == "From [code hidden]"
+            assert masked_items[0]["key"] == sample_items[0]["key"], "keys stay usable for dismiss"
+            edit_cfg(agent_mask_notification_codes=False)
+            assert agent_notification_items(sample_items, load_config())[0]["text"] == "Your login code is 908172"
+            edit_cfg(agent_mask_notification_codes=True)
 
             # 2a-iv. Type and format rules for the keys that stay writable
             for key, bad_values in {
@@ -3253,6 +3321,7 @@ def run_self_test() -> int:
             print("[PASS] guardrails are user-only: pixel_config rejects agent_*, token, redaction and mesh keys; writable keys are type-checked")
             print("[PASS] kill switch, camera, connection and input gates enforced in the tool executor (stdio fallback included)")
             print("[PASS] invalid config file fails closed (agent_config_invalid), is never overwritten, BOM and unknown keys tolerated")
+            print("[PASS] notification privacy: redacted by default for agents, digit codes masked, user-only switches")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
