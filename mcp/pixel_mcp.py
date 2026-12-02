@@ -213,6 +213,30 @@ def local_roots(cfg: Optional[Dict[str, Any]] = None) -> List[Path]:
     return [transfer_dir(cfg), captures_dir()]
 
 
+def captures_dir_error(dest: Any) -> str:
+    """
+    On Linux the captures directory sits in the shared /tmp, where another local account could
+    create it first, read the captures and plant links that adb follows when it writes there.
+    Before writing below it, create it owner-only and refuse it when it is not a real directory
+    owned by this user. Returns '' when the write may go ahead (always on Windows).
+    """
+    if os.name == "nt":
+        return ""
+    root = os.path.abspath(str(captures_dir()))
+    if not os.path.abspath(str(dest)).startswith(root + os.sep):
+        return ""
+    try:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        st = os.lstat(root)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return "the captures directory is a link or belongs to another user"
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(root, 0o700)
+    except OSError as e:
+        return f"the captures directory is not usable ({e.__class__.__name__})"
+    return ""
+
+
 def is_link(path: str) -> bool:
     """True for a symlink or (Windows) junction. Does not follow the final component."""
     try:
@@ -2066,6 +2090,9 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         serial = resolve_or_reconnect_adb(allow_discovery=True)
         if not serial:
             return False, {"ok": False, "error": "device_offline"}
+        cap_err = captures_dir_error(dest)
+        if cap_err:
+            return False, _local_path_error("output_path", cap_err, cfg)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if mode == "screenshot":
             remote_tmp = "/data/local/tmp/pixel_mcp_cap.png"
@@ -2138,6 +2165,9 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         if action == "push":
             rc, out, err = run_adb(["-s", serial, "push", str(local_src), clean_remote], timeout=30.0)
             return rc == 0, {"ok": rc == 0, "local_path": str(local_src), "remote_path": clean_remote, "stdout": out, "stderr": err}
+        cap_err = captures_dir_error(local_dest)
+        if cap_err:
+            return False, _local_path_error("local_path", cap_err, cfg)
         os.makedirs(os.path.dirname(str(local_dest)), mode=0o700, exist_ok=True)
         rc, out, err = run_adb(["-s", serial, "pull", clean_remote, str(local_dest)], timeout=30.0)
         return rc == 0, {"ok": rc == 0, "remote_path": clean_remote, "local_path": str(local_dest), "stdout": out, "stderr": err}
