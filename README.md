@@ -283,6 +283,11 @@ The phone side is built to let Android deep-sleep:
 
 **Upgrading:** earlier versions polled GitHub from cron every 10 minutes, held a wake lock permanently and exempted 11 apps from Doze. The first update after this change removes the cron entry and releases the wake lock once (unless `PIXEL_WAKE_LOCK=1` is set); re-run `finish_pixel_install.sh` to drop the extra Doze exemptions.
 
+#### What the auto-updaters deploy
+The macOS, Windows and Termux updaters follow the **`stable`** branch, not `main`. CI fast-forwards `stable` to a `main` commit only after every job passed for it: the Linux checks, the macOS Swift build and the Windows single-file publish with a `PixelWin.exe status --json` smoke test. After installing, the macOS and Windows updaters restart the menu-bar / tray app and wait up to 30 s (`PIXEL_UPDATE_HEALTH_TIMEOUT`) for `pixel status --json` / `PixelWin.exe status --json` to report `tray_running: true`. If it does not, they restore the previous `Pixel.app` / `PixelWin.exe`, restart it and record the update as `failed` (the same commit is not retried until a newer one lands or you pass `--force` / `-Force`). The Termux updater syntax-checks every script before installing any of them.
+
+Set `PIXEL_UPDATE_BRANCH` in the updater's environment to follow another branch (for example `main` to get every push, unverified). **Upgrading:** until `stable` exists on the remote, the updaters keep following `main` and log that they did so; it is created by the first green CI run on `main` after this change.
+
 ---
 
 ## Configuration (`~/.config/pixel/config.json`)

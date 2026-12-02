@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Zero-exposure, rollback-safe auto-updater for macOS Pixel.app.
+# Follows the release branch (`stable`, fast-forwarded by CI only after every job passed on main),
+# health-checks the relaunched menu-bar app and restores the previous bundle if it does not come up.
 # Fast-paths via `git ls-remote` (~120ms, <1 KB) and only rebuilds when `macos/` changes.
 set -euo pipefail
 
@@ -24,7 +26,11 @@ LOG_FILE="${STATE_DIR}/update.log"
 LOCK_DIR="/tmp/pixel-updater-$(id -u).lock"
 APP_PLIST="${HOME}/Library/LaunchAgents/us.thisness.pixelapp.plist"
 UPDATER_PLIST="${HOME}/Library/LaunchAgents/us.thisness.pixel-updater.plist"
-BRANCH="main"
+APP_BUNDLE="/Applications/Pixel.app"
+BACKUP_BUNDLE="/Applications/Pixel.app.prev"
+# Release branch to deploy. PIXEL_UPDATE_BRANCH=main follows every push again (not recommended).
+BRANCH="${PIXEL_UPDATE_BRANCH:-stable}"
+FALLBACK_BRANCH="main"
 
 mkdir -p "$STATE_DIR"
 
@@ -119,11 +125,28 @@ DEPLOYED_SHA="$(read_state_field deployed_sha)"
 [[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
 
 # Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
-REMOTE_SHA="$(git ls-remote origin "refs/heads/${BRANCH}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
-if [[ -z "$REMOTE_SHA" ]]; then
+LS_REMOTE="$(git ls-remote origin "refs/heads/${BRANCH}" "refs/heads/${FALLBACK_BRANCH}" 2>/dev/null || true)"
+if [[ -z "$LS_REMOTE" ]]; then
   log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
   write_state "offline" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "git ls-remote unreachable" ""
   exit 1
+fi
+REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
+if [[ -z "$REMOTE_SHA" ]]; then
+  # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
+  log "release branch '${BRANCH}' not found on origin; following '${FALLBACK_BRANCH}' until CI creates it"
+  BRANCH="$FALLBACK_BRANCH"
+  REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
+fi
+if [[ -z "$REMOTE_SHA" ]]; then
+  log "no '${BRANCH}' branch on origin (local=${LOCAL_SHA:0:7})"
+  write_state "failed" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "release branch not found on origin" ""
+  exit 1
+fi
+
+# A checkout that already contains the release commit (e.g. it pulled main earlier) has nothing to pull.
+if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]] && git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
+  REMOTE_SHA="$LOCAL_SHA"
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
@@ -214,21 +237,55 @@ if [[ "$FORCE_RESTART" -eq 0 ]] && pgrep -x scrcpy >/dev/null 2>&1; then
   fi
 fi
 
+launch_app() {
+  if [[ -f "$APP_PLIST" ]]; then
+    launchctl kickstart -k "gui/$(id -u)/us.thisness.pixelapp" 2>/dev/null \
+      || launchctl bootstrap "gui/$(id -u)" "$APP_PLIST" 2>/dev/null \
+      || open -gj -a "$APP_BUNDLE"
+  else
+    open -gj -a "$APP_BUNDLE"
+  fi
+}
+
+# Healthy = the menu-bar app answers `pixel status --json` over its IPC socket with tray_running=true
+# and is still alive a few seconds later. (`Pixel --help` returns before NSApplication even starts.)
+app_is_healthy() {
+  local deadline=$((SECONDS + ${PIXEL_UPDATE_HEALTH_TIMEOUT:-30}))
+  while (( SECONDS < deadline )); do
+    if pgrep -x Pixel >/dev/null 2>&1 \
+      && "${APP_BUNDLE}/Contents/MacOS/Pixel" status --json 2>/dev/null \
+        | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("tray_running") is True else 1)' 2>/dev/null; then
+      sleep 3
+      pgrep -x Pixel >/dev/null 2>&1 && return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 log "building & deploying Pixel.app for ${LOCAL_SHA:0:7}..."
-if ! "${REPO_DIR}/macos/PixelApp/build.sh" >>"$LOG_FILE" 2>&1; then
+if ! "${REPO_DIR}/macos/PixelApp/build.sh" --keep-backup >>"$LOG_FILE" 2>&1; then
   log "build.sh failed for ${LOCAL_SHA:0:7}"
   write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "$LOCAL_SHA" "Pixel.app build failed (see update.log)" ""
   exit 1
 fi
 
 # Reload Pixel.app cleanly (build.sh already replaced the bundle and stopped the prior instance)
-if [[ -f "$APP_PLIST" ]]; then
-  launchctl kickstart -k "gui/$(id -u)/us.thisness.pixelapp" 2>/dev/null \
-    || launchctl bootstrap "gui/$(id -u)" "$APP_PLIST" 2>/dev/null \
-    || open -gj -a /Applications/Pixel.app
-else
-  open -gj -a /Applications/Pixel.app
+launch_app
+
+if ! app_is_healthy; then
+  log "health check failed for ${LOCAL_SHA:0:7} (menu-bar app not answering); restoring previous Pixel.app"
+  pkill -x Pixel 2>/dev/null || true
+  sleep 0.5
+  if [[ -d "$BACKUP_BUNDLE" ]]; then
+    rm -rf "$APP_BUNDLE"
+    mv "$BACKUP_BUNDLE" "$APP_BUNDLE"
+    launch_app
+  fi
+  write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "$LOCAL_SHA" "Pixel.app did not start after update; previous build restored (see update.log)" ""
+  exit 1
 fi
+rm -rf "$BACKUP_BUNDLE"
 
 NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 write_state "updated" "$LOCAL_SHA" "$REMOTE_SHA" "$LOCAL_SHA" "0" "" "" "$NOW_UTC"

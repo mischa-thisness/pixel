@@ -2,6 +2,8 @@
 <#
 .SYNOPSIS
     Zero-exposure, rollback-safe auto-updater for Windows 11 PixelWin.
+    Follows the release branch ('stable', fast-forwarded by CI only after every job passed on main),
+    health-checks the restarted tray and restores the previous PixelWin.exe if it does not come up.
     Fast-paths via `git ls-remote` (~120ms, <1 KB) and only rebuilds when `windows/` changes.
 #>
 param(
@@ -16,7 +18,12 @@ $repoDir   = Split-Path -Parent $PSScriptRoot
 $stateDir  = Join-Path $env:USERPROFILE '.local\state\pixel-updater'
 $stateFile = Join-Path $stateDir 'state.json'
 $logFile   = Join-Path $stateDir 'update.log'
-$branch    = 'main'
+# Release branch to deploy. PIXEL_UPDATE_BRANCH=main follows every push again (not recommended).
+$branch    = if ($env:PIXEL_UPDATE_BRANCH) { $env:PIXEL_UPDATE_BRANCH } else { 'stable' }
+$fallbackBranch = 'main'
+$publishDir = Join-Path $PSScriptRoot 'PixelWin\publish'
+$liveExe    = Join-Path $publishDir 'PixelWin.exe'
+$backupExe  = Join-Path $publishDir 'PixelWin.exe.bak'
 
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 
@@ -69,6 +76,34 @@ function Write-State(
     Move-Item -Force $tmp $stateFile
 }
 
+function Start-PixelTray {
+    schtasks /Run /TN "\PixelWin-Tray" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Start-Process -FilePath $liveExe -ArgumentList '--tray' -WindowStyle Hidden
+    }
+}
+
+# Healthy = the restarted tray answers `PixelWin.exe status --json` over its named pipe with
+# tray_running=true and is still alive a few seconds later (a staged exe that exists is not enough).
+function Test-TrayHealthy([int]$TimeoutSec = 30) {
+    if ($env:PIXEL_UPDATE_HEALTH_TIMEOUT) { $TimeoutSec = [int]$env:PIXEL_UPDATE_HEALTH_TIMEOUT }
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Get-Process -Name 'PixelWin' -ErrorAction SilentlyContinue) {
+            try {
+                $json = (& $liveExe status --json 2>$null | Out-String)
+                $st = $json | ConvertFrom-Json
+                if ($st -and $st.tray_running -eq $true) {
+                    Start-Sleep -Seconds 3
+                    if (Get-Process -Name 'PixelWin' -ErrorAction SilentlyContinue) { return $true }
+                }
+            } catch {}
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
 # Single-instance mutex (prevents overlapping scheduled runs)
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\PixelWin_Updater_v1', [ref]$createdNew)
@@ -89,12 +124,38 @@ try {
         $deployedSha   = if ($prevState -and $prevState.deployed_sha) { [string]$prevState.deployed_sha } else { $localSha }
 
         # Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
-        $lsOut = (& git ls-remote origin "refs/heads/$branch" 2>$null | Out-String).Trim()
-        $remoteSha = if ($lsOut) { ($lsOut -split '\s+')[0] } else { '' }
-        if (-not $remoteSha) {
+        $lsLines = @(& git ls-remote origin "refs/heads/$branch" "refs/heads/$fallbackBranch" 2>$null)
+        if (-not ($lsLines | Where-Object { $_ })) {
             Write-Log "offline or git ls-remote failed (local=$($localSha.Substring(0,7)))"
             Write-State 'offline' $localSha '' $deployedSha $pending $lastFailedSha 'git ls-remote unreachable' ''
             exit 1
+        }
+        $refShas = @{}
+        foreach ($l in $lsLines) {
+            $cols = ([string]$l).Trim() -split '\s+'
+            if ($cols.Count -ge 2) { $refShas[$cols[1]] = $cols[0] }
+        }
+        $remoteSha = [string]$refShas["refs/heads/$branch"]
+        if (-not $remoteSha) {
+            # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
+            Write-Log "release branch '$branch' not found on origin; following '$fallbackBranch' until CI creates it"
+            $branch = $fallbackBranch
+            $remoteSha = [string]$refShas["refs/heads/$branch"]
+        }
+        if (-not $remoteSha) {
+            Write-Log "no '$branch' branch on origin (local=$($localSha.Substring(0,7)))"
+            Write-State 'failed' $localSha '' $deployedSha $pending $lastFailedSha 'release branch not found on origin' ''
+            exit 1
+        }
+
+        # A checkout that already contains the release commit (e.g. it pulled main earlier) has nothing to pull.
+        if ($localSha -ne $remoteSha) {
+            $isAncestor = $false
+            try {
+                & git merge-base --is-ancestor $remoteSha $localSha 2>$null
+                $isAncestor = ($LASTEXITCODE -eq 0)
+            } catch {}
+            if ($isAncestor) { $remoteSha = $localSha }
         }
 
         if ($CheckOnly) {
@@ -198,12 +259,29 @@ try {
 
         Write-Log "building & deploying PixelWin for $($localSha.Substring(0,7))..."
         try {
-            & $buildScript -RestartTray *>> $logFile
+            & $buildScript -RestartTray -KeepBackup *>> $logFile
         }
         catch {
             Write-Log "build.ps1 failed for $($localSha.Substring(0,7)): $($_.Exception.Message)"
             Write-State 'failed' $localSha $remoteSha $deployedSha $false $localSha "PixelWin build failed (see update.log)" ''
             exit 1
+        }
+
+        if (-not (Test-TrayHealthy)) {
+            Write-Log "health check failed for $($localSha.Substring(0,7)) (tray not answering); restoring previous PixelWin.exe"
+            schtasks /End /TN "\PixelWin-Tray" 2>$null | Out-Null
+            Get-Process PixelWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 450
+            if (Test-Path $backupExe) {
+                Copy-Item -Path $backupExe -Destination $liveExe -Force -ErrorAction SilentlyContinue
+                Remove-Item -Force $backupExe -ErrorAction SilentlyContinue
+                Start-PixelTray
+            }
+            Write-State 'failed' $localSha $remoteSha $deployedSha $false $localSha "PixelWin did not start after update; previous build restored (see update.log)" ''
+            exit 1
+        }
+        if (Test-Path $backupExe) {
+            Remove-Item -Force $backupExe -ErrorAction SilentlyContinue
         }
 
         $nowUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')

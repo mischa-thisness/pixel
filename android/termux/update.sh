@@ -24,7 +24,10 @@ STATE_FILE="${STATE_DIR}/state.json"
 LOG_FILE="${STATE_DIR}/update.log"
 LOCK_DIR="${TMPDIR:-${PREFIX_DIR}/tmp}/pixel-updater.lock"
 DEPLOY_KEY="${HOME}/.ssh/id_ed25519_pixel_ro"
-BRANCH="main"
+# Release branch to deploy (`stable` is fast-forwarded by CI only after every job passed on main).
+# PIXEL_UPDATE_BRANCH=main follows every push again (not recommended).
+BRANCH="${PIXEL_UPDATE_BRANCH:-stable}"
+FALLBACK_BRANCH="main"
 
 mkdir -p "$STATE_DIR" "$(dirname "$LOCK_DIR")"
 
@@ -139,12 +142,31 @@ migrate_legacy_power
 
 cd "$REPO_DIR"
 LOCAL_SHA="$(git rev-parse HEAD)"
+# Set when the last sync of this commit failed its syntax check: retry instead of reporting up to date.
+LAST_FAILED_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("last_failed_sha", ""))' "$STATE_FILE" 2>/dev/null || true)"
 
-REMOTE_SHA="$(git ls-remote origin "refs/heads/${BRANCH}" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
-if [[ -z "$REMOTE_SHA" ]]; then
+LS_REMOTE="$(git ls-remote origin "refs/heads/${BRANCH}" "refs/heads/${FALLBACK_BRANCH}" 2>/dev/null || true)"
+if [[ -z "$LS_REMOTE" ]]; then
   log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
   write_state "offline" "$LOCAL_SHA" "" "" "git ls-remote unreachable" ""
   exit 1
+fi
+REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
+if [[ -z "$REMOTE_SHA" ]]; then
+  # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
+  log "release branch '${BRANCH}' not found on origin; following '${FALLBACK_BRANCH}' until CI creates it"
+  BRANCH="$FALLBACK_BRANCH"
+  REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
+fi
+if [[ -z "$REMOTE_SHA" ]]; then
+  log "no '${BRANCH}' branch on origin (local=${LOCAL_SHA:0:7})"
+  write_state "failed" "$LOCAL_SHA" "" "" "release branch not found on origin" ""
+  exit 1
+fi
+
+# A checkout that already contains the release commit (e.g. it pulled main earlier) has nothing to pull.
+if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]] && git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
+  REMOTE_SHA="$LOCAL_SHA"
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
@@ -156,7 +178,7 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$FORCE" -eq 0 ]]; then
+if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$FORCE" -eq 0 && "$LAST_FAILED_SHA" != "$LOCAL_SHA" ]]; then
   write_state "up_to_date" "$LOCAL_SHA" "$REMOTE_SHA" "" "" ""
   echo "Pixel Termux is up to date (${LOCAL_SHA:0:7})."
   exit 0
@@ -187,7 +209,7 @@ if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
   fi
 fi
 
-if [[ "$FORCE" -eq 1 ]]; then
+if [[ "$FORCE" -eq 1 || "$LAST_FAILED_SHA" == "$LOCAL_SHA" ]]; then
   NEEDS_SYNC=1
 fi
 
@@ -209,6 +231,28 @@ install_exec() {
 }
 
 SRC_BASE="${REPO_DIR}/android/termux"
+
+# Syntax-check every script before installing any of them, so a broken commit cannot replace working ones.
+verify_sources() {
+  local f first
+  for f in "${SRC_BASE}/bin/"* "${SRC_BASE}/boot/"* "${SRC_BASE}/shortcuts/"* "${SRC_BASE}/shortcuts/tasks/"* "${SRC_BASE}/tasker/"*; do
+    [[ -f "$f" ]] || continue
+    first="$(head -n 1 "$f" 2>/dev/null || true)"
+    case "$first" in
+      '#!'*python*)
+        python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' "$f" || return 1 ;;
+      '#!'*bash*|'#!'*/sh*)
+        bash -n "$f" || return 1 ;;
+    esac
+  done
+}
+
+if ! verify_sources >>"$LOG_FILE" 2>&1; then
+  log "syntax check failed for ${LOCAL_SHA:0:7}; keeping the installed scripts"
+  write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$LOCAL_SHA" "Syntax check of android/termux scripts failed (see update.log)" ""
+  exit 1
+fi
+
 mkdir -p "${PREFIX_DIR}/bin" "${HOME}/.termux/boot" "${HOME}/.termux/tasker" "${HOME}/.shortcuts/tasks"
 
 for f in "${SRC_BASE}/bin/"*; do

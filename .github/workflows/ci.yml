@@ -5,7 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    # audit/** so stacked PRs (based on another audit branch) are checked too, not only those against main.
+    branches: [main, "audit/**"]
   workflow_dispatch:
 
 concurrency:
@@ -133,8 +134,8 @@ jobs:
           PY
 
   macos-build:
-    name: macOS Swift Build (Tags & Manual Dispatch)
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    # Every push and PR: the updaters deploy Swift, so it must compile before it can reach the release branch.
+    name: macOS Swift Build
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -142,3 +143,87 @@ jobs:
         run: |
           chmod +x macos/PixelApp/build.sh
           macos/PixelApp/build.sh --stage-only
+
+  windows-build:
+    name: Windows Single-File Publish + CLI Smoke Test
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish PixelWin.exe (build.ps1 -StageOnly, no tray stop or swap)
+        shell: pwsh
+        run: ./windows/build.ps1 -StageOnly
+
+      - name: Run the published PixelWin.exe (help, status --json)
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          PIXEL_NO_PROXY: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $PWD 'windows/PixelWin/publish_stage/PixelWin.exe'
+          $cfgDir = Join-Path $env:RUNNER_TEMP 'pixel-ci'
+          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+          '{}' | Set-Content -Path (Join-Path $cfgDir 'config.json') -Encoding UTF8
+          $env:PIXEL_CONFIG_PATH = Join-Path $cfgDir 'config.json'
+
+          # Output goes to a file and only PixelWin.exe itself is awaited, so an adb server it may have
+          # started (and that inherited its handles) cannot keep the step waiting.
+          function Invoke-PixelWin([string[]]$CliArgs) {
+            $out = Join-Path $cfgDir ('out-' + [guid]::NewGuid().ToString('N') + '.txt')
+            $p = Start-Process -FilePath $exe -ArgumentList $CliArgs -RedirectStandardOutput $out -NoNewWindow -PassThru
+            $null = $p.Handle  # keeps ExitCode readable after the process exits
+            if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "PixelWin.exe $($CliArgs -join ' ') timed out" }
+            return [pscustomobject]@{ Code = $p.ExitCode; Text = (Get-Content -Raw -Path $out -ErrorAction SilentlyContinue) }
+          }
+
+          $help = Invoke-PixelWin @('help')
+          if ($help.Code -ne 0 -or $help.Text -notmatch 'status') { Write-Host $help.Text; throw "PixelWin.exe help failed (exit $($help.Code))" }
+
+          # No tray and no phone on the runner: exit code 1 (not connected) is expected, the JSON must still be complete.
+          $status = Invoke-PixelWin @('status', '--json')
+          Write-Host $status.Text
+          $st = $status.Text | ConvertFrom-Json
+          foreach ($k in 'tray_running', 'connected', 'adb_version', 'scrcpy_version', 'device_problem', 'updater_status') {
+            if (-not ($st.PSObject.Properties.Name -contains $k)) { throw "status --json is missing '$k'" }
+          }
+          if ($st.tray_running -ne $false) { throw "status --json reports a tray on the CI runner" }
+          Write-Host "PixelWin.exe CLI smoke test passed"
+          exit 0
+
+  promote-stable:
+    # The updaters on every device follow `stable`, never `main`. Fast-forward it only when every job passed.
+    name: Promote green main to stable
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [verify, macos-build, windows-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fast-forward stable to this commit
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code origin refs/heads/stable >/dev/null; then
+            git fetch --quiet origin stable
+            if git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+              echo "stable already contains ${GITHUB_SHA}"
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor FETCH_HEAD "$GITHUB_SHA"; then
+              echo "::error::stable is not an ancestor of ${GITHUB_SHA}; refusing to rewrite it"
+              exit 1
+            fi
+          fi
+          # Plain push (no --force): GitHub rejects anything that is not a fast-forward.
+          git push origin "${GITHUB_SHA}:refs/heads/stable"
+          echo "stable -> ${GITHUB_SHA}"

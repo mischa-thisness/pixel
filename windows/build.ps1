@@ -6,7 +6,9 @@
 #>
 param(
     [switch]$RestartTray,
-    [switch]$StageOnly
+    [switch]$StageOnly,
+    # Leave PixelWin.exe.bak in place so update.ps1 can restore it if the restarted tray fails its health check.
+    [switch]$KeepBackup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,7 +51,7 @@ if (Test-Path $liveExe) {
 try {
     Copy-Item -Path (Join-Path $stageDir '*') -Destination $publishDir -Recurse -Force
     Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
-    if (Test-Path $backupExe) {
+    if ((-not $KeepBackup) -and (Test-Path $backupExe)) {
         Remove-Item -Force $backupExe -ErrorAction SilentlyContinue
     }
 }

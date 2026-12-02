@@ -2,9 +2,12 @@
 set -euo pipefail
 
 STAGE_ONLY=0
+KEEP_BACKUP=0
 for arg in "$@"; do
   case "$arg" in
     --stage-only) STAGE_ONLY=1 ;;
+    # Leave Pixel.app.prev in place so update.sh can restore it if the relaunched app fails its health check.
+    --keep-backup) KEEP_BACKUP=1 ;;
   esac
 done
 
@@ -133,7 +136,9 @@ if ! "${APP_BUNDLE}/Contents/MacOS/Pixel" --help >/dev/null 2>&1; then
   exit 1
 fi
 
-rm -rf "$BACKUP_BUNDLE"
+if [[ "$KEEP_BACKUP" -eq 0 ]]; then
+  rm -rf "$BACKUP_BUNDLE"
+fi
 mkdir -p "${HOME}/.local/bin"
 ln -sf "${APP_BUNDLE}/Contents/MacOS/Pixel" "${HOME}/.local/bin/pixel"
 ls -lh "${APP_BUNDLE}/Contents/MacOS/Pixel" "${HOME}/.local/bin/pixel"
