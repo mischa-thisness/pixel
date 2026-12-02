@@ -72,11 +72,77 @@ internal static class PixelValidation
     public static bool IsUserOnlyConfigKey(string key) => key is
         "agent_mcp_enabled" or "agent_mcp_port" or "agent_remote_token" or "agent_allow_input"
         or "agent_allow_file_transfer" or "agent_allow_camera" or "agent_allow_connection_changes"
-        or "agent_allow_device_config" or "unredacted_notifications" or "transfer_dir" or "mesh_hosts";
+        or "agent_allow_device_config" or "agent_allow_mesh_config" or "unredacted_notifications"
+        or "transfer_dir" or "mesh_hosts" or "mesh_token_origins";
 
     public const string GuardrailConfigHint =
         "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. " +
         "Ask the user to edit the config file.";
+
+    public const int MaxMeshUrlLength = 2048;
+
+    // scheme://host[:port][/path]. No userinfo, query or fragment; the host is a strict hostname, an
+    // IPv4 address or a bracketed IPv6 literal; path segments are plain unreserved characters.
+    private static readonly Regex MeshUrlRegex = new(
+        @"^([Hh][Tt][Tt][Pp][Ss]?)://(" +
+        @"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*" +
+        @"|\[[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}\])" +
+        @"(?::([0-9]{1,5}))?((?:/[A-Za-z0-9._~-]+)*)/?\z",
+        RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Strict parse of a mesh host URL (keep identical to parse_mesh_url in mcp/pixel_mcp.py and
+    /// PixelValidation.swift). On success <paramref name="normalized"/> has no trailing slash and
+    /// <paramref name="origin"/> is "scheme://host:port" with the default port filled in.
+    /// </summary>
+    public static bool TryParseMeshUrl(string? value, out string normalized, out string origin)
+    {
+        normalized = "";
+        origin = "";
+        string text = (value ?? "").Trim();
+        if (text.Length == 0 || text.Length > MaxMeshUrlLength) return false;
+        Match m = MeshUrlRegex.Match(text);
+        if (!m.Success) return false;
+
+        string scheme = m.Groups[1].Value.ToLowerInvariant();
+        string host = m.Groups[2].Value.ToLowerInvariant();
+        string path = m.Groups[4].Value;
+        if (host.Length > MaxHostLength + 2) return false;
+
+        int port = scheme == "https" ? 443 : 80;
+        bool explicitPort = m.Groups[3].Success;
+        if (explicitPort)
+        {
+            if (!int.TryParse(m.Groups[3].Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port)
+                || port < 1 || port > 65535)
+                return false;
+        }
+        foreach (string seg in path.Split('/'))
+        {
+            if (seg.Length > 0 && seg.Trim('.').Length == 0) return false;
+        }
+
+        normalized = $"{scheme}://{host}" + (explicitPort ? $":{port}" : "") + path;
+        origin = $"{scheme}://{host}:{port}";
+        return true;
+    }
+
+    /// <summary>
+    /// Origins the user allows to receive the mesh bearer token ("mesh_token_origins", user-only).
+    /// Only https origins without a path count; anything else is ignored.
+    /// </summary>
+    public static HashSet<string> MeshTokenOrigins(IEnumerable<string>? entries)
+    {
+        var allowed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string entry in entries ?? Array.Empty<string>())
+        {
+            if (TryParseMeshUrl(entry, out string normalized, out string origin)
+                && origin.StartsWith("https://", StringComparison.Ordinal)
+                && normalized.IndexOf('/', "https://".Length) < 0)
+                allowed.Add(origin);
+        }
+        return allowed;
+    }
 
     public const int MaxConfigNameLength = 128;
     private static readonly Regex SerialRegex = new(@"^[A-Za-z0-9._:-]{1,253}\z", RegexOptions.CultureInvariant);

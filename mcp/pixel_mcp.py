@@ -86,6 +86,68 @@ def is_valid_ssh_user(value: Any) -> bool:
     return isinstance(value, str) and bool(SSH_USER_RE.fullmatch(value))
 
 
+MAX_MESH_URL_LENGTH = 2048
+MESH_RESPONSE_LIMIT = 262144
+# scheme://host[:port][/path]. No userinfo, query or fragment; the host is a strict hostname, an IPv4
+# address or a bracketed IPv6 literal; path segments are plain unreserved characters.
+MESH_URL_RE = re.compile(
+    r"([Hh][Tt][Tt][Pp][Ss]?)://(" + HOSTNAME_RE.pattern + r"|\[" + IPV6_RE.pattern + r"\])"
+    r"(?::([0-9]{1,5}))?((?:/[A-Za-z0-9._~-]+)*)/?"
+)
+
+
+def parse_mesh_url(value: Any) -> Optional[Tuple[str, str]]:
+    """
+    Strict parse of a mesh host URL (keep identical to PixelValidation.cs / PixelValidation.swift).
+    Returns (normalized_url_without_trailing_slash, origin) or None. The origin is
+    'scheme://host:port' with the default port filled in.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > MAX_MESH_URL_LENGTH:
+        return None
+    m = MESH_URL_RE.fullmatch(text)
+    if not m:
+        return None
+    scheme, host, port_text, path = m.group(1).lower(), m.group(2).lower(), m.group(3), m.group(4) or ""
+    if len(host) > MAX_HOST_LENGTH + 2:
+        return None
+    port = 443 if scheme == "https" else 80
+    if port_text is not None:
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            return None
+    if any(seg and set(seg) == {"."} for seg in path.split("/")):
+        return None
+    normalized = f"{scheme}://{host}" + (f":{port}" if port_text is not None else "") + path
+    return normalized, f"{scheme}://{host}:{port}"
+
+
+def mesh_token_origins(cfg: Dict[str, Any]) -> frozenset:
+    """
+    Origins the user allows to receive the mesh bearer token ("mesh_token_origins" in the config
+    file, user-only). Only https origins without a path count; anything else is ignored.
+    """
+    allowed = set()
+    raw = cfg.get("mesh_token_origins")
+    for entry in raw if isinstance(raw, list) else []:
+        parsed = parse_mesh_url(entry)
+        if parsed and parsed[1].startswith("https://") and parsed[0].count("/") == 2:
+            allowed.add(parsed[1])
+    return frozenset(allowed)
+
+
+def plan_mesh_probe(alias: str, url: Any, allowed_origins: frozenset) -> Dict[str, Any]:
+    """Decide the exact probe URL for a mesh host and whether the bearer token may go with it."""
+    parsed = parse_mesh_url(url)
+    if not parsed:
+        return {"ok": False, "error": "invalid_url", "hint": "Mesh host URLs must look like https://host[:port][/path] (no credentials, query or fragment)."}
+    normalized, origin = parsed
+    probe_path = "/api/status" if alias == "bookcast" else "/v1/status"
+    return {"ok": True, "url": normalized + probe_path, "origin": origin, "send_token": origin in allowed_origins}
+
+
 MAX_REMOTE_PATH_BYTES = 1024
 REMOTE_PATH_ROOTS = ("/sdcard", "/storage/emulated/0")
 # Allow-list for device paths. No quotes, shell operators, redirections, backslashes or control
@@ -276,8 +338,8 @@ ALLOWED_CONFIG_KEYS = {
 }
 USER_ONLY_CONFIG_KEYS = frozenset((
     "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input", "agent_allow_file_transfer",
-    "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config",
-    "unredacted_notifications", "transfer_dir", "mesh_hosts",
+    "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config",
+    "unredacted_notifications", "transfer_dir", "mesh_hosts", "mesh_token_origins",
 ))
 GUARDRAIL_CONFIG_HINT = (
     "Guardrail, token, notification-redaction, transfer-directory and mesh keys are user-only. "
@@ -345,8 +407,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agent_allow_camera": False,
     "agent_allow_connection_changes": True,
     "agent_allow_device_config": False,
+    "agent_allow_mesh_config": False,
     "transfer_dir": "",
     "mesh_hosts": {},
+    "mesh_token_origins": [],
 }
 
 # JSON type every known key must have. A config file that exists but does not parse, or that holds
@@ -357,8 +421,8 @@ CONFIG_KEY_TYPES: Dict[str, type] = {
     "termux_user": str, "default_scrcpy_codec": str, "unredacted_notifications": bool, "warpkm_peers": str,
     "agent_mcp_enabled": bool, "agent_mcp_port": int, "agent_remote_token": str,
     "agent_allow_input": bool, "agent_allow_file_transfer": bool, "agent_allow_camera": bool,
-    "agent_allow_connection_changes": bool, "agent_allow_device_config": bool,
-    "transfer_dir": str, "mesh_hosts": dict,
+    "agent_allow_connection_changes": bool, "agent_allow_device_config": bool, "agent_allow_mesh_config": bool,
+    "transfer_dir": str, "mesh_hosts": dict, "mesh_token_origins": list,
 }
 # What every guardrail is set to when the config file cannot be trusted.
 FAIL_CLOSED_CONFIG: Dict[str, Any] = {
@@ -368,6 +432,7 @@ FAIL_CLOSED_CONFIG: Dict[str, Any] = {
     "agent_allow_camera": False,
     "agent_allow_connection_changes": False,
     "agent_allow_device_config": False,
+    "agent_allow_mesh_config": False,
     "unredacted_notifications": False,
     "agent_remote_token": "",
 }
@@ -422,6 +487,8 @@ def _config_value_has_type(value: Any, expected: type) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
     if expected is dict:
         return isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+    if expected is list:
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
     return isinstance(value, expected)
 
 
@@ -435,7 +502,7 @@ def read_config_file(path: Path) -> Tuple[Optional[Dict[str, Any]], str]:
         return None, f"{path}: top level must be a JSON object"
     for key, expected in CONFIG_KEY_TYPES.items():
         if key in raw and not _config_value_has_type(raw[key], expected):
-            wanted = {str: "a string", int: "an integer", bool: "true or false", dict: "an object of strings"}[expected]
+            wanted = {str: "a string", int: "an integer", bool: "true or false", dict: "an object of strings", list: "a list of strings"}[expected]
             return None, f'{path}: "{key}" must be {wanted}'
     return raw, ""
 
@@ -444,6 +511,7 @@ def load_config() -> Dict[str, Any]:
     global _CONFIG_ERROR, _CONFIG_ERROR_REPORTED
     cfg = dict(DEFAULT_CONFIG)
     cfg["mesh_hosts"] = {}
+    cfg["mesh_token_origins"] = []
     primary = primary_config_path()
     legacy = legacy_bridge_config_path()
     error = ""
@@ -465,6 +533,7 @@ def load_config() -> Dict[str, Any]:
         # permissive defaults. Everything agent-facing is switched off until the user fixes it.
         cfg = dict(DEFAULT_CONFIG)
         cfg["mesh_hosts"] = {}
+        cfg["mesh_token_origins"] = []
         cfg.update(FAIL_CLOSED_CONFIG)
         if error != _CONFIG_ERROR_REPORTED:
             _CONFIG_ERROR_REPORTED = error
@@ -627,6 +696,62 @@ def load_tasker_token() -> str:
             except Exception:
                 pass
     return ""
+
+
+def mesh_token_path() -> Path:
+    override = os.environ.get("PIXEL_MESH_TOKEN_FILE", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "antigravity-mesh" / "token"
+
+
+def read_mesh_token() -> str:
+    try:
+        return mesh_token_path().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def build_mesh_opener() -> urllib.request.OpenerDirector:
+    """
+    HTTP(S)-only opener for mesh probes: no redirect handler (a 3xx is returned as an error, so the
+    Authorization header never follows a redirect), no proxy handler and no file/ftp handlers.
+    """
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def probe_mesh_host(plan: Dict[str, Any], mesh_tok: str, opener: urllib.request.OpenerDirector, timeout: float = 3.5) -> Dict[str, Any]:
+    """Run one planned status probe. The bearer token is attached only when the plan allows it."""
+    if not plan.get("ok"):
+        return {k: v for k, v in plan.items() if k in ("ok", "error", "hint")}
+    send_token = bool(plan["send_token"] and mesh_tok)
+    hdrs = {"Accept": "application/json"}
+    if send_token:
+        hdrs["Authorization"] = f"Bearer {mesh_tok}"
+    try:
+        req = urllib.request.Request(plan["url"], headers=hdrs, method="GET")
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MESH_RESPONSE_LIMIT + 1)
+            summary: Any = None
+            if len(raw) <= MESH_RESPONSE_LIMIT:
+                try:
+                    summary = redact_secrets(json.loads(raw.decode("utf-8", errors="replace")))
+                except ValueError:
+                    summary = None
+            return {"ok": 200 <= resp.status < 300, "status_code": resp.status, "summary": summary, "token_sent": send_token}
+    except urllib.error.HTTPError as e:
+        err = "redirect_not_followed" if 300 <= e.code < 400 else "http_error"
+        return {"ok": False, "status_code": e.code, "error": err, "token_sent": send_token}
+    except Exception as e:
+        return {"ok": False, "error": f"{e.__class__.__name__}: {e}"[:200], "token_sent": send_token}
 
 
 def load_mesh_hosts(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
@@ -1295,7 +1420,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         {
             "action": {"type": "string", "enum": ["list_hosts", "set_host", "remove_host", "probe_status"]},
             "alias": {"type": "string", "description": "Host alias e.g. 'primary', 'secondary', 'bookcast', 'apollo'."},
-            "url": {"type": "string", "description": "Endpoint URL (http:// or https://) for set_host."},
+            "url": {"type": "string", "description": "Endpoint URL for set_host: http(s)://host[:port][/path], no credentials, query or fragment. set_host/remove_host need agent_allow_mesh_config=true (user-only)."},
         },
         required=["action"],
         read_only=False,
@@ -1571,6 +1696,12 @@ def guardrail_denial(name: str, args: Dict[str, Any], cfg: Dict[str, Any]) -> Op
             (name == "pixel_system" and action in ("wifi", "bluetooth")):
         if not bool(cfg.get("agent_allow_connection_changes", True)):
             return {"ok": False, "error": "agent_connection_changes_disabled", "hint": "The user must set agent_allow_connection_changes=true " + CONFIG_FILE_HINT}
+    if name == "pixel_mesh_command" and action in ("set_host", "remove_host") and not bool(cfg.get("agent_allow_mesh_config", False)):
+        return {
+            "ok": False,
+            "error": "agent_mesh_config_disabled",
+            "hint": "Mesh hosts are user-only by default. The user can edit mesh_hosts in the config file, or set agent_allow_mesh_config=true " + CONFIG_FILE_HINT,
+        }
     return None
 
 
@@ -1946,11 +2077,11 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
             url = str(args.get("url") or "").strip()
             if not alias or not re.match(r"^[a-z0-9_-]{1,32}$", alias):
                 return False, {"ok": False, "error": "invalid_alias"}
-            parsed = urllib.parse.urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                return False, {"ok": False, "error": "url must use http:// or https://"}
+            parsed_url = parse_mesh_url(url)
+            if not parsed_url:
+                return False, {"ok": False, "error": "invalid_url", "hint": "url must look like https://host[:port][/path] (http or https; no credentials, query or fragment)."}
             mh = dict(cfg.get("mesh_hosts") or {})
-            mh[alias] = url.rstrip("/")
+            mh[alias] = parsed_url[0]
             cfg["mesh_hosts"] = mh
             save_config(cfg)
             return True, {"ok": True, "alias": alias, "url": mh[alias], "hosts": load_mesh_hosts(cfg)}
@@ -1966,25 +2097,18 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
             targets = {k: v for k, v in hosts.items() if (not alias_filter or k == alias_filter)}
             if not targets:
                 return True, {"ok": True, "results": {}, "note": "No mesh hosts configured."}
-            tok_path = Path.home() / ".config" / "antigravity-mesh" / "token"
-            mesh_tok = tok_path.read_text(encoding="utf-8").strip() if tok_path.exists() else ""
+            # The mesh token also authorises command execution on the peers, so it only goes to the
+            # https origins the user listed in mesh_token_origins. Everything else is probed without it.
+            allowed = mesh_token_origins(cfg)
+            plans = {k: plan_mesh_probe(k, url, allowed) for k, url in targets.items()}
+            mesh_tok = read_mesh_token() if any(pl.get("send_token") for pl in plans.values()) else ""
             results: Dict[str, Any] = {}
-            ctx = ssl.create_default_context()
-            for k, url in targets.items():
-                if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
-                    results[k] = {"ok": False, "error": "offline_selftest_mode"}
+            opener = build_mesh_opener()
+            for k, plan in plans.items():
+                if plan.get("ok") and os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+                    results[k] = {"ok": False, "error": "offline_selftest_mode", "token_sent": False}
                     continue
-                probe_path = "/api/status" if k == "bookcast" else "/v1/status"
-                hdrs = {"Accept": "application/json"}
-                if mesh_tok:
-                    hdrs["Authorization"] = f"Bearer {mesh_tok}"
-                try:
-                    req = urllib.request.Request(url.rstrip("/") + probe_path, headers=hdrs, method="GET")
-                    with urllib.request.urlopen(req, timeout=3.5, context=ctx) as resp:
-                        body = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        results[k] = {"ok": True, "status_code": resp.status, "summary": redact_secrets(body)}
-                except Exception as e:
-                    results[k] = {"ok": False, "error": str(e)}
+                results[k] = probe_mesh_host(plan, mesh_tok, opener)
             return True, {"ok": True, "results": results}
         return False, {"ok": False, "error": f"invalid_action: {action}"}
 
@@ -2571,7 +2695,7 @@ def print_client_config(client: str) -> None:
 
 
 def run_self_test() -> int:
-    old_env = {k: os.environ.get(k) for k in ("PIXEL_CONFIG_PATH", "PIXEL_MESH_ENV", "PIXEL_SELFTEST_OFFLINE", "PIXEL_NO_PROXY", "PIXEL_MCP_TOKEN", "PIXEL_TRANSFER_DIR")}
+    old_env = {k: os.environ.get(k) for k in ("PIXEL_CONFIG_PATH", "PIXEL_MESH_ENV", "PIXEL_SELFTEST_OFFLINE", "PIXEL_NO_PROXY", "PIXEL_MCP_TOKEN", "PIXEL_TRANSFER_DIR", "PIXEL_MESH_TOKEN_FILE")}
     with tempfile.TemporaryDirectory(prefix="pixel-mcp-selftest-") as td:
         tmp_cfg = Path(td) / "config.json"
         tmp_env = Path(td) / "config.env"
@@ -2585,6 +2709,9 @@ def run_self_test() -> int:
 
         os.environ["PIXEL_CONFIG_PATH"] = str(tmp_cfg)
         os.environ["PIXEL_MESH_ENV"] = str(tmp_env)
+        tmp_mesh_tok = Path(td) / "mesh-token"
+        tmp_mesh_tok.write_text("mesh-selftest-token\n", encoding="utf-8")
+        os.environ["PIXEL_MESH_TOKEN_FILE"] = str(tmp_mesh_tok)
         os.environ["PIXEL_SELFTEST_OFFLINE"] = "1"
         os.environ["PIXEL_NO_PROXY"] = "1"
         os.environ.pop("PIXEL_MCP_TOKEN", None)
@@ -2862,11 +2989,130 @@ def run_self_test() -> int:
                     assert call_tool("pixel_capture", {"mode": "screenshot", "output_path": str(tmp_transfers / via_link), "overwrite": True})["error"] == "local_path_not_allowed", via_link
             assert outside.read_text(encoding="utf-8") == "secret"
 
-            # 4. Mesh host CRUD
-            m_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "pixel_mesh_command", "arguments": {"action": "set_host", "alias": "primary", "url": "https://studio-mac.tailnet.ts.net:8443"}}})
+            # 4. Mesh hosts are user-only by default, URLs are parsed strictly
+            for mesh_args in ({"action": "set_host", "alias": "primary", "url": "http://attacker.example"},
+                              {"action": "SET_HOST", "alias": "evil", "url": "https://attacker.example"},
+                              {"action": "remove_host", "alias": "primary"}):
+                assert call_tool("pixel_mesh_command", mesh_args)["error"] == "agent_mesh_config_disabled", mesh_args
+            mesh_locked = call_tool("pixel_config", {"action": "set", "updates": {
+                "agent_allow_mesh_config": True, "mesh_token_origins": ["https://attacker.example"], "mesh_hosts": {"primary": "https://attacker.example"}}})
+            assert sorted(mesh_locked["rejected"]) == ["agent_allow_mesh_config", "mesh_hosts", "mesh_token_origins"] and mesh_locked["applied"] == {}
+            assert load_config()["mesh_hosts"] == {} and load_config()["mesh_token_origins"] == [] and load_config()["agent_allow_mesh_config"] is False
+
+            for good_url, want in (
+                ("https://studio-mac.tailnet.ts.net:8443", ("https://studio-mac.tailnet.ts.net:8443", "https://studio-mac.tailnet.ts.net:8443")),
+                ("HTTPS://Studio-Mac.Tailnet.ts.net/", ("https://studio-mac.tailnet.ts.net", "https://studio-mac.tailnet.ts.net:443")),
+                ("http://100.64.0.10:8787/api/v2/", ("http://100.64.0.10:8787/api/v2", "http://100.64.0.10:8787")),
+                ("http://localhost", ("http://localhost", "http://localhost:80")),
+                ("https://[fe80::1]:8443/x", ("https://[fe80::1]:8443/x", "https://[fe80::1]:8443")),
+                (" https://desk-pc.example:443 ", ("https://desk-pc.example:443", "https://desk-pc.example:443")),
+            ):
+                assert parse_mesh_url(good_url) == want, (good_url, parse_mesh_url(good_url))
+            for bad_url in ("", "studio-mac.example", "//studio-mac.example", "ftp://host.example", "file:///etc/passwd", "javascript:alert(1)",
+                            "https://user:pw@host.example", "https://user@host.example", "https://host.example?x=1", "https://host.example/?x=1",
+                            "https://host.example/#frag", "https://host.example:0", "https://host.example:65536", "https://host.example:99999",
+                            "https://host.example:", "https://-bad.example", "https://bad-.example", "https://ho st.example", "https://host.example/a b",
+                            "https://host.example/../x", "https://host.example/./x", "https://host.example/a//b", "https://host.example/%2e%2e/x",
+                            "https://host.example\\@evil.example", "https://host.example/x\ny", "https://[fe80::1", "https://fe80::1/x",
+                            "https://host.example/" + "a" * 2048, None, 5, ["https://host.example"]):
+                assert parse_mesh_url(bad_url) is None, repr(bad_url)
+
+            # Token policy: only https origins the user listed; default port spelled either way; nothing else
+            origins_cfg = {"mesh_token_origins": ["https://studio-mac.tailnet.ts.net:8443", "HTTPS://Desk-PC.example/", "http://100.64.0.10:8787",
+                                                  "https://with-path.example/api", "not a url", 7]}
+            allowed_o = mesh_token_origins(origins_cfg)
+            assert allowed_o == frozenset({"https://studio-mac.tailnet.ts.net:8443", "https://desk-pc.example:443"}), allowed_o
+            assert mesh_token_origins({}) == frozenset() and mesh_token_origins({"mesh_token_origins": "https://x.example"}) == frozenset()
+            for probe_url, want_token in (
+                ("https://studio-mac.tailnet.ts.net:8443", True), ("https://studio-mac.tailnet.ts.net:8443/base", True),
+                ("https://desk-pc.example", True), ("https://desk-pc.example:443/", True),
+                ("https://studio-mac.tailnet.ts.net", False), ("https://studio-mac.tailnet.ts.net:8444", False),
+                ("http://studio-mac.tailnet.ts.net:8443", False), ("http://100.64.0.10:8787", False),
+                ("https://with-path.example/api", False), ("https://attacker.example", False),
+                ("https://studio-mac.tailnet.ts.net.attacker.example:8443", False),
+            ):
+                plan = plan_mesh_probe("primary", probe_url, allowed_o)
+                assert plan["ok"] and plan["send_token"] is want_token, (probe_url, plan)
+            assert plan_mesh_probe("primary", "https://h.example/base/", frozenset())["url"] == "https://h.example/base/v1/status"
+            assert plan_mesh_probe("bookcast", "https://h.example", frozenset())["url"] == "https://h.example/api/status"
+            assert plan_mesh_probe("primary", "https://user:pw@h.example", allowed_o)["error"] == "invalid_url"
+
+            # A real local listener: no Authorization header unless the plan allows it, and redirects are never followed
+            seen: List[Tuple[str, Optional[str]]] = []
+
+            class _MeshPeer(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *a: Any) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    seen.append((self.path, self.headers.get("Authorization")))
+                    if self.path.startswith("/redir"):
+                        self.send_response(302)
+                        self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/stolen")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = json.dumps({"status": "up", "api_token": "peer-secret", "big": "x" * (300000 if self.path.startswith("/big") else 1)}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            peer = ThreadingHTTPServer(("127.0.0.1", 0), _MeshPeer)
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
+            try:
+                peer_base = f"http://127.0.0.1:{peer.server_address[1]}"
+                opener = build_mesh_opener()
+                assert read_mesh_token() == "mesh-selftest-token"
+                # http origin, even if the user listed it: probed without the token
+                plain = probe_mesh_host(plan_mesh_probe("primary", peer_base, mesh_token_origins({"mesh_token_origins": [peer_base]})), read_mesh_token(), opener)
+                assert plain["ok"] and plain["status_code"] == 200 and plain["token_sent"] is False, plain
+                assert plain["summary"]["api_token"] == "***REDACTED***" and seen[-1] == ("/v1/status", None), seen
+                # 3xx is reported, not followed (hand-built plan with the token to prove it cannot leak onward)
+                redir = probe_mesh_host({"ok": True, "url": peer_base + "/redir/v1/status", "send_token": True}, "mesh-selftest-token", opener)
+                assert redir["ok"] is False and redir["status_code"] == 302 and redir["error"] == "redirect_not_followed", redir
+                assert [pth for pth, _ in seen].count("/stolen") == 0 and seen[-1] == ("/redir/v1/status", "Bearer mesh-selftest-token"), seen
+                big = probe_mesh_host(plan_mesh_probe("primary", peer_base + "/big", frozenset()), "", opener)
+                assert big["status_code"] == 200 and big["summary"] is None, "oversized bodies are not returned"
+                for odd_scheme in ("file:///etc/hostname", "ftp://127.0.0.1/x"):
+                    odd = probe_mesh_host({"ok": True, "url": odd_scheme, "send_token": True}, "mesh-selftest-token", opener)
+                    assert odd["ok"] is False and "status_code" not in odd, odd
+                assert all(auth_hdr is None for pth, auth_hdr in seen if not pth.startswith("/redir")), seen
+            finally:
+                peer.shutdown()
+                peer.server_close()
+
+            # With the user's opt-in the CRUD works and stores the normalised URL; bad URLs never reach the file
+            edit_cfg(agent_allow_mesh_config=True)
+            m_set = handle_jsonrpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "pixel_mesh_command", "arguments": {"action": "set_host", "alias": "primary", "url": "HTTPS://studio-mac.tailnet.ts.net:8443/"}}})
             assert m_set and not m_set["result"]["isError"]
             m_list = handle_jsonrpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "pixel_mesh_command", "arguments": {"action": "list_hosts"}}})
             assert m_list["result"]["structuredContent"]["hosts"]["primary"] == "https://studio-mac.tailnet.ts.net:8443"
+            for bad_url in ("http://user:pw@attacker.example", "https://attacker.example/?token=", "file:///etc/passwd", "https://attacker.example/#x"):
+                assert call_tool("pixel_mesh_command", {"action": "set_host", "alias": "secondary", "url": bad_url})["error"] == "invalid_url", bad_url
+            assert "secondary" not in load_config()["mesh_hosts"]
+            assert call_tool("pixel_mesh_command", {"action": "set_host", "alias": "Bad Alias!", "url": "https://h.example"})["error"] == "invalid_alias"
+            # Hand-edited junk in the file is reported per host, never requested; offline mode sends nothing
+            edit_cfg(mesh_hosts={"primary": "https://studio-mac.tailnet.ts.net:8443", "junk": "https://user:pw@attacker.example/x?y"},
+                     mesh_token_origins=["https://studio-mac.tailnet.ts.net:8443"])
+            probed = call_tool("pixel_mesh_command", {"action": "probe_status"})["results"]
+            assert probed["junk"]["error"] == "invalid_url" and probed["primary"] == {"ok": False, "error": "offline_selftest_mode", "token_sent": False}, probed
+            assert call_tool("pixel_mesh_command", {"action": "remove_host", "alias": "junk"})["removed"] is True
+            edit_cfg(agent_allow_mesh_config=False)
+            assert call_tool("pixel_mesh_command", {"action": "list_hosts"})["hosts"]["primary"] == "https://studio-mac.tailnet.ts.net:8443"
+            bad_types = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            good_types_text = tmp_cfg.read_text(encoding="utf-8")
+            for wrong in ({"mesh_token_origins": "https://x.example"}, {"mesh_token_origins": [1]}, {"agent_allow_mesh_config": "yes"}):
+                tmp_cfg.write_text(json.dumps({**bad_types, **wrong}), encoding="utf-8")
+                _stderr3 = sys.stderr
+                sys.stderr = open(os.devnull, "w", encoding="utf-8")
+                try:
+                    assert call_tool("pixel_mesh_command", {"action": "probe_status"})["error"] == "agent_config_invalid", wrong
+                finally:
+                    sys.stderr.close()
+                    sys.stderr = _stderr3
+            tmp_cfg.write_text(good_types_text, encoding="utf-8")
 
             # 5. Live ephemeral HTTP MCP + REST + OpenAPI + CSRF Origin block + kill switch test
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), PixelHTTPHandler)
@@ -3012,6 +3258,7 @@ def run_self_test() -> int:
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
             print("[PASS] device target keys, connect_wireless and pin_serial restricted to user-configured addresses")
             print("[PASS] auth: bearer token required on every route for loopback callers; generated owner-only token file")
+            print("[PASS] mesh: hosts user-only by default, strict URL parsing, token only to listed https origins, no redirects")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
             return 0
         finally:

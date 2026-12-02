@@ -598,6 +598,16 @@ final class PixelAgentServer: @unchecked Sendable {
 
     private static let configFileHint = "in ~/.config/pixel/config.json (user-only; not changeable through pixel_config)."
 
+    /// Largest mesh status body that is parsed and returned to the caller.
+    private static let meshResponseLimit = 262144
+
+    /// Mesh bearer token (PIXEL_MESH_TOKEN_FILE overrides ~/.config/antigravity-mesh/token).
+    private static func readMeshToken() -> String {
+        let override = (ProcessInfo.processInfo.environment["PIXEL_MESH_TOKEN_FILE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = override.isEmpty ? NSHomeDirectory() + "/.config/antigravity-mesh/token" : override
+        return (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     /// Kill switch and fail-closed config check shared by every transport (HTTP, stdio fallback).
     private func apiDisabledError() -> [String: Any]? {
         guard let m = model else { return ["ok": false, "error": "model_unavailable"] }
@@ -636,6 +646,13 @@ final class PixelAgentServer: @unchecked Sendable {
             || (name == "pixel_system" && ["wifi", "bluetooth"].contains(action))
         if connectionChange && !cfg.agentAllowConnectionChanges {
             return ["ok": false, "error": "agent_connection_changes_disabled", "hint": "The user must set agent_allow_connection_changes=true " + Self.configFileHint]
+        }
+        if name == "pixel_mesh_command" && (action == "set_host" || action == "remove_host") && !cfg.agentAllowMeshConfig {
+            return [
+                "ok": false,
+                "error": "agent_mesh_config_disabled",
+                "hint": "Mesh hosts are user-only by default. The user can edit mesh_hosts in the config file, or set agent_allow_mesh_config=true " + Self.configFileHint
+            ]
         }
         return nil
     }
@@ -1115,13 +1132,12 @@ final class PixelAgentServer: @unchecked Sendable {
                 guard alias.range(of: #"^[a-z0-9_-]{1,32}$"#, options: .regularExpression) != nil else {
                     return (false, ["ok": false, "error": "invalid_alias"])
                 }
-                guard let u = URL(string: urlStr), let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https"), u.host != nil else {
-                    return (false, ["ok": false, "error": "url must use http:// or https://"])
+                guard let parsedUrl = PixelValidation.parseMeshUrl(urlStr) else {
+                    return (false, ["ok": false, "error": "invalid_url", "hint": "url must look like https://host[:port][/path] (http or https; no credentials, query or fragment)."])
                 }
-                let trimmed = urlStr.hasSuffix("/") ? String(urlStr.dropLast()) : urlStr
-                hosts[alias] = trimmed
+                hosts[alias] = parsedUrl.normalized
                 persistConfigValues(["mesh_hosts": hosts])
-                return (true, ["ok": true, "alias": alias, "url": trimmed, "hosts": hosts])
+                return (true, ["ok": true, "alias": alias, "url": parsedUrl.normalized, "hosts": hosts])
             case "remove_host":
                 let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let removed = hosts.removeValue(forKey: alias) != nil
@@ -1129,28 +1145,47 @@ final class PixelAgentServer: @unchecked Sendable {
                 return (true, ["ok": true, "alias": alias, "removed": removed, "hosts": hosts])
             case "probe_status":
                 let flt = ((args["alias"] as? String) ?? "").lowercased()
-                let tokPath = NSHomeDirectory() + "/.config/antigravity-mesh/token"
-                let meshTok = (try? String(contentsOfFile: tokPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                // The mesh token also authorises command execution on the peers, so it only goes to the
+                // https origins the user listed in mesh_token_origins. Everything else is probed without it.
+                let allowedOrigins = PixelValidation.meshTokenOrigins(cfg.meshTokenOrigins)
+                var meshTok: String? = nil
                 var results: [String: Any] = [:]
                 let sessionCfg = URLSessionConfiguration.ephemeral
                 sessionCfg.timeoutIntervalForRequest = 3.5
-                let sess = URLSession(configuration: sessionCfg)
+                sessionCfg.connectionProxyDictionary = [:]
+                sessionCfg.httpShouldSetCookies = false
+                let sess = URLSession(configuration: sessionCfg, delegate: MeshNoRedirectDelegate(), delegateQueue: nil)
                 for (alias, base) in hosts {
                     if !flt.isEmpty && alias != flt { continue }
-                    let ep = base + (alias == "bookcast" ? "/api/status" : "/v1/status")
-                    guard let u = URL(string: ep) else { continue }
+                    guard let parsedBase = PixelValidation.parseMeshUrl(base) else {
+                        results[alias] = ["ok": false, "error": "invalid_url", "hint": "Mesh host URLs must look like https://host[:port][/path] (no credentials, query or fragment)."]
+                        continue
+                    }
+                    let tokenAllowed = allowedOrigins.contains(parsedBase.origin)
+                    if tokenAllowed && meshTok == nil { meshTok = Self.readMeshToken() }
+                    let sendToken = tokenAllowed && !(meshTok ?? "").isEmpty
+                    let ep = parsedBase.normalized + (alias == "bookcast" ? "/api/status" : "/v1/status")
+                    guard let u = URL(string: ep) else {
+                        results[alias] = ["ok": false, "error": "invalid_url"]
+                        continue
+                    }
                     var req = URLRequest(url: u)
-                    if !meshTok.isEmpty { req.setValue("Bearer \(meshTok)", forHTTPHeaderField: "Authorization") }
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    if sendToken, let tok = meshTok { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
                     let sem = DispatchSemaphore(value: 0)
-                    var entry: [String: Any] = ["ok": false, "error": "timeout"]
+                    var entry: [String: Any] = ["ok": false, "error": "timeout", "token_sent": sendToken]
                     sess.dataTask(with: req) { data, resp, err in
-                        if let err { entry = ["ok": false, "error": err.localizedDescription] }
+                        if let err { entry = ["ok": false, "error": err.localizedDescription, "token_sent": sendToken] }
                         else if let http = resp as? HTTPURLResponse {
-                            var summary: Any = NSNull()
-                            if let d = data, let j = try? JSONSerialization.jsonObject(with: d) {
-                                summary = Self.redactSecrets(j)
+                            if (300..<400).contains(http.statusCode) {
+                                entry = ["ok": false, "status_code": http.statusCode, "error": "redirect_not_followed", "token_sent": sendToken]
+                            } else {
+                                var summary: Any = NSNull()
+                                if let d = data, d.count <= Self.meshResponseLimit, let j = try? JSONSerialization.jsonObject(with: d) {
+                                    summary = Self.redactSecrets(j)
+                                }
+                                entry = ["ok": (200..<300).contains(http.statusCode), "status_code": http.statusCode, "summary": summary, "token_sent": sendToken]
                             }
-                            entry = ["ok": (200..<300).contains(http.statusCode), "status_code": http.statusCode, "summary": summary]
                         }
                         sem.signal()
                     }.resume()
@@ -1894,5 +1929,14 @@ enum PixelAgentToken {
             return ""
         }
         return tok
+    }
+}
+
+/// Mesh status probes never follow a redirect: the Authorization header must not travel to whatever
+/// host a peer (or something in between) points at. The 3xx response is reported to the caller instead.
+final class MeshNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

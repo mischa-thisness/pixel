@@ -27,10 +27,15 @@
   "agent_allow_connection_changes": true,
   "agent_allow_device_config": false,
   "transfer_dir": "",
+  "agent_allow_mesh_config": false,
   "mesh_hosts": {
     "primary": "https://studio-mac.tailnet.ts.net:8443",
     "secondary": "https://desk-pc.tailnet.ts.net:8443",
     "bookcast": "https://studio-mac.tailnet.ts.net:8444",
     "apollo": "https://100.64.0.11:47990"
-  }
+  },
+  "mesh_token_origins": [
+    "https://studio-mac.tailnet.ts.net:8443",
+    "https://desk-pc.tailnet.ts.net:8443"
+  ]
 }

@@ -57,7 +57,30 @@ public sealed class PixelAgentServer : IDisposable
         TypeInfoResolver = new DefaultJsonTypeInfoResolver()
     };
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-    private static readonly HttpClient MeshHttp = new() { Timeout = TimeSpan.FromSeconds(4) };
+    private const int MeshResponseLimit = 262144;
+
+    // Mesh probes: never follow a redirect (the Authorization header must not travel onward), no proxy.
+    private static readonly HttpClient MeshHttp = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(3)
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(4),
+        MaxResponseContentBufferSize = MeshResponseLimit
+    };
+
+    private static string MeshTokenPath
+    {
+        get
+        {
+            string? envPath = Environment.GetEnvironmentVariable("PIXEL_MESH_TOKEN_FILE");
+            return !string.IsNullOrWhiteSpace(envPath)
+                ? envPath.Trim()
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "antigravity-mesh", "token");
+        }
+    }
 
     private readonly PixelViewModel? _vm;
     private readonly PixelEngine _engine;
@@ -647,6 +670,15 @@ public sealed class PixelAgentServer : IDisposable
             || (name == "pixel_system" && action is "wifi" or "bluetooth");
         if (connectionChange && !cfg.AgentAllowConnectionChanges)
             return new { ok = false, error = "agent_connection_changes_disabled", hint = "The user must set agent_allow_connection_changes=true " + ConfigFileHint };
+        if (name == "pixel_mesh_command" && action is "set_host" or "remove_host" && !cfg.AgentAllowMeshConfig)
+        {
+            return new
+            {
+                ok = false,
+                error = "agent_mesh_config_disabled",
+                hint = "Mesh hosts are user-only by default. The user can edit mesh_hosts in the config file, or set agent_allow_mesh_config=true " + ConfigFileHint
+            };
+        }
         return null;
     }
 
@@ -1182,9 +1214,9 @@ public sealed class PixelAgentServer : IDisposable
                     string alias = (GetString(args, "alias") ?? "").Trim().ToLowerInvariant();
                     string url = (GetString(args, "url") ?? "").Trim();
                     if (!SafeAliasRegex.IsMatch(alias)) return (false, new { ok = false, error = "invalid_alias" });
-                    if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || (u.Scheme != "http" && u.Scheme != "https"))
-                        return (false, new { ok = false, error = "url must use http:// or https://" });
-                    hosts[alias] = url.TrimEnd('/');
+                    if (!PixelValidation.TryParseMeshUrl(url, out string cleanUrl, out _))
+                        return (false, new { ok = false, error = "invalid_url", hint = "url must look like https://host[:port][/path] (http or https; no credentials, query or fragment)." });
+                    hosts[alias] = cleanUrl;
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
                     PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
@@ -1203,26 +1235,46 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     string filter = (GetString(args, "alias") ?? "").Trim().ToLowerInvariant();
                     var results = new Dictionary<string, object>();
-                    string tokPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "antigravity-mesh", "token");
-                    string meshTok = File.Exists(tokPath) ? (await File.ReadAllTextAsync(tokPath).ConfigureAwait(false)).Trim() : "";
+                    // The mesh token also authorises command execution on the peers, so it only goes to the
+                    // https origins the user listed in mesh_token_origins. Everything else is probed without it.
+                    var allowedOrigins = PixelValidation.MeshTokenOrigins(cfg.MeshTokenOrigins);
+                    string? meshTok = null;
                     foreach (var kv in hosts)
                     {
                         if (!string.IsNullOrEmpty(filter) && !kv.Key.Equals(filter, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!PixelValidation.TryParseMeshUrl(kv.Value, out string baseUrl, out string origin))
+                        {
+                            results[kv.Key] = new { ok = false, error = "invalid_url", hint = "Mesh host URLs must look like https://host[:port][/path] (no credentials, query or fragment)." };
+                            continue;
+                        }
+                        bool sendToken = false;
+                        if (allowedOrigins.Contains(origin))
+                        {
+                            meshTok ??= await ReadMeshTokenAsync().ConfigureAwait(false);
+                            sendToken = meshTok.Length > 0;
+                        }
                         try
                         {
-                            string ep = kv.Value.TrimEnd('/') + (kv.Key == "bookcast" ? "/api/status" : "/v1/status");
+                            string ep = baseUrl + (kv.Key.Equals("bookcast", StringComparison.OrdinalIgnoreCase) ? "/api/status" : "/v1/status");
                             using var req = new HttpRequestMessage(HttpMethod.Get, ep);
-                            if (!string.IsNullOrEmpty(meshTok))
+                            req.Headers.TryAddWithoutValidation("Accept", "application/json");
+                            if (sendToken)
                                 req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {meshTok}");
                             using var resp = await MeshHttp.SendAsync(req).ConfigureAwait(false);
+                            int code = (int)resp.StatusCode;
+                            if (code is >= 300 and < 400)
+                            {
+                                results[kv.Key] = new { ok = false, status_code = code, error = "redirect_not_followed", token_sent = sendToken };
+                                continue;
+                            }
                             string txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                             JsonNode? parsed = null;
                             try { parsed = RedactNode(JsonNode.Parse(txt)); } catch { }
-                            results[kv.Key] = new { ok = resp.IsSuccessStatusCode, status_code = (int)resp.StatusCode, summary = parsed };
+                            results[kv.Key] = new { ok = resp.IsSuccessStatusCode, status_code = code, summary = parsed, token_sent = sendToken };
                         }
                         catch (Exception ex)
                         {
-                            results[kv.Key] = new { ok = false, error = ex.Message };
+                            results[kv.Key] = new { ok = false, error = ex.Message, token_sent = sendToken };
                         }
                     }
                     return (true, new { ok = true, results });
@@ -1259,6 +1311,19 @@ public sealed class PixelAgentServer : IDisposable
 
             default:
                 return (false, new { ok = false, error = $"unknown_tool: {name}" });
+        }
+    }
+
+    private static async Task<string> ReadMeshTokenAsync()
+    {
+        try
+        {
+            string path = MeshTokenPath;
+            return File.Exists(path) ? (await File.ReadAllTextAsync(path).ConfigureAwait(false)).Trim() : "";
+        }
+        catch
+        {
+            return "";
         }
     }
 

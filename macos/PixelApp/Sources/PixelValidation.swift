@@ -52,7 +52,8 @@ enum PixelValidation {
     private static let userOnlyConfigKeys: Set<String> = [
         "agent_mcp_enabled", "agent_mcp_port", "agent_remote_token", "agent_allow_input",
         "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
-        "agent_allow_device_config", "unredacted_notifications", "transfer_dir", "mesh_hosts"
+        "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications", "transfer_dir",
+        "mesh_hosts", "mesh_token_origins"
     ]
 
     static func isAgentWritableConfigKey(_ key: String) -> Bool { agentWritableConfigKeys.contains(key) }
@@ -83,7 +84,7 @@ enum PixelValidation {
     ]
     private static let configBoolTypeKeys = [
         "unredacted_notifications", "agent_mcp_enabled", "agent_allow_input", "agent_allow_file_transfer",
-        "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config"
+        "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config"
     ]
 
     /// Checks the JSON type of every known key in a parsed config file. Returns nil when all are
@@ -103,7 +104,69 @@ enum PixelValidation {
                 return "\"mesh_hosts\" must be an object of strings"
             }
         }
+        if let v = obj["mesh_token_origins"] {
+            guard let list = v as? [Any], list.allSatisfy({ $0 is String }) else {
+                return "\"mesh_token_origins\" must be a list of strings"
+            }
+        }
         return nil
+    }
+
+    // MARK: Mesh host URLs and the mesh token origin allow-list
+
+    static let maxMeshUrlLength = 2048
+
+    // scheme://host[:port][/path]. No userinfo, query or fragment; the host is a strict hostname, an
+    // IPv4 address or a bracketed IPv6 literal; path segments are plain unreserved characters.
+    private static let meshUrlRegex = try! NSRegularExpression(
+        pattern: #"^([Hh][Tt][Tt][Pp][Ss]?)://("#
+            + #"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"#
+            + #"|\[[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}\])"#
+            + #"(?::([0-9]{1,5}))?((?:/[A-Za-z0-9._~-]+)*)/?\z"#
+    )
+
+    /// Strict parse of a mesh host URL (keep identical to parse_mesh_url in mcp/pixel_mcp.py and
+    /// TryParseMeshUrl in PixelValidation.cs). Returns the URL without a trailing slash and its
+    /// origin "scheme://host:port" (default port filled in), or nil.
+    static func parseMeshUrl(_ value: String?) -> (normalized: String, origin: String)? {
+        let text = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty || text.utf16.count > maxMeshUrlLength { return nil }
+        let ns = text as NSString
+        guard let m = meshUrlRegex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)),
+              m.range.location == 0, m.range.length == ns.length else { return nil }
+        func group(_ i: Int) -> String? {
+            let r = m.range(at: i)
+            return r.location == NSNotFound ? nil : ns.substring(with: r)
+        }
+        guard let schemeRaw = group(1), let hostRaw = group(2) else { return nil }
+        let scheme = schemeRaw.lowercased()
+        let host = hostRaw.lowercased()
+        let path = group(4) ?? ""
+        if host.utf8.count > maxHostLength + 2 { return nil }
+
+        var port = scheme == "https" ? 443 : 80
+        let portText = group(3)
+        if let pt = portText {
+            guard let p = Int(pt), (1...65535).contains(p) else { return nil }
+            port = p
+        }
+        for seg in path.components(separatedBy: "/") where !seg.isEmpty {
+            if seg.allSatisfy({ $0 == "." }) { return nil }
+        }
+        let normalized = "\(scheme)://\(host)" + (portText != nil ? ":\(port)" : "") + path
+        return (normalized, "\(scheme)://\(host):\(port)")
+    }
+
+    /// Origins the user allows to receive the mesh bearer token ("mesh_token_origins", user-only).
+    /// Only https origins without a path count; anything else is ignored.
+    static func meshTokenOrigins(_ entries: [String]) -> Set<String> {
+        var allowed = Set<String>()
+        for entry in entries {
+            guard let parsed = parseMeshUrl(entry), parsed.origin.hasPrefix("https://") else { continue }
+            let afterScheme = parsed.normalized.dropFirst("https://".count)
+            if !afterScheme.contains("/") { allowed.insert(parsed.origin) }
+        }
+        return allowed
     }
 
     static let maxConfigNameLength = 128

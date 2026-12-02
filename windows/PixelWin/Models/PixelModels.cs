@@ -182,8 +182,16 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("transfer_dir")]
     public string TransferDir { get; set; } = "";
 
+    /// <summary>User-only: lets pixel_mesh_command set_host / remove_host change mesh_hosts. Off by default.</summary>
+    [JsonPropertyName("agent_allow_mesh_config")]
+    public bool AgentAllowMeshConfig { get; set; } = false;
+
     [JsonPropertyName("mesh_hosts")]
     public Dictionary<string, string> MeshHosts { get; set; } = new();
+
+    /// <summary>User-only: https origins (scheme://host[:port]) that may receive the mesh bearer token in probe_status.</summary>
+    [JsonPropertyName("mesh_token_origins")]
+    public List<string> MeshTokenOrigins { get; set; } = new();
 
     [JsonIgnore]
     public string EffectiveSerial => !string.IsNullOrWhiteSpace(DeviceSerial) ? DeviceSerial : UsbSerial;

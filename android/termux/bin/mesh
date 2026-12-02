@@ -11,6 +11,7 @@ import ssl
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -93,14 +94,26 @@ def load_settings() -> dict:
     }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The bearer token authorises command execution on the peer: never let it follow a redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def call(url, path, token, payload=None, timeout=30, verify_tls=True):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    target = url.rstrip("/") + path
+    parts = urllib.parse.urlsplit(target)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise ValueError("peer URL must be http(s)://host[:port] without credentials")
     ctx = ssl.create_default_context() if verify_tls else ssl._create_unverified_context()
-    req = urllib.request.Request(url.rstrip("/") + path, data=data, headers=headers, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+    req = urllib.request.Request(target, data=data, headers=headers, method="POST" if data is not None else "GET")
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    with opener.open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 

@@ -124,7 +124,11 @@ struct PixelBridgeConfig {
     var agentAllowDeviceConfig: Bool = false
     /// User-only: directory pixel_files may read from and write to (default ~/Pixel/Transfers).
     var transferDir: String = ""
+    /// User-only: lets pixel_mesh_command set_host / remove_host change mesh_hosts. Off by default.
+    var agentAllowMeshConfig: Bool = false
     var meshHosts: [String: String] = [:]
+    /// User-only: https origins (scheme://host[:port]) that may receive the mesh bearer token in probe_status.
+    var meshTokenOrigins: [String] = []
 
     var effectiveSerial: String {
         !deviceSerial.isEmpty ? deviceSerial : usbSerial
@@ -140,6 +144,7 @@ struct PixelBridgeConfig {
         cfg.agentAllowCamera = false
         cfg.agentAllowConnectionChanges = false
         cfg.agentAllowDeviceConfig = false
+        cfg.agentAllowMeshConfig = false
         cfg.unredactedNotifications = false
         return cfg
     }
@@ -459,6 +464,8 @@ final class PixelModel: ObservableObject {
                 }
                 cfg.meshHosts = clean
             }
+            if let am = obj["agent_allow_mesh_config"] as? Bool { cfg.agentAllowMeshConfig = am }
+            if let mto = obj["mesh_token_origins"] as? [String] { cfg.meshTokenOrigins = mto }
         }
 
         if let envSerial = ProcessInfo.processInfo.environment["PIXEL_ADB_SERIAL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envSerial.isEmpty {

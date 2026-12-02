@@ -105,6 +105,7 @@ public sealed class PixelEngine : IDisposable
         AgentAllowCamera = false,
         AgentAllowConnectionChanges = false,
         AgentAllowDeviceConfig = false,
+        AgentAllowMeshConfig = false,
         UnredactedNotifications = false
     };
 
@@ -140,6 +141,9 @@ public sealed class PixelEngine : IDisposable
                 parsed.TransferDir ??= "";
                 parsed.WarpkmPeers ??= "";
                 parsed.MeshHosts ??= new Dictionary<string, string>();
+                parsed.MeshTokenOrigins ??= new List<string>();
+                if (parsed.MeshHosts.Values.Any(v => v == null) || parsed.MeshTokenOrigins.Any(v => v == null))
+                    throw new JsonException("mesh_hosts and mesh_token_origins must hold strings");
                 parsed.LanIp = SanitizeConfigString("lan_ip", parsed.LanIp);
                 parsed.TailscaleIp = SanitizeConfigString("tailscale_ip", parsed.TailscaleIp);
                 parsed.TailscaleDns = SanitizeConfigString("tailscale_dns", parsed.TailscaleDns);
