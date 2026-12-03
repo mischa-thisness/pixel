@@ -63,6 +63,7 @@ jobs:
           python3 -m py_compile android/termux/bin/mesh
           python3 -m py_compile android/setup/ai-voice-bridge/voice_bridge.py
           python3 -m py_compile android/setup/legacy-sovereign-unlock/unlock_daemon.py
+          python3 android/setup/legacy-sovereign-unlock/unlock_daemon.py --self-test-protocol
           python3 -m py_compile packaging/release.py
           python3 -m json.tool config/config.example.json >/dev/null
           python3 -c '
@@ -276,6 +277,7 @@ jobs:
               r"|\bAIza[0-9A-Za-z_-]{35}\b|\b[rs]k_live_[A-Za-z0-9]{20,}"
               r"|https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"
               r"|\bconst\s+K_(?:WATCH|AUTH)_HEX\s*=\s*\"(?!REPLACE_WITH_)"
+              r"|<property\s+id=\"k(?:Watch|Auth)Hex\"[^>]*>(?!REPLACE_WITH_)"
           )
 
           files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()

@@ -25,6 +25,30 @@ When started as root, `unlock_daemon.py --serve` refuses to run (exit 78, see
 `/var/log/sovereign-unlock.err.log`) if the script, a helper or the vault directory is not root-owned
 or is writable by group or others.
 
+## Protocol
+
+| Route | Auth | Result |
+|---|---|---|
+| `GET /health` | none | `{"ok": true}` only (no lock, clamshell or display state, no helper run) |
+| `POST /challenge` | none | single-use 16-byte nonce, valid 10 s (at most 64 outstanding) |
+| `POST /status` | `HMAC(K_auth, "STATUS" ‖ nonce)` | lock, clamshell and display state |
+| `POST /lock` | `HMAC(K_auth, "LOCK" ‖ nonce)` | locks the Mac |
+| `POST /unlock` | `HMAC(K_auth, "UNLOCK" ‖ nonce ‖ masked_share)` | types the password if the screen is locked |
+
+The MAC is verified before anything is counted: only authenticated unlocks use up the budget of
+3 per 5 minutes, so wrong-MAC requests cannot lock the owner out. The server is threaded, applies a
+10 s socket timeout, accepts at most 16 connections at once and runs one unlock at a time.
+`unlock_daemon.py --self-test-protocol` checks all of this with stubbed helpers on any OS (CI runs it).
+
+## Garmin watch app
+
+`garmin-ciq/UnlockGlanceApp.mc` reads the Mac URL and both keys from
+`garmin-ciq/resources/properties.xml`, which is gitignored. Copy
+`resources/properties.xml.example`, paste the values printed by `--provision`, build and sideload the
+`.prg`. Do not add a `settings.xml` for these properties: that would sync the keys through the
+Garmin Connect app. Opening the app shows *Unlock Mac?*; nothing is sent until you press START on
+that screen. CI fails if a tracked file holds real values in the key slots.
+
 ## Uninstall
 
 ```bash
@@ -42,3 +66,8 @@ the vault in `~/.config/sovereign-unlock`. After updating, the old LaunchDaemon 
 (the checkout is not root-owned). Run `./install_daemon.sh` once: it installs the root-owned copies,
 moves an existing vault to `/var/db/sovereign-unlock` and rewrites the LaunchDaemon. No
 re-provisioning is needed. Delete any old `bin/` helper binaries from the checkout afterwards.
+
+Watch builds from before this change had the keys in `UnlockGlanceApp.mc` itself and unlocked as
+soon as the app opened. Move your two values into `resources/properties.xml`, rebuild and sideload
+again. The phone/watch side of the HTTP protocol is unchanged; `GET /health` no longer returns the
+lock state (use the authenticated `POST /status`).

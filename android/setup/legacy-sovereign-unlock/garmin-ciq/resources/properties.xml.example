@@ -1,0 +1,11 @@
+<!-- Copy to properties.xml (gitignored), paste the two values printed by
+     `sudo /usr/bin/python3 -I "/Library/Application Support/SovereignUnlock/unlock_daemon.py" --provision`,
+     set your Mac's tailnet URL, then build and sideload. Never commit properties.xml and never add a
+     settings.xml for these properties. -->
+<resources>
+    <properties>
+        <property id="macBaseUrl" type="string">https://studio-mac.your-tailnet.ts.net:8443</property>
+        <property id="kWatchHex" type="string">REPLACE_WITH_K_DEVICE_HEX_FROM_PROVISION</property>
+        <property id="kAuthHex" type="string">REPLACE_WITH_K_AUTH_HEX_FROM_PROVISION</property>
+    </properties>
+</resources>

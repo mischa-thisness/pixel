@@ -1,7 +1,11 @@
 // Garmin Connect IQ (#1 Glance) Split-Key Mac Unlock App — Monkey C (SDK 7.4.3+ / 8.x)
 // Target: Garmin fenix 9 Pro - 51mm (pairs cleanly with Pixel 10 Pro XL + Tailscale HTTPS `tailscale serve`)
 // Stores ONLY K_watch (K_device) and K_auth on the watch — NEVER the Mac password!
-// On launch (DOWN -> START from #1 Glance):
+// Keys and the Mac URL are read from resources/properties.xml, which is gitignored: copy
+// resources/properties.xml.example, fill it in locally and build. Do NOT add a settings.xml for these
+// properties (that would expose them to the Garmin Connect app and Garmin's servers).
+// On launch (DOWN -> START from #1 Glance) the app only shows "Unlock Mac?"; nothing is sent until
+// START is pressed again on that screen. Then:
 //   1. POST https://<mac>.<tailnet>.ts.net:8443/challenge -> receives 16B single-use nonce
 //   2. Computes mask = SHA256(K_auth || nonce), masked_share = K_watch XOR mask,
 //      mac = HMAC-SHA256(K_auth, "UNLOCK" || nonce || masked_share) using Toybox.Cryptography
@@ -9,26 +13,35 @@
 //      injects USB HID via Karabiner-DriverKit-VirtualHIDDevice -> watch vibrates double-pulse & exits!
 
 import Toybox.Application;
+import Toybox.Application.Properties;
 import Toybox.Attention;
 import Toybox.Communications;
 import Toybox.Cryptography;
+import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.System;
 import Toybox.WatchUi;
 
 class MacUnlockGlanceApp extends Application.AppBase {
     // Provision locally BEFORE sideloading .prg to GARMIN/APPS/ (NEVER upload keys to Connect IQ Store!)
-    // Never commit provisioned values: CI fails when these two constants hold anything but the placeholders.
-    const MAC_BASE_URL = "https://studio-mac.your-tailnet.ts.net:8443";
-    const K_WATCH_HEX  = "REPLACE_WITH_K_DEVICE_HEX_FROM_PROVISION";
-    const K_AUTH_HEX   = "REPLACE_WITH_K_AUTH_HEX_FROM_PROVISION";
+    // Never commit provisioned values: resources/properties.xml is gitignored, and CI fails when a tracked
+    // file holds anything but the placeholders in the kWatchHex / kAuthHex slots.
 
     function initialize() {
         AppBase.initialize();
     }
 
     function onStart(state as Dictionary?) as Void {
-        requestChallenge("UNLOCK");
+    }
+
+    function prop(key as String) as String {
+        var v = Properties.getValue(key);
+        return (v instanceof String) ? v as String : "";
+    }
+
+    function configured() as Boolean {
+        return prop("kWatchHex").length() == 64 && prop("kAuthHex").length() == 64
+            && prop("macBaseUrl").find("https://") == 0;
     }
 
     function hexToBytes(hex as String) as ByteArray {
@@ -48,8 +61,12 @@ class MacUnlockGlanceApp extends Application.AppBase {
     }
 
     function requestChallenge(action as String) as Void {
+        if (!configured()) {
+            buzzError();
+            return;
+        }
         Communications.makeWebRequest(
-            MAC_BASE_URL + "/challenge",
+            prop("macBaseUrl") + "/challenge",
             {},
             {
                 :method => Communications.HTTP_REQUEST_METHOD_POST,
@@ -67,8 +84,8 @@ class MacUnlockGlanceApp extends Application.AppBase {
         }
         var nonceHex = data["nonce"] as String;
         var nonceBytes = hexToBytes(nonceHex);
-        var kWatch = hexToBytes(K_WATCH_HEX);
-        var kAuth = hexToBytes(K_AUTH_HEX);
+        var kWatch = hexToBytes(prop("kWatchHex"));
+        var kAuth = hexToBytes(prop("kAuthHex"));
 
         // mask = SHA256(K_auth || nonce)
         var sha = new Cryptography.Hash({ :algorithm => Cryptography.HASH_SHA256 });
@@ -93,7 +110,7 @@ class MacUnlockGlanceApp extends Application.AppBase {
         var macHex = bytesToHex(hmac.digest());
 
         Communications.makeWebRequest(
-            MAC_BASE_URL + "/unlock",
+            prop("macBaseUrl") + "/unlock",
             {
                 "nonce" => nonceHex,
                 "masked_share" => bytesToHex(masked),
@@ -124,6 +141,42 @@ class MacUnlockGlanceApp extends Application.AppBase {
     }
 
     function getInitialView() {
-        return [new WatchUi.View()];
+        return [new ConfirmUnlockView(configured()), new ConfirmUnlockDelegate(self)];
+    }
+}
+
+// "Unlock Mac?" screen: the unlock request is sent only after an explicit START press here.
+class ConfirmUnlockView extends WatchUi.View {
+    var ready as Boolean;
+
+    function initialize(isReady as Boolean) {
+        View.initialize();
+        ready = isReady;
+    }
+
+    function onUpdate(dc as Graphics.Dc) as Void {
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
+        dc.clear();
+        dc.drawText(dc.getWidth() / 2, dc.getHeight() / 2, Graphics.FONT_MEDIUM,
+            ready ? "Unlock Mac?\nPress START" : "Not provisioned",
+            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+}
+
+class ConfirmUnlockDelegate extends WatchUi.BehaviorDelegate {
+    var app as MacUnlockGlanceApp;
+    var sent as Boolean = false;
+
+    function initialize(owner as MacUnlockGlanceApp) {
+        BehaviorDelegate.initialize();
+        app = owner;
+    }
+
+    function onSelect() as Boolean {
+        if (!sent) {
+            sent = true;
+            app.requestChallenge("UNLOCK");
+        }
+        return true;
     }
 }

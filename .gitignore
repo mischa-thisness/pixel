@@ -48,6 +48,7 @@ token
 *.token
 vault.json
 *.vault.json
+android/setup/legacy-sovereign-unlock/garmin-ciq/resources/properties.xml
 .env
 .env.*
 !.env.example

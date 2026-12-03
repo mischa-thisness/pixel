@@ -9,14 +9,16 @@ Mac Sovereign 2-of-2 Split-Key Unlock & Auto-Lock Daemon (macOS 27 Golden Gate).
 - Install: install_daemon.sh copies this script and the helpers into the root-owned
   /Library/Application Support/SovereignUnlock; as root, --serve refuses to start when the script, the
   helpers or the vault directory could be modified by a non-root user.
+- Threaded server, 10s socket timeouts, at most 16 concurrent connections, one unlock at a time.
 - Runtime (listens ONLY on 127.0.0.1:18443 behind private Tailscale HTTPS `tailscale serve`):
-  * GET  /health    -> {"ok": true, "locked": <bool>}
-  * POST /challenge -> returns 16-byte hex single-use nonce (5s TTL)
+  * GET  /health    -> {"ok": true} (liveness only; runs no helper)
+  * POST /challenge -> returns 16-byte hex single-use nonce (10s TTL, at most 64 outstanding)
+  * POST /status    -> verifies HMAC-SHA256(K_auth, "STATUS" || nonce), returns lock/clamshell/display state
   * POST /unlock    -> verifies HMAC-SHA256(K_auth, "UNLOCK" || nonce || masked_share),
                        unmasks K_device = masked_share XOR SHA256(K_auth || nonce),
                        reconstructs K_vault, decrypts P in memory, pipes P to root vhid_injector
                        (which enforces IOConsoleLocked == true via IOKit + DriverKit USB HID),
-                       rate-limited to 3 attempts / 5 min.
+                       rate-limited to 3 MAC-verified attempts / 5 min (bad MACs never use up the budget).
   * POST /lock      -> verifies HMAC-SHA256(K_auth, "LOCK" || nonce), locks Mac via Aqua user LaunchAgent
                        (`launchctl asuser <uid> lock_state_probe --lock-now`).
 """
@@ -28,10 +30,10 @@ import http.server
 import json
 import os
 import secrets
-import socketserver
 import subprocess
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Tuple
@@ -167,59 +169,115 @@ def trigger_lock() -> None:
         subprocess.check_call([str(LOCK_PROBE), "--lock-now"], timeout=5)
 
 
+def run_injector(pw: str) -> Tuple[int, str, str]:
+    proc = subprocess.run([str(VHID_INJECTOR)], input=pw + "\n", text=True, capture_output=True, timeout=15)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+RATE_WINDOW_SEC = 300.0
+MAX_UNLOCKS_PER_WINDOW = 3      # authenticated unlock attempts (each one types the password)
+MAX_OUTSTANDING_NONCES = 64
+NONCE_TTL_SEC = 10.0            # covers Tailscale + Garmin Connect HTTPS RTT
+SOCKET_TIMEOUT_SEC = 10.0
+MAX_CONNECTIONS = 16
+
+
 class State:
+    """Thread-safe nonce store and rate limits. Only requests whose MAC verified count towards the
+    unlock limit, so unauthenticated callers cannot lock the owner out."""
+
     def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.unlock_busy = threading.Lock()
         self.nonces: Dict[str, float] = {}
         self.attempts: list = []
+        self.bad_macs: list = []
 
     def issue_nonce(self) -> str:
         now = time.time()
-        self.nonces = {k: v for k, v in self.nonces.items() if v > now}
-        n = secrets.token_hex(16)
-        self.nonces[n] = now + 10.0  # 10s window (covers Tailscale + Garmin Connect HTTPS RTT)
-        return n
+        with self.lock:
+            self.nonces = {k: v for k, v in self.nonces.items() if v > now}
+            while len(self.nonces) >= MAX_OUTSTANDING_NONCES:
+                self.nonces.pop(min(self.nonces, key=self.nonces.get))
+            n = secrets.token_hex(16)
+            self.nonces[n] = now + NONCE_TTL_SEC
+            return n
 
     def consume_nonce(self, n: str) -> bool:
         now = time.time()
-        exp = self.nonces.pop(n, 0.0)
+        with self.lock:
+            exp = self.nonces.pop(n, 0.0)
         return exp > now
 
     def check_rate_limit(self) -> bool:
+        """Counts one authenticated unlock attempt; False once the window's budget is spent."""
         now = time.time()
-        self.attempts = [t for t in self.attempts if now - t < 300.0]
-        if len(self.attempts) >= 3:
-            return False
-        self.attempts.append(now)
-        return True
+        with self.lock:
+            self.attempts = [t for t in self.attempts if now - t < RATE_WINDOW_SEC]
+            if len(self.attempts) >= MAX_UNLOCKS_PER_WINDOW:
+                return False
+            self.attempts.append(now)
+            return True
+
+    def record_bad_mac(self) -> int:
+        """Logs a failed MAC (it never blocks a correct one: HMAC-SHA256 cannot be brute-forced)."""
+        now = time.time()
+        with self.lock:
+            self.bad_macs = [t for t in self.bad_macs if now - t < RATE_WINDOW_SEC]
+            self.bad_macs.append(now)
+            return len(self.bad_macs)
 
 
 STATE = State()
 
 
+def mac_ok(k_auth: bytes, label: bytes, parts: bytes, mac_hex: str) -> bool:
+    expected = hmac.new(k_auth, label + parts, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode("ascii"), mac_hex.encode("ascii", "replace"))
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = SOCKET_TIMEOUT_SEC  # per-socket read/write timeout: a stalled client cannot hold a thread
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write("[MacSovereignUnlock] %s %s\n" % (self.address_string(), fmt % args))
+
     def _send(self, code: int, obj: dict) -> None:
         raw = json.dumps(obj).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return {}
         if length <= 0 or length > 8192:
             return {}
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        try:
+            doc = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+        return doc if isinstance(doc, dict) else {}
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self._send(200, {"ok": True, "state": check_locked()})
+            # Liveness only: lock, clamshell and display state need an authenticated POST /status.
+            self._send(200, {"ok": True})
             return
         self._send(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
         if self.path == "/challenge":
-            self._send(200, {"nonce": STATE.issue_nonce(), "ttl_sec": 10})
+            self._send(200, {"nonce": STATE.issue_nonce(), "ttl_sec": int(NONCE_TTL_SEC)})
+            return
+        if self.path not in ("/lock", "/unlock", "/status"):
+            self._send(404, {"error": "not_found"})
             return
 
         if not VAULT_FILE.exists():
@@ -234,66 +292,171 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not STATE.consume_nonce(nonce_hex):
             self._send(401, {"error": "invalid_or_expired_nonce"})
             return
+        nonce_b = bytes.fromhex(nonce_hex)  # issued by us, so valid hex
 
-        if self.path == "/lock":
-            expected = hmac.new(k_auth, b"LOCK" + bytes.fromhex(nonce_hex), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(expected, mac_hex):
+        if self.path in ("/lock", "/status"):
+            label = b"LOCK" if self.path == "/lock" else b"STATUS"
+            if not mac_ok(k_auth, label, nonce_b, mac_hex):
+                STATE.record_bad_mac()
                 self._send(403, {"error": "bad_mac"})
+                return
+            if self.path == "/status":
+                self._send(200, {"ok": True, "state": check_locked()})
                 return
             trigger_lock()
             self._send(200, {"locked": True})
             return
 
-        if self.path == "/unlock":
-            if not STATE.check_rate_limit():
-                self._send(429, {"error": "rate_limited_3_per_5min"})
-                return
-            masked_hex = str(body.get("masked_share", ""))
-            try:
-                nonce_b = bytes.fromhex(nonce_hex)
-                masked_b = bytes.fromhex(masked_hex)
-            except Exception:
-                self._send(400, {"error": "bad_hex"})
-                return
-            if len(masked_b) != 32:
-                self._send(400, {"error": "bad_share_len"})
-                return
-            expected = hmac.new(k_auth, b"UNLOCK" + nonce_b + masked_b, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(expected, mac_hex):
-                self._send(403, {"error": "bad_mac"})
-                return
+        # /unlock: verify the MAC first; only authenticated attempts count towards the rate limit.
+        masked_hex = str(body.get("masked_share", ""))
+        try:
+            masked_b = bytes.fromhex(masked_hex)
+        except ValueError:
+            self._send(400, {"error": "bad_hex"})
+            return
+        if len(masked_b) != 32:
+            self._send(400, {"error": "bad_share_len"})
+            return
+        if not mac_ok(k_auth, b"UNLOCK", nonce_b + masked_b, mac_hex):
+            n = STATE.record_bad_mac()
+            self.log_message("rejected /unlock with a bad MAC (%d in the last %ds)", n, int(RATE_WINDOW_SEC))
+            self._send(403, {"error": "bad_mac"})
+            return
+        if not STATE.check_rate_limit():
+            self._send(429, {"error": "rate_limited_3_per_5min"})
+            return
+        if not STATE.unlock_busy.acquire(blocking=False):
+            self._send(409, {"error": "unlock_in_progress"})
+            return
+        try:
+            self._unlock(vault, k_auth, nonce_b, masked_b)
+        finally:
+            STATE.unlock_busy.release()
 
-            st = check_locked()
-            if not st.get("locked"):
-                self._send(409, {"error": "already_unlocked", "state": st})
-                return
-            if st.get("clamshell_closed") and int(st.get("active_displays", 0)) == 0:
-                self._send(409, {"error": "clamshell_closed_no_display"})
-                return
-
-            mask = hashlib.sha256(k_auth + nonce_b).digest()
-            k_device = bytes(a ^ b for a, b in zip(masked_b, mask))
-            k_mac = bytes.fromhex(vault["k_mac_hex"])
-            salt = bytes.fromhex(vault["salt_hex"])
-            k_vault = hkdf_sha256(k_mac + k_device, salt, b"mac-sovereign-unlock-v1", 32)
-            try:
-                pw = aes_gcm_open(k_vault.hex(), vault["nonce_hex"], vault["ciphertext_hex"], vault["tag_hex"])
-            except Exception as e:
-                self._send(403, {"error": f"vault_decrypt_failed: {e}"})
-                return
-
-            proc = subprocess.run([str(VHID_INJECTOR)], input=pw + "\n", text=True, capture_output=True, timeout=15)
-            pw = "0" * len(pw)
-            if proc.returncode != 0:
-                self._send(500, {"error": "vhid_inject_failed", "rc": proc.returncode, "stderr": proc.stderr.strip()})
-                return
-            self._send(200, {"unlocked": True, "detail": proc.stdout.strip()})
+    def _unlock(self, vault: dict, k_auth: bytes, nonce_b: bytes, masked_b: bytes) -> None:
+        st = check_locked()
+        if not st.get("locked"):
+            self._send(409, {"error": "already_unlocked"})
+            return
+        if st.get("clamshell_closed") and int(st.get("active_displays", 0)) == 0:
+            self._send(409, {"error": "clamshell_closed_no_display"})
             return
 
-        self._send(404, {"error": "not_found"})
+        mask = hashlib.sha256(k_auth + nonce_b).digest()
+        k_device = bytes(a ^ b for a, b in zip(masked_b, mask))
+        k_mac = bytes.fromhex(vault["k_mac_hex"])
+        salt = bytes.fromhex(vault["salt_hex"])
+        k_vault = hkdf_sha256(k_mac + k_device, salt, b"mac-sovereign-unlock-v1", 32)
+        try:
+            pw = aes_gcm_open(k_vault.hex(), vault["nonce_hex"], vault["ciphertext_hex"], vault["tag_hex"])
+        except Exception:
+            self._send(403, {"error": "vault_decrypt_failed"})
+            return
+
+        rc, out, err = run_injector(pw)
+        pw = "0" * len(pw)
+        if rc != 0:
+            self._send(500, {"error": "vhid_inject_failed", "rc": rc, "stderr": err})
+            return
+        self._send(200, {"unlocked": True, "detail": out})
+
+
+class UnlockServer(http.server.ThreadingHTTPServer):
+    """One thread per connection, capped at MAX_CONNECTIONS; extra connections are closed at once."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+def protocol_self_test() -> None:
+    """Exercises the HTTP protocol with stubbed helpers; runs on any OS (no root, no macOS needed)."""
+    import tempfile
+    import urllib.error
+    import urllib.request
+    import socket
+
+    global VAULT_FILE, STATE, check_locked, aes_gcm_open, run_injector
+    saved = (VAULT_FILE, STATE, check_locked, aes_gcm_open, run_injector)
+    injected = []
+    with tempfile.TemporaryDirectory() as tmp:
+        k_auth = secrets.token_bytes(32)
+        k_dev = secrets.token_bytes(32)
+        VAULT_FILE = Path(tmp) / "vault.json"
+        VAULT_FILE.write_text(json.dumps({"k_auth_hex": k_auth.hex(), "k_mac_hex": "00" * 32, "salt_hex": "00" * 16,
+                                          "nonce_hex": "", "ciphertext_hex": "", "tag_hex": ""}))
+        STATE = State()
+        check_locked = lambda: {"locked": True, "clamshell_closed": False, "active_displays": 1}  # noqa: E731
+        aes_gcm_open = lambda *a: "pw"  # noqa: E731
+        run_injector = lambda pw: (injected.append(pw), (0, "OK", ""))[1]  # noqa: E731
+        srv = UnlockServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def call(method: str, path: str, body=None) -> Tuple[int, dict]:
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(base + path, data=data, method=method,
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        def unlock(valid: bool) -> int:
+            nonce = call("POST", "/challenge", {})[1]["nonce"]
+            nb = bytes.fromhex(nonce)
+            masked = bytes(a ^ b for a, b in zip(k_dev, hashlib.sha256(k_auth + nb).digest()))
+            key = k_auth if valid else secrets.token_bytes(32)
+            mac = hmac.new(key, b"UNLOCK" + nb + masked, hashlib.sha256).hexdigest()
+            return call("POST", "/unlock", {"nonce": nonce, "masked_share": masked.hex(), "mac": mac})[0]
+
+        try:
+            # A client that connects and sends nothing must not block other requests.
+            stall = socket.create_connection(srv.server_address)
+            code, health = call("GET", "/health")
+            assert code == 200 and health == {"ok": True}, ("health must not reveal state", code, health)
+            nonce = call("POST", "/challenge", {})[1]["nonce"]
+            mac = hmac.new(k_auth, b"STATUS" + bytes.fromhex(nonce), hashlib.sha256).hexdigest()
+            code, st = call("POST", "/status", {"nonce": nonce, "mac": mac})
+            assert code == 200 and st["state"]["locked"] is True, (code, st)
+            assert call("POST", "/status", {"nonce": nonce, "mac": mac})[0] == 401, "nonce must be single-use"
+            for _ in range(5):
+                assert unlock(False) == 403, "bad MAC must be rejected"
+            assert not injected, "bad MAC must never reach the injector"
+            for i in range(MAX_UNLOCKS_PER_WINDOW):
+                assert unlock(True) == 200, f"bad MACs must not use up the unlock budget (attempt {i + 1})"
+            assert unlock(True) == 429, "authenticated unlocks are still rate-limited"
+            assert call("POST", "/unlock", {"nonce": "zz", "mac": ""})[0] == 401
+            stall.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            VAULT_FILE, STATE, check_locked, aes_gcm_open, run_injector = saved
+    print("PROTOCOL_SELF_TEST_PASSED: MAC before rate limit, trimmed /health, authenticated /status, "
+          "single-use nonces, threaded server survives a stalled client")
 
 
 def self_test() -> None:
+    protocol_self_test()
     tmp_pw = "Test_Sovereign#2026!"
     orig_dir = VAULT_DIR
     test_dir = Path("/tmp/sovereign_unlock_selftest")
@@ -332,9 +495,13 @@ def main() -> None:
     ap.add_argument("--provision", action="store_true", help="Interactively provision 2-of-2 split-key vault")
     ap.add_argument("--serve", action="store_true", help="Run loopback HTTP server (127.0.0.1:18443 behind tailscale serve)")
     ap.add_argument("--port", type=int, default=18443)
-    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--self-test", action="store_true", help="Protocol test plus helper round-trip (macOS)")
+    ap.add_argument("--self-test-protocol", action="store_true", help="HTTP protocol test with stubbed helpers (any OS)")
     args = ap.parse_args()
 
+    if args.self_test_protocol:
+        protocol_self_test()
+        return
     if args.self_test:
         self_test()
         return
@@ -364,7 +531,7 @@ def main() -> None:
                     print("  - " + why, file=sys.stderr)
                 print("  Re-run install_daemon.sh to install into /Library/Application Support/SovereignUnlock.", file=sys.stderr)
                 sys.exit(78)
-        with socketserver.TCPServer(("127.0.0.1", args.port), Handler) as httpd:
+        with UnlockServer(("127.0.0.1", args.port), Handler) as httpd:
             print(f"[MacSovereignUnlock] Listening on 127.0.0.1:{args.port} (expose privately via `tailscale serve --https=8443 18443`)")
             httpd.serve_forever()
         return
