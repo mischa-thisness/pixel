@@ -27,7 +27,7 @@ sha256_of() {
 # Prints the pinned SHA-256 for a file name from SHA256SUMS (lower-case), or nothing.
 pinned_sha256() {
   [[ -f SHA256SUMS ]] || return 0
-  awk -v f="$1" '{ name = $2; sub(/^\*/, "", name); if (name == f && $1 ~ /^[0-9A-Fa-f]{64}$/) { print tolower($1); exit } }' SHA256SUMS
+  awk -v f="$1" '{ name = $2; sub(/^\*/, "", name); if (name == f && length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/) { print tolower($1); exit } }' SHA256SUMS
 }
 
 for apk in \
