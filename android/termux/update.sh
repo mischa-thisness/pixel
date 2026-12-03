@@ -205,8 +205,18 @@ release_tag_problem() {
     return 0
   fi
   obj="$(git cat-file tag "refs/tags/${RELEASE_TAG}" 2>/dev/null || true)"
-  if [[ "$obj" != *"-----BEGIN SSH SIGNATURE-----"* ]]; then
+  # git verifies the first signature block it finds (PGP, X.509 or SSH), so require that block to be the
+  # SSH one: otherwise a GPG-signed tag would be checked against the gpg keyring, not allowed_signers.
+  if [[ "$(printf '%s
+' "$obj" | awk '/^-----BEGIN /{print; exit}')" != "-----BEGIN SSH SIGNATURE-----" ]]; then
     echo "tag ${RELEASE_TAG} is not an SSH-signed annotated tag"
+    return 0
+  fi
+  # The signed object must carry this tag name, so a tag signed for something else (or an older
+  # release) cannot be re-published under a newer vX.Y.Z name.
+  if [[ "$(printf '%s
+' "$obj" | awk '/^tag /{print substr($0, 5); exit} /^$/{exit}')" != "$RELEASE_TAG" ]]; then
+    echo "tag ${RELEASE_TAG} was signed under a different tag name"
     return 0
   fi
   if ! git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" verify-tag "refs/tags/${RELEASE_TAG}" >>"$LOG_FILE" 2>&1; then

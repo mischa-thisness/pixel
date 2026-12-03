@@ -163,8 +163,20 @@ try {
             }
             $obj = ''
             try { $obj = (& git cat-file tag "refs/tags/$releaseTag" 2>$null | Out-String) } catch {}
-            if (-not $obj.Contains('-----BEGIN SSH SIGNATURE-----')) {
+            $objLines = @($obj -split "`r?`n")
+            # git verifies the first signature block it finds (PGP, X.509 or SSH), so require that block to be
+            # the SSH one: otherwise a GPG-signed tag would be checked against the gpg keyring, not allowed_signers.
+            $firstSig = $objLines | Where-Object { $_.StartsWith('-----BEGIN ') } | Select-Object -First 1
+            if ($firstSig -ne '-----BEGIN SSH SIGNATURE-----') {
                 return "tag $releaseTag is not an SSH-signed annotated tag"
+            }
+            # The signed object must carry this tag name, so a tag signed for something else (or an older
+            # release) cannot be re-published under a newer vX.Y.Z name.
+            $headerEnd = [Array]::IndexOf($objLines, '')
+            $header = if ($headerEnd -ge 0) { $objLines[0..$headerEnd] } else { $objLines }
+            $tagLine = $header | Where-Object { $_.StartsWith('tag ') } | Select-Object -First 1
+            if ($tagLine -ne "tag $releaseTag") {
+                return "tag $releaseTag was signed under a different tag name"
             }
             $signersArg = 'gpg.ssh.allowedSignersFile=' + ($allowedSigners -replace '\\', '/')
             if ((Invoke-GitLogged @('-c', $signersArg, 'verify-tag', "refs/tags/$releaseTag")) -ne 0) {
