@@ -4295,7 +4295,7 @@ def run_self_test() -> int:
             tk_live = tasker_auth_headers("example-tasker-token", "hmac", "GET", "/clipboard/get", b"")
             assert len(tk_live["X-Pixel-Nonce"]) == 32 and abs(int(tk_live["X-Pixel-Timestamp"]) - time.time()) < 5
 
-            st_diag =call_tool("pixel_status", {"refresh": False, "diagnostics": True})
+            st_diag = call_tool("pixel_status", {"refresh": False, "diagnostics": True})
             for key in ("adb_found", "adb_version", "scrcpy_found", "scrcpy_version", "min_scrcpy_version", "device_problem", "hint"):
                 assert key in st_diag["preflight"], key
             assert {c["id"] for c in st_diag["diagnostics"]["checks"]} >= {"config", "adb", "scrcpy", "device", "agent_api", "beam"}
