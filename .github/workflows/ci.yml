@@ -99,6 +99,9 @@ jobs:
       - name: Termux mesh CLI tests (offline, temporary HOME)
         run: python3 tests/termux/test_mesh.py
 
+      - name: Termux updater tests (local origin repo, temporary HOME and PREFIX)
+        run: python3 tests/termux/test_update.py
+
       - name: Assert 1:1 macOS <-> Windows CLI & JSON schema parity
         run: |
           python3 - <<'PY'

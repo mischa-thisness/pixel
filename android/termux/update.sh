@@ -63,7 +63,8 @@ if os.path.exists(path):
         prev = json.load(open(path, encoding="utf-8"))
     except Exception:
         prev = {}
-deployed_sha = cur_sha if status in ("updated", "up_to_date") else prev.get("deployed_sha", cur_sha)
+# Only a finished install (or a commit with no android/termux changes since the last one) counts as deployed.
+deployed_sha = cur_sha if status in ("updated", "up_to_date") else prev.get("deployed_sha", "")
 data = {
     "status": status,
     "current_sha": cur_sha,
@@ -185,10 +186,11 @@ cd "$REPO_DIR"
 LOCAL_SHA="$(git rev-parse HEAD)"
 # Set when the last sync of this commit failed its syntax check: retry instead of reporting up to date.
 LAST_FAILED_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("last_failed_sha", ""))' "$STATE_FILE" 2>/dev/null || true)"
-# Commit whose scripts were last installed: a HEAD that reached the release commit some other way
-# (a manual pull) is installed too instead of being reported as up to date.
+# Commit whose scripts were last installed, written only after the install loop finished: a HEAD that
+# reached the release commit some other way (a manual pull, or a sync that was killed or failed after
+# `git merge` advanced HEAD) is installed on the next run instead of being reported as up to date.
+# Empty without a state file: nothing is known to be installed, so everything is synced.
 DEPLOYED_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("deployed_sha", ""))' "$STATE_FILE" 2>/dev/null || true)"
-[[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
 
 # Why the allowed-signers file cannot be trusted, or nothing: it must be a regular file outside the
 # checkout (a pushed commit could otherwise replace it) that only its owner can write.
@@ -358,6 +360,8 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     echo "BRANCH_SKIPPED ${LOCAL_SHA:0:7} (${BLOCKER})"
   elif [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
     echo "UPDATE_AVAILABLE ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7}"
+  elif [[ "$DEPLOYED_SHA" != "$LOCAL_SHA" ]]; then
+    echo "UPDATE_AVAILABLE ${LOCAL_SHA:0:7} (android/termux scripts not installed for this commit yet)"
   else
     echo "UP_TO_DATE ${LOCAL_SHA:0:7}"
   fi
