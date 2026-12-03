@@ -76,8 +76,18 @@ jobs:
         run: python3 mcp/pixel_mcp.py --self-test
 
       # The release workflow refuses a tag whose version differs from any component's; catch it before tagging.
-      - name: Release helpers self-test (component versions agree, SHA256SUMS format)
+      - name: Release helpers self-test (component versions agree, SHA256SUMS, cask + winget manifests)
         run: python3 packaging/release.py --self-test
+
+      - name: Package pixel-mcp (pyproject.toml) and self-test the installed command
+        run: |
+          set -euo pipefail
+          python3 -m pip wheel --no-deps -q -w "$RUNNER_TEMP/wheel" .
+          python3 -m venv "$RUNNER_TEMP/pixel-mcp-venv"
+          "$RUNNER_TEMP/pixel-mcp-venv/bin/pip" install -q --no-deps "$RUNNER_TEMP"/wheel/pixel_mcp-*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/pixel-mcp-venv/bin/pixel-mcp" --self-test
+          "$RUNNER_TEMP/pixel-mcp-venv/bin/pixel-mcp" --print-config stdio | grep -q '"pixel_mcp"'
 
       # The same JSON-RPC script runs against `Pixel mcp` (macos-build) and `PixelWin.exe --mcp` (windows-build).
       - name: MCP contract test (Python stdio server vs tests/contract/golden.json)

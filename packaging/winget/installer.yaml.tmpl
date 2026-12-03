@@ -1,0 +1,14 @@
+# Rendered by packaging/release.py; submit with the other two files to microsoft/winget-pkgs.
+# PixelWin is a self-contained single-file exe: winget installs it as a portable app with the `pixelwin` alias.
+PackageIdentifier: ${winget_id}
+PackageVersion: ${version}
+MinimumOSVersion: 10.0.22000.0
+InstallerType: portable
+Commands:
+  - pixelwin
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/${repo}/releases/download/v${version}/PixelWin-${version}-win-x64.exe
+    InstallerSha256: ${win_sha256}
+ManifestType: installer
+ManifestVersion: 1.6.0

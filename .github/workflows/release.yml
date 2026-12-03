@@ -1,8 +1,9 @@
 name: Release
 
 # Builds the downloadable assets for a vMAJOR.MINOR.PATCH tag: a universal Pixel.app (zip) and a
-# self-contained single-file PixelWin.exe, plus SHA256SUMS and a build-provenance attestation, and
-# attaches them to a GitHub release. The release is a draft unless the repository variable
+# self-contained single-file PixelWin.exe, the pixel-mcp Python wheel, a Homebrew cask and winget
+# manifests for those assets, plus SHA256SUMS and a build-provenance attestation, and attaches them to a
+# GitHub release. The release is a draft unless the repository variable
 # PIXEL_RELEASE_PUBLISH is "1". Developer ID signing + notarization (macOS) and Authenticode signing
 # (Windows) run only when their secrets exist; without them the assets are ad-hoc signed / unsigned and
 # the release notes say so. Set the variable PIXEL_RELEASE_REQUIRE_SIGNING to "1" to fail instead.
@@ -247,9 +248,39 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  python:
+    name: pixel-mcp wheel (stdlib-only MCP server)
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Build the wheel and self-test the installed pixel-mcp command
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m pip wheel --no-deps -q -w out .
+          wheel="out/pixel_mcp-${VERSION}-py3-none-any.whl"
+          test -f "$wheel"
+          python3 -m venv "$RUNNER_TEMP/pixel-mcp-venv"
+          "$RUNNER_TEMP/pixel-mcp-venv/bin/pip" install -q --no-deps "$wheel"
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/pixel-mcp-venv/bin/pixel-mcp" --self-test)
+          ls -l out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-python
+          path: out/
+          if-no-files-found: error
+
   release:
-    name: Checksums, provenance attestation, GitHub release
-    needs: [meta, macos, windows]
+    name: Package manifests, checksums, provenance attestation, GitHub release
+    needs: [meta, macos, windows, python]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -274,6 +305,12 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Rendered with the final asset hashes; submit them to your Homebrew tap and to winget-pkgs by hand.
+      - name: Render the Homebrew cask and winget manifests
+        env:
+          WINGET_ID: ${{ vars.PIXEL_WINGET_ID }}
+        run: python3 packaging/release.py manifests --version "$VERSION" --repo "$GITHUB_REPOSITORY" --dist dist --winget-id "$WINGET_ID"
+
       - name: Write SHA256SUMS
         run: python3 packaging/release.py sha256sums dist
 
@@ -295,6 +332,9 @@ jobs:
             echo "|---|---|---|"
             echo "| \`Pixel-${VERSION}-macos-universal.zip\` (macOS 14+, Apple silicon and Intel) | Developer ID: $(yesno "$MAC_SIGNED") (hardened runtime) | $(yesno "$MAC_NOTARIZED") |"
             echo "| \`PixelWin-${VERSION}-win-x64.exe\` (Windows 11 x64, no .NET runtime needed) | Authenticode: $(yesno "$WIN_SIGNED") | n/a |"
+            echo "| \`pixel_mcp-${VERSION}-py3-none-any.whl\` (\`pipx install <url>\`, then \`pixel-mcp\`) | n/a | n/a |"
+            echo
+            echo "\`pixel.rb\` (Homebrew cask) and the \`*.PixelWin*.yaml\` winget manifests point at these assets and their hashes."
             echo
             echo "Verify a download before running it:"
             echo

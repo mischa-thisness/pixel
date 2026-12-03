@@ -158,7 +158,8 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth, and self-test 
 pixel/
 ├── .github/workflows/ci.yml      # .NET 8 WPF build, cross-OS parity, MCP self-test & PII hygiene CI
 ├── .github/workflows/release.yml # Tag-triggered release: universal Pixel.app, PixelWin.exe, SHA256SUMS, provenance
-├── packaging/release.py          # Release helpers (tag/version check, SHA256SUMS)
+├── packaging/                    # release.py (version check, SHA256SUMS, manifests), Homebrew cask & winget templates
+├── pyproject.toml                # Packages mcp/pixel_mcp.py as the `pixel-mcp` command (pipx / uvx)
 ├── mcp/
 │   ├── pixel_mcp.py              # Universal zero-dependency Python 3.9+ stdio & HTTP MCP server
 │   └── README.md                 # MCP client configs, 12 tools, REST/SSE API & guardrails
@@ -209,7 +210,7 @@ pixel/
 | Platform | Required | Optional |
 |---|---|---|
 | **macOS** | macOS 14+ (Apple silicon or Intel), Xcode Command Line Tools (`swiftc`) to build from source, `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `Hammerspoon`, `Beam.app`, `WarpKM`, `DeskPresence`, Raycast |
-| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build), `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `BeamWin`, `WarpKMWin`, `DeskPresence`, Raycast |
+| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build; the release `PixelWin.exe` needs neither), `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `BeamWin`, `WarpKMWin`, `DeskPresence`, Raycast |
 | **Linux / Headless** | Python 3.9+ (stdlib only), `adb` (platform-tools 31+) | `scrcpy` 5.0+, KDE Connect / GSConnect |
 | **Android** | Android 11+ with USB or Wireless Debugging enabled | Termux (`F-Droid`), Termux:Widget, Termux:Boot, Tasker, Tailscale |
 
@@ -235,6 +236,15 @@ The doctor runs read-only checks and prints `PASS` / `WARN` / `FAIL` with a fix 
 When no phone is usable, the apps, `reconnect` and `pixel_adb_connection(action="reconnect")` now say why instead of "Pixel not found": `adb_not_found` (install command), `device_unauthorized` (unlock the phone and accept the *Allow USB debugging?* prompt), `device_no_permissions` (Linux udev rules / `plugdev`), `device_offline`, `device_wrong_mode` (recovery/bootloader), `adb_failed`, or `no_device_found` (enable *Developer options > USB debugging*, or set `lan_ip` / `tailscale_ip`). `status --json` reports `adb_version`, `scrcpy_version` and `device_problem`.
 
 ### 2. Build & Run
+
+**Prebuilt downloads:** tagged releases on the [Releases page](https://github.com/mischa-thisness/pixel/releases) carry `Pixel.app` (universal zip), a self-contained `PixelWin.exe` (no .NET runtime needed), the `pixel-mcp` wheel, `SHA256SUMS` and provenance attestations; see [Release builds and verifying downloads](#release-builds-and-verifying-downloads). Releases also attach a Homebrew cask (`pixel.rb`) and winget manifests to submit to a tap or `winget-pkgs`. Builds from a download do not auto-update; use the source install below for that.
+
+**Python MCP server without a checkout** (stdlib only, Python 3.9+):
+```bash
+pipx install git+https://github.com/mischa-thisness/pixel     # then: pixel-mcp --doctor, pixel-mcp --print-config stdio
+uvx --from git+https://github.com/mischa-thisness/pixel pixel-mcp --self-test
+```
+`pixel-mcp --print-config stdio` then points the client at the installed package instead of a checkout path.
 
 #### macOS
 ```bash
@@ -317,6 +327,8 @@ Pushing a `vMAJOR.MINOR.PATCH` tag runs [`.github/workflows/release.yml`](.githu
 
 - `Pixel-<version>-macos-universal.zip`: `Pixel.app` for Apple silicon and Intel (`build.sh --stage-only --universal`), hardened runtime, signed with your Developer ID and notarized + stapled when the secrets below exist, otherwise ad-hoc signed.
 - `PixelWin-<version>-win-x64.exe`: self-contained single file (`build.ps1 -StageOnly -SelfContained`, no .NET runtime needed), Authenticode-signed when the secrets below exist.
+- `pixel_mcp-<version>-py3-none-any.whl`: the Python MCP server as the `pixel-mcp` command (`pipx install <wheel URL>`).
+- `pixel.rb` (Homebrew cask) and `<id>.yaml`, `<id>.locale.en-US.yaml`, `<id>.installer.yaml` (winget, id `<owner>.PixelWin` or the variable `PIXEL_WINGET_ID`), rendered with the assets' hashes. Publishing them is manual: copy `pixel.rb` to `Casks/` in your tap, and open a pull request with the three winget files on `microsoft/winget-pkgs` (official Homebrew casks and smooth SmartScreen/Gatekeeper behaviour need the signed, notarized builds).
 - `SHA256SUMS` and a [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for every asset.
 
 The assets go to a **draft** GitHub release that you review and publish; set the repository variable `PIXEL_RELEASE_PUBLISH=1` to publish directly. The release notes state which assets are signed and notarized. To verify a download: compare `shasum -a 256 <file>` (Windows: `Get-FileHash <file> -Algorithm SHA256`) with `SHA256SUMS`, and run `gh attestation verify <file> --repo mischa-thisness/pixel`, which proves the file was built by this repository's release workflow from the tagged commit.

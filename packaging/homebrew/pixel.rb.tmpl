@@ -1,0 +1,26 @@
+# Homebrew cask for Pixel.app, rendered by packaging/release.py for each release (asset pixel.rb).
+# Copy it to Casks/pixel.rb in your tap repository (for example <owner>/homebrew-tap), then:
+#   brew install --cask <owner>/tap/pixel
+cask "pixel" do
+  version "${version}"
+  sha256 "${mac_sha256}"
+
+  url "https://github.com/${repo}/releases/download/v#{version}/Pixel-#{version}-macos-universal.zip"
+  name "Pixel"
+  desc "Menu bar companion to mirror and control an Android phone over adb and scrcpy"
+  homepage "https://github.com/${repo}"
+
+  depends_on macos: ">= :sonoma"
+  depends_on cask: "android-platform-tools"
+  depends_on formula: "scrcpy"
+
+  app "Pixel.app"
+  binary "#{appdir}/Pixel.app/Contents/MacOS/Pixel", target: "pixel"
+
+  zap trash: "~/Library/Application Support/PixelApp"
+
+  caveats <<~EOS
+    Run `pixel doctor` to check adb, scrcpy and the phone connection.
+    Settings live in ~/.config/pixel/config.json (not removed by `brew uninstall --zap`).
+  EOS
+end

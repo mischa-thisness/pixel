@@ -18,6 +18,7 @@ Usage:
   python3 mcp/pixel_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]
   python3 mcp/pixel_mcp.py --self-test                    # Isolated self-test (zero user mutation)
   python3 mcp/pixel_mcp.py --doctor [--json]              # Check adb/scrcpy, phone, config & app port
+  pixel-mcp [same options]                                # Installed package (pyproject.toml: pipx / uvx)
 """
 from __future__ import annotations
 
@@ -4209,7 +4210,12 @@ def print_client_config(client: str) -> None:
     c = client.lower()
     if c in ("claude", "stdio"):
         # The stdio proxy reads the token itself; nothing secret goes into the client config.
-        out: Dict[str, Any] = {"mcpServers": {"pixel": {"command": "python3", "args": [script_path]}}}
+        if Path(script_path).parent.name in ("site-packages", "dist-packages"):
+            # Installed as the pixel-mcp package (pipx, uvx, pip): run it with the interpreter it lives in.
+            server: Dict[str, Any] = {"command": sys.executable, "args": ["-m", "pixel_mcp"]}
+        else:
+            server = {"command": "python3", "args": [script_path]}
+        out: Dict[str, Any] = {"mcpServers": {"pixel": server}}
     else:
         # HTTP clients must send the bearer token. The printed config contains it: keep it private.
         tok = configured_token(create=True)

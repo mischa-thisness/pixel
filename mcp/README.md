@@ -3,7 +3,7 @@
 `pixel` ships as a **first-class, AI-agent-native Android & Pixel companion platform** with zero cloud dependencies. Whenever `Pixel.app` (macOS), `PixelWin.exe` (Windows), or `python3 mcp/pixel_mcp.py --http` is running, it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18434/mcp` (zero runtime dependencies)
-- **Universal Stdio MCP:** `python3 mcp/pixel_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, proxies live `:18434/mcp` and falls back to standalone ADB/scrcpy/Beam/config execution when the desktop app is closed)
+- **Universal Stdio MCP:** `python3 mcp/pixel_mcp.py`, or `pixel-mcp` after `pipx install git+https://github.com/mischa-thisness/pixel` (macOS / Windows / Linux, pure Python 3.9+ stdlib, proxies live `:18434/mcp` and falls back to standalone ADB/scrcpy/Beam/config execution when the desktop app is closed)
 - **Native Zero-Python Stdio MCP:** `PixelWin.exe --mcp` (Windows) and `/Applications/Pixel.app/Contents/MacOS/Pixel mcp` (macOS)
 - **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18434/openapi.json` & `/api/v1/*`
 - **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18434/api/v1/events`

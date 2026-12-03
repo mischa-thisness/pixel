@@ -1,0 +1,36 @@
+# Packages the stdlib-only Python MCP server (mcp/pixel_mcp.py) as the `pixel-mcp` command, so it runs
+# without a checkout: `pipx install git+https://github.com/mischa-thisness/pixel` or
+# `uvx --from git+https://github.com/mischa-thisness/pixel pixel-mcp`. The version is SERVER_VERSION.
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixel-mcp"
+dynamic = ["version"]
+description = "Zero-dependency MCP, REST and SSE server to mirror and control an Android phone over adb and scrcpy"
+readme = "mcp/README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "android", "adb", "scrcpy", "pixel"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/mischa-thisness/pixel"
+Source = "https://github.com/mischa-thisness/pixel"
+
+[project.scripts]
+pixel-mcp = "pixel_mcp:main"
+
+[tool.setuptools]
+package-dir = { "" = "mcp" }
+py-modules = ["pixel_mcp"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pixel_mcp.SERVER_VERSION" }
