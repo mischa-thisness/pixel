@@ -602,6 +602,9 @@ DEVICE_CONFIG_HINT = (
 )
 
 _SESSION_LOCK = threading.Lock()
+# Held for a whole mirror start / stop / toggle, so two concurrent starts (stdio plus HTTP threads) cannot each
+# spawn a scrcpy and leave the first one running untracked. Re-entrant: a start stops the previous mirror first.
+_MIRROR_OP_LOCK = threading.RLock()
 _SCRCPY_PROC: Optional[subprocess.Popen] = None
 _ACTIVE_MIRROR_MODE: Optional[str] = None
 _ACTIVE_MIRROR_AUDIO = False
@@ -2599,6 +2602,11 @@ def _stop_recorded_scrcpy() -> bool:
 
 
 def _stop_standalone_scrcpy(include_recorded: bool = True) -> Tuple[bool, str]:
+    with _MIRROR_OP_LOCK:
+        return _stop_standalone_scrcpy_locked(include_recorded)
+
+
+def _stop_standalone_scrcpy_locked(include_recorded: bool = True) -> Tuple[bool, str]:
     global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
     stopped = False
     with _SESSION_LOCK:
@@ -2624,9 +2632,10 @@ def _stop_standalone_scrcpy(include_recorded: bool = True) -> Tuple[bool, str]:
 
 
 def _stop_scrcpy_at_exit() -> None:
-    """atexit: the scrcpy child must not outlive the server that started it."""
+    """atexit: the scrcpy child must not outlive the server that started it. Does not wait for _MIRROR_OP_LOCK,
+    which a daemon thread may hold mid-start while the interpreter exits."""
     try:
-        _stop_standalone_scrcpy(include_recorded=False)
+        _stop_standalone_scrcpy_locked(include_recorded=False)
     except Exception:
         pass
 
@@ -2651,8 +2660,13 @@ def install_termination_handlers() -> None:
 
 
 def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    with _MIRROR_OP_LOCK:
+        return _start_standalone_scrcpy_locked(session, args)
+
+
+def _start_standalone_scrcpy_locked(session: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
-    _stop_standalone_scrcpy(include_recorded=False)
+    _stop_standalone_scrcpy_locked(include_recorded=False)
     # A missing or too-old scrcpy fails every mode with only an early exit, so check it first.
     tv = tool_versions()
     blocker = scrcpy_launch_blocker(bool(tv["scrcpy"]["path"]), tv["scrcpy"]["version"])
@@ -3113,11 +3127,12 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             stopped, msg = _stop_standalone_scrcpy()
             return True, {"ok": True, "stopped": stopped, "message": msg}
         if action == "toggle":
-            cur = get_active_mirror_state()["active_mirror"]
-            if cur == session:
-                stopped, msg = _stop_standalone_scrcpy()
-                return True, {"ok": True, "stopped": stopped, "message": msg}
-            return _start_standalone_scrcpy(session, args)
+            with _MIRROR_OP_LOCK:
+                cur = get_active_mirror_state()["active_mirror"]
+                if cur == session:
+                    stopped, msg = _stop_standalone_scrcpy()
+                    return True, {"ok": True, "stopped": stopped, "message": msg}
+                return _start_standalone_scrcpy(session, args)
         return _start_standalone_scrcpy(session, args)
 
     if name == "pixel_adb_connection":
@@ -5570,6 +5585,25 @@ def run_self_test() -> int:
                 assert _read_scrcpy_state()["pid"] == sleeper.pid
                 assert _stop_standalone_scrcpy() == (False, "No active standalone scrcpy session.")
                 assert sleeper.poll() is None, "a recorded pid that is no longer scrcpy is never killed"
+                # A start in flight holds the mirror lock; a concurrent stop (or second start) waits for it.
+                held, release, done = threading.Event(), threading.Event(), []
+
+                def _hold_mirror_lock() -> None:
+                    with _MIRROR_OP_LOCK:
+                        held.set()
+                        release.wait(5)
+
+                holder = threading.Thread(target=_hold_mirror_lock, daemon=True)
+                holder.start()
+                assert held.wait(5)
+                waiter = threading.Thread(target=lambda: done.append(_stop_standalone_scrcpy(include_recorded=False)), daemon=True)
+                waiter.start()
+                waiter.join(0.2)
+                assert not done, "mirror start and stop are serialized"
+                release.set()
+                waiter.join(5)
+                holder.join(5)
+                assert done == [(False, "No active standalone scrcpy session.")]
                 assert _read_scrcpy_state() is None, "the stale record is dropped"
                 _write_scrcpy_state(os.getpid(), "SERIAL-PLACEHOLDER", "mirror")
                 assert _stop_recorded_scrcpy() is False and _read_scrcpy_state() is None

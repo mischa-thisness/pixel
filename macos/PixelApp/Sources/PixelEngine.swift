@@ -255,6 +255,12 @@ final class PixelModel: ObservableObject {
     private var _lastActiveSerial: String = ""
     private var mirrorProcess: Process? = nil
     private var cachedActiveMirrorMode: MirrorMode? = nil
+    /// One mirror start at a time (menu, IPC and HTTP threads), so a second start cannot spawn a scrcpy while the
+    /// first is still launching and leave one of them running untracked.
+    private let mirrorStartLock = NSLock()
+    /// Bumped by every stopMirrorSync (guarded by procLock); a start that sees it change while launching kills its
+    /// own process instead of registering it, so a stop never has to wait for a slow start.
+    private var mirrorGeneration: Int = 0
     private var refreshTimer: Timer? = nil
     private var isPopoverVisible: Bool = false
     private var isRefreshing: Bool = false
@@ -1517,7 +1523,30 @@ final class PixelModel: ObservableObject {
         maxFpsOverride: Int? = nil,
         includeAudioOverride: Bool? = nil
     ) -> (Bool, String) {
+        mirrorStartLock.lock()
+        defer { mirrorStartLock.unlock() }
+        return startMirrorSyncCore(
+            mode: mode,
+            codecOverride: codecOverride,
+            bitrateOverride: bitrateOverride,
+            resolutionOverride: resolutionOverride,
+            maxFpsOverride: maxFpsOverride,
+            includeAudioOverride: includeAudioOverride
+        )
+    }
+
+    private func startMirrorSyncCore(
+        mode: MirrorMode,
+        codecOverride: String?,
+        bitrateOverride: String?,
+        resolutionOverride: String?,
+        maxFpsOverride: Int?,
+        includeAudioOverride: Bool?
+    ) -> (Bool, String) {
         _ = stopMirrorSync(killExternal: false)
+        procLock.lock()
+        let generation = mirrorGeneration
+        procLock.unlock()
         // A missing or too-old scrcpy fails every mode with only "Mirror exited immediately", so check first.
         if let blocker = scrcpyLaunchBlockerSync() {
             Self.log("[scrcpy] \(blocker)")
@@ -1666,11 +1695,26 @@ final class PixelModel: ObservableObject {
         errLock.lock()
         let alreadyExited = exitedEarly
         errLock.unlock()
-        if !alreadyExited {
+        let superseded = mirrorGeneration != generation
+        if !alreadyExited && !superseded {
             mirrorProcess = proc
             cachedActiveMirrorMode = mode
         }
         procLock.unlock()
+
+        if superseded {
+            if proc.isRunning {
+                proc.terminate()
+                for _ in 0..<8 {
+                    if !proc.isRunning { break }
+                    usleep(50_000)
+                }
+                if proc.isRunning { kill(pid, SIGKILL) }
+            }
+            let msg = "Mirror start cancelled: a stop was requested while it was starting."
+            Self.log("[scrcpy] \(msg)")
+            return (false, msg)
+        }
 
         if !alreadyExited {
             DispatchQueue.main.async {
@@ -1723,6 +1767,7 @@ final class PixelModel: ObservableObject {
         let p = mirrorProcess
         mirrorProcess = nil
         cachedActiveMirrorMode = nil
+        mirrorGeneration += 1
         procLock.unlock()
 
         var stoppedAny = false
@@ -1738,9 +1783,10 @@ final class PixelModel: ObservableObject {
             stoppedAny = true
         }
 
+        // No tracked process (e.g. started before an app restart): stop only scrcpy windows this app opens, never
+        // another device's or another tool's scrcpy session.
         if killExternal && !stoppedAny {
-            let (rc, _, _) = runProcess("/usr/bin/pkill", arguments: ["-x", "scrcpy"], timeoutSec: 2.0)
-            if rc == 0 { stoppedAny = true }
+            stoppedAny = stopExternalPixelMirrors()
         }
 
         DispatchQueue.main.async {
@@ -1748,6 +1794,43 @@ final class PixelModel: ObservableObject {
             self.onMenuBarNeedsUpdate?()
         }
         return (stoppedAny, stoppedAny ? "Stopped scrcpy mirror window." : "No active mirror window.")
+    }
+
+    /// The --window-title values startMirrorSync passes to scrcpy.
+    static let pixelMirrorWindowTitles = ["Pixel Mirror", "Pixel Flex Display", "Pixel Camera"]
+
+    /// True when a scrcpy command line carries one of this app's window titles as a whole argument.
+    static func isPixelMirrorCommandLine(_ commandLine: String) -> Bool {
+        for title in pixelMirrorWindowTitles {
+            let token = "--window-title=" + title
+            if commandLine.hasSuffix(token) || commandLine.contains(token + " ") { return true }
+        }
+        return false
+    }
+
+    /// SIGTERMs the scrcpy processes whose command line has one of this app's window titles.
+    private func stopExternalPixelMirrors() -> Bool {
+        let (rc, out, _) = runProcess("/usr/bin/pgrep", arguments: ["-x", "scrcpy"], timeoutSec: 2.0)
+        guard rc == 0 else { return false }
+        let pids = out.split(whereSeparator: { $0 == "\n" || $0 == " " }).compactMap { Int32($0) }.filter { $0 > 0 }
+        guard !pids.isEmpty else { return false }
+        let (psRc, psOut, _) = runProcess(
+            "/bin/ps",
+            arguments: ["-ww", "-o", "pid=,command=", "-p", pids.map { String($0) }.joined(separator: ",")],
+            timeoutSec: 2.0
+        )
+        guard psRc == 0 else { return false }
+        var stopped = false
+        for line in psOut.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let space = trimmed.firstIndex(of: " "), let pid = Int32(trimmed[..<space]), pids.contains(pid) else { continue }
+            let command = String(trimmed[space...]).trimmingCharacters(in: .whitespaces)
+            if Self.isPixelMirrorCommandLine(command) && kill(pid, SIGTERM) == 0 {
+                Self.log("[scrcpy] stopped untracked Pixel mirror pid=\(pid)")
+                stopped = true
+            }
+        }
+        return stopped
     }
 
     // MARK: - Thin Synced Control for Beam.app Native Pixel Audio Mixer (127.0.0.1:18420)

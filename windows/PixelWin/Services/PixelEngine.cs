@@ -100,6 +100,12 @@ public sealed class PixelEngine : IDisposable
 
     private readonly object _mirrorLock = new();
     private Process? _mirrorProcess;
+    // One mirror start at a time (tray menu, IPC and HTTP threads), so a second start cannot spawn a scrcpy while
+    // the first is still launching and leave one of them running untracked.
+    private readonly SemaphoreSlim _mirrorStartGate = new(1, 1);
+    // Bumped by every StopMirror (guarded by _mirrorLock); a start that sees it change while launching kills its own
+    // process instead of registering it, so a stop never has to wait for a slow start.
+    private long _mirrorGeneration;
     private MirrorMode? _activeMirrorMode;
     private string _lastActiveSerial = "";
     private readonly object _binLock = new();
@@ -1106,7 +1112,30 @@ public sealed class PixelEngine : IDisposable
         string? resolutionOverride = null,
         int? maxFpsOverride = null)
     {
+        await _mirrorStartGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await StartMirrorCoreAsync(mode, codecOverride, includeAudioOverride, ct, bitrateOverride, resolutionOverride, maxFpsOverride)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _mirrorStartGate.Release();
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> StartMirrorCoreAsync(
+        MirrorMode mode,
+        string? codecOverride,
+        bool? includeAudioOverride,
+        CancellationToken ct,
+        string? bitrateOverride,
+        string? resolutionOverride,
+        int? maxFpsOverride)
+    {
         StopMirror(killExternal: false);
+        long generation;
+        lock (_mirrorLock) generation = _mirrorGeneration;
 
         // A missing or too-old scrcpy fails every mode with only "Mirror exited immediately", so check first.
         string? blocker = await ScrcpyLaunchBlockerAsync(ct).ConfigureAwait(false);
@@ -1280,13 +1309,26 @@ public sealed class PixelEngine : IDisposable
             return (false, msg);
         }
 
+        bool superseded;
         lock (_mirrorLock)
         {
-            if (Volatile.Read(ref exitedFlag) == 0)
+            superseded = _mirrorGeneration != generation;
+            if (!superseded && Volatile.Read(ref exitedFlag) == 0)
             {
                 _mirrorProcess = proc;
                 _activeMirrorMode = mode;
             }
+        }
+        if (superseded)
+        {
+            try
+            {
+                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+            }
+            catch { }
+            string msg = "Mirror start cancelled: a stop was requested while it was starting.";
+            Log($"[scrcpy] {msg}");
+            return (false, msg);
         }
         if (Volatile.Read(ref exitedFlag) == 0)
             MirrorStateChanged?.Invoke(mode);
@@ -1960,6 +2002,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             proc = _mirrorProcess;
             _mirrorProcess = null;
             _activeMirrorMode = null;
+            _mirrorGeneration++;
         }
 
         bool stoppedAny = false;
@@ -1978,6 +2021,8 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             try { proc.Dispose(); } catch { }
         }
 
+        // No tracked process (e.g. started before a tray restart): stop only scrcpy windows this app opens, never
+        // another device's or another tool's scrcpy session.
         if (killExternal && !stoppedAny)
         {
             try
@@ -1986,8 +2031,11 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
                 {
                     try
                     {
-                        p.Kill(entireProcessTree: true);
-                        stoppedAny = true;
+                        if (IsPixelMirrorWindowTitle(p.MainWindowTitle))
+                        {
+                            p.Kill(entireProcessTree: true);
+                            stoppedAny = true;
+                        }
                     }
                     catch { }
                     finally { p.Dispose(); }
@@ -1999,6 +2047,12 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         MirrorStateChanged?.Invoke(null);
         return (stoppedAny, stoppedAny ? "Stopped scrcpy mirror window." : "No active mirror window.");
     }
+
+    /// <summary>The --window-title values StartMirrorAsync passes to scrcpy.</summary>
+    private static readonly string[] PixelMirrorWindowTitles = { "Pixel Mirror", "Pixel Flex Display", "Pixel Camera" };
+
+    internal static bool IsPixelMirrorWindowTitle(string? title) =>
+        !string.IsNullOrEmpty(title) && Array.IndexOf(PixelMirrorWindowTitles, title) >= 0;
 
     // -------------------------------------------------------------------------
     // WarpKMWin Direct Cursor Integration (Named Pipe WarpKMWin_IPC_v1)
