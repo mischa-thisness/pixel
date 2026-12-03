@@ -62,17 +62,21 @@ function Write-State(
     [bool]$PendingRestart,
     [string]$LastFailedSha,
     [string]$LastError,
-    [string]$LastUpdatedUtc
+    [string]$LastUpdatedUtc,
+    # Commit whose build was just staged in PixelWin\publish_stage (kept while a deferred restart is pending).
+    [string]$StagedSha = ''
 ) {
     $prev = Read-State
     $updatedVal = if ($LastUpdatedUtc) { $LastUpdatedUtc } elseif ($prev -and $prev.last_updated_utc) { [string]$prev.last_updated_utc } else { '' }
     $deployedVal = if ($DeployedSha) { $DeployedSha } elseif ($prev -and $prev.deployed_sha) { [string]$prev.deployed_sha } else { '' }
+    $stagedVal = if (-not $PendingRestart) { '' } elseif ($StagedSha) { $StagedSha } elseif ($prev -and $prev.staged_sha) { [string]$prev.staged_sha } else { '' }
     $obj = [ordered]@{
         status           = $Status
         current_sha      = $CurrentSha
         remote_sha       = $RemoteSha
         deployed_sha     = $deployedVal
         pending_restart  = $PendingRestart
+        staged_sha       = $stagedVal
         last_failed_sha  = $LastFailedSha
         last_error       = $LastError
         last_checked_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -129,6 +133,8 @@ try {
         $pending       = [bool]($prevState -and $prevState.pending_restart -eq $true)
         $lastFailedSha = if ($prevState -and $prevState.last_failed_sha) { [string]$prevState.last_failed_sha } else { '' }
         $deployedSha   = if ($prevState -and $prevState.deployed_sha) { [string]$prevState.deployed_sha } else { $localSha }
+        # Commit of the build a deferred update left staged in PixelWin\publish_stage ('' when none).
+        $stagedSha     = if ($prevState -and $prevState.staged_sha) { [string]$prevState.staged_sha } else { '' }
 
         # Runs git with stderr captured into the log (native stderr would be a terminating error under
         # 'Stop' in Windows PowerShell 5.1) and returns its exit code.
@@ -418,13 +424,23 @@ try {
 
         $buildScript = Join-Path $PSScriptRoot 'build.ps1'
 
+        # A deferred update whose build is already staged for this exact commit is not published again: while
+        # the mirror stays open each run only re-checks it, and once it closes the staged exe itself is deployed.
+        $stagedExe = Join-Path $PSScriptRoot 'PixelWin\publish_stage\PixelWin.exe'
+        $reuseStaged = $pending -and (-not $Force) -and ($stagedSha -ne '') -and ($stagedSha -eq $localSha) -and (Test-Path $stagedExe)
+
         # Never interrupt an active scrcpy mirror session unless -ForceRestart is specified
         $scrcpyRunning = $null -ne (Get-Process -Name 'scrcpy' -ErrorAction SilentlyContinue)
         if ((-not $ForceRestart) -and $scrcpyRunning) {
+            if ($reuseStaged) {
+                Write-State 'deferred_mirror_active' $localSha $remoteSha $deployedSha $true '' "Staged $($localSha.Substring(0,7)); waiting for mirror window to close" ''
+                Write-Output "Update $($localSha.Substring(0,7)) already staged (deferred while scrcpy is active)."
+                exit 0
+            }
             Write-Log "scrcpy is active — staging build for $($localSha.Substring(0,7)) and deferring restart"
             try {
                 & $buildScript -StageOnly *>> $logFile
-                Write-State 'deferred_mirror_active' $localSha $remoteSha $deployedSha $true '' "Staged $($localSha.Substring(0,7)); waiting for mirror window to close" ''
+                Write-State 'deferred_mirror_active' $localSha $remoteSha $deployedSha $true '' "Staged $($localSha.Substring(0,7)); waiting for mirror window to close" '' $localSha
                 Write-Output "Update $($localSha.Substring(0,7)) staged (deferred while scrcpy is active)."
                 exit 0
             }
@@ -435,14 +451,26 @@ try {
             }
         }
 
-        Write-Log "building & deploying PixelWin for $($localSha.Substring(0,7))..."
-        try {
-            & $buildScript -RestartTray -KeepBackup *>> $logFile
+        if ($reuseStaged) {
+            Write-Log "deploying the PixelWin staged for $($localSha.Substring(0,7))..."
+            try {
+                & $buildScript -DeployStaged -RestartTray -KeepBackup *>> $logFile
+            }
+            catch {
+                Write-Log "staged build for $($localSha.Substring(0,7)) could not be deployed ($($_.Exception.Message)); rebuilding"
+                $reuseStaged = $false
+            }
         }
-        catch {
-            Write-Log "build.ps1 failed for $($localSha.Substring(0,7)): $($_.Exception.Message)"
-            Write-State 'failed' $localSha $remoteSha $deployedSha $false $localSha "PixelWin build failed (see update.log)" ''
-            exit 1
+        if (-not $reuseStaged) {
+            Write-Log "building & deploying PixelWin for $($localSha.Substring(0,7))..."
+            try {
+                & $buildScript -RestartTray -KeepBackup *>> $logFile
+            }
+            catch {
+                Write-Log "build.ps1 failed for $($localSha.Substring(0,7)): $($_.Exception.Message)"
+                Write-State 'failed' $localSha $remoteSha $deployedSha $false $localSha "PixelWin build failed (see update.log)" ''
+                exit 1
+            }
         }
 
         if (-not (Test-TrayHealthy)) {

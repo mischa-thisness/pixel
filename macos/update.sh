@@ -57,10 +57,12 @@ log() {
 }
 
 write_state() {
-  local status="$1" cur_sha="$2" rem_sha="$3" deployed_sha="$4" pending="$5" failed_sha="$6" err_msg="$7" updated_at="$8"
-  python3 - "$STATE_FILE" "$status" "$cur_sha" "$rem_sha" "$deployed_sha" "$pending" "$failed_sha" "$err_msg" "$updated_at" <<'PY'
+  # Optional 9th argument: the commit whose bundle was just staged in macos/PixelApp/dist (kept while
+  # a deferred restart is pending, cleared otherwise).
+  local status="$1" cur_sha="$2" rem_sha="$3" deployed_sha="$4" pending="$5" failed_sha="$6" err_msg="$7" updated_at="$8" staged_sha="${9:-}"
+  python3 - "$STATE_FILE" "$status" "$cur_sha" "$rem_sha" "$deployed_sha" "$pending" "$failed_sha" "$err_msg" "$updated_at" "$staged_sha" <<'PY'
 import json, sys, datetime, os
-path, status, cur_sha, rem_sha, deployed_sha, pending, failed_sha, err_msg, updated_at = sys.argv[1:]
+path, status, cur_sha, rem_sha, deployed_sha, pending, failed_sha, err_msg, updated_at, staged_sha = sys.argv[1:]
 prev = {}
 if os.path.exists(path):
     try:
@@ -73,6 +75,7 @@ data = {
     "remote_sha": rem_sha,
     "deployed_sha": deployed_sha if deployed_sha else prev.get("deployed_sha", ""),
     "pending_restart": pending == "1",
+    "staged_sha": (staged_sha or prev.get("staged_sha", "")) if pending == "1" else "",
     "last_failed_sha": failed_sha,
     "last_error": err_msg,
     "last_checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -136,6 +139,8 @@ LOCAL_SHA="$(git rev-parse HEAD)"
 PENDING_RESTART="$(read_state_field pending_restart)"
 LAST_FAILED_SHA="$(read_state_field last_failed_sha)"
 DEPLOYED_SHA="$(read_state_field deployed_sha)"
+# Commit of the bundle a deferred update left staged in macos/PixelApp/dist (empty when none).
+STAGED_SHA="$(read_state_field staged_sha)"
 [[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
 
 # Why the allowed-signers file cannot be trusted, or nothing: it must be a regular file outside the
@@ -400,11 +405,24 @@ if [[ "$NEEDS_MAC_BUILD" -eq 0 ]]; then
   exit 0
 fi
 
+# A deferred update whose bundle is already staged for this exact commit is not compiled again: while the
+# mirror stays open each run only re-checks it, and once it closes the staged bundle itself is deployed.
+STAGED_BUNDLE="${REPO_DIR}/macos/PixelApp/dist/Pixel.app"
+REUSE_STAGED=0
+if [[ "$PENDING_RESTART" == "1" && "$FORCE" -eq 0 && -n "$STAGED_SHA" && "$STAGED_SHA" == "$LOCAL_SHA"   && -x "${STAGED_BUNDLE}/Contents/MacOS/Pixel" ]]; then
+  REUSE_STAGED=1
+fi
+
 # Never interrupt an active scrcpy mirror window unless --force-restart is specified
 if [[ "$FORCE_RESTART" -eq 0 ]] && pgrep -x scrcpy >/dev/null 2>&1; then
+  if [[ "$REUSE_STAGED" -eq 1 ]]; then
+    write_state "deferred_mirror_active" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "1" "" "Staged ${LOCAL_SHA:0:7}; waiting for mirror window to close" ""
+    echo "Update ${LOCAL_SHA:0:7} already staged (deferred while scrcpy is active)."
+    exit 0
+  fi
   log "scrcpy is active — staging build for ${LOCAL_SHA:0:7} and deferring restart"
   if "${REPO_DIR}/macos/PixelApp/build.sh" --stage-only >>"$LOG_FILE" 2>&1; then
-    write_state "deferred_mirror_active" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "1" "" "Staged ${LOCAL_SHA:0:7}; waiting for mirror window to close" ""
+    write_state "deferred_mirror_active" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "1" "" "Staged ${LOCAL_SHA:0:7}; waiting for mirror window to close" "" "$LOCAL_SHA"
     echo "Update ${LOCAL_SHA:0:7} staged (deferred while scrcpy is active)."
     exit 0
   else
@@ -440,11 +458,20 @@ app_is_healthy() {
   return 1
 }
 
-log "building & deploying Pixel.app for ${LOCAL_SHA:0:7}..."
-if ! "${REPO_DIR}/macos/PixelApp/build.sh" --keep-backup >>"$LOG_FILE" 2>&1; then
-  log "build.sh failed for ${LOCAL_SHA:0:7}"
-  write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "$LOCAL_SHA" "Pixel.app build failed (see update.log)" ""
-  exit 1
+if [[ "$REUSE_STAGED" -eq 1 ]]; then
+  log "deploying the Pixel.app staged for ${LOCAL_SHA:0:7}..."
+  if ! "${REPO_DIR}/macos/PixelApp/build.sh" --deploy-staged --keep-backup >>"$LOG_FILE" 2>&1; then
+    log "staged bundle for ${LOCAL_SHA:0:7} could not be deployed; rebuilding"
+    REUSE_STAGED=0
+  fi
+fi
+if [[ "$REUSE_STAGED" -eq 0 ]]; then
+  log "building & deploying Pixel.app for ${LOCAL_SHA:0:7}..."
+  if ! "${REPO_DIR}/macos/PixelApp/build.sh" --keep-backup >>"$LOG_FILE" 2>&1; then
+    log "build.sh failed for ${LOCAL_SHA:0:7}"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "0" "$LOCAL_SHA" "Pixel.app build failed (see update.log)" ""
+    exit 1
+  fi
 fi
 
 # Reload Pixel.app cleanly (build.sh already replaced the bundle and stopped the prior instance)

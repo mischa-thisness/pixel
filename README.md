@@ -259,6 +259,7 @@ For optional 5-minute background auto-updates via LaunchAgent:
 ```bash
 ./macos/install-autoupdate.sh
 ```
+An update that arrives while a `scrcpy` mirror window is open is compiled once into `macos/PixelApp/dist` (`build.sh --stage-only`, recorded as `staged_sha` in `~/.local/state/pixel-updater/state.json`); later runs only check whether the window has closed, then deploy that staged bundle (`build.sh --deploy-staged`) instead of compiling again. The Windows updater does the same with `build.ps1 -StageOnly` / `build.ps1 -DeployStaged`.
 
 #### Windows 11
 ```powershell

@@ -7,6 +7,9 @@
 param(
     [switch]$RestartTray,
     [switch]$StageOnly,
+    # Deploy the build an earlier -StageOnly run left in publish_stage instead of publishing again (update.ps1
+    # uses this once the mirror window that deferred an update has closed).
+    [switch]$DeployStaged,
     # Leave PixelWin.exe.bak in place so update.ps1 can restore it if the restarted tray fails its health check.
     [switch]$KeepBackup,
     # Bundle the .NET runtime into PixelWin.exe (release builds), so users need no .NET 8 Desktop Runtime.
@@ -23,24 +26,31 @@ $stagedExe  = Join-Path $stageDir 'PixelWin.exe'
 $liveExe    = Join-Path $publishDir 'PixelWin.exe'
 $backupExe  = Join-Path $publishDir 'PixelWin.exe.bak'
 
-Write-Host "==> Publishing PixelWin to $stageDir ..."
-if (Test-Path $stageDir) {
-    Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+if ($DeployStaged) {
+    if ($StageOnly) { throw '-DeployStaged and -StageOnly cannot be combined' }
+    if (-not (Test-Path $stagedExe)) { throw "No staged build at $stagedExe; run build.ps1 -StageOnly first" }
+    Write-Host "==> Reusing staged build $stagedExe (-DeployStaged)"
 }
+else {
+    Write-Host "==> Publishing PixelWin to $stageDir ..."
+    if (Test-Path $stageDir) {
+        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    }
 
-$selfContainedArgs = @('--self-contained', 'false')
-if ($SelfContained) {
-    # Compression roughly halves the bundled runtime's size; it applies only to self-contained bundles.
-    $selfContainedArgs = @('--self-contained', 'true', '-p:EnableCompressionInSingleFile=true')
+    $selfContainedArgs = @('--self-contained', 'false')
+    if ($SelfContained) {
+        # Compression roughly halves the bundled runtime's size; it applies only to self-contained bundles.
+        $selfContainedArgs = @('--self-contained', 'true', '-p:EnableCompressionInSingleFile=true')
+    }
+    & dotnet publish (Join-Path $projectDir 'PixelWin.csproj') `
+        -c Release -r win-x64 @selfContainedArgs `
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+        -o $stageDir
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+    if (-not (Test-Path $stagedExe)) { throw "Staged executable missing: $stagedExe" }
+    # Console front end: waits for each CLI command and passes on its exit code (PixelWin.exe is a GUI-subsystem exe).
+    Copy-Item -Path (Join-Path $PSScriptRoot 'pixel.cmd') -Destination $stageDir -Force
 }
-& dotnet publish (Join-Path $projectDir 'PixelWin.csproj') `
-    -c Release -r win-x64 @selfContainedArgs `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -o $stageDir
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
-if (-not (Test-Path $stagedExe)) { throw "Staged executable missing: $stagedExe" }
-# Console front end: waits for each CLI command and passes on its exit code (PixelWin.exe is a GUI-subsystem exe).
-Copy-Item -Path (Join-Path $PSScriptRoot 'pixel.cmd') -Destination $stageDir -Force
 
 if ($StageOnly) {
     Write-Host "==> Staged verified build at $stagedExe (-StageOnly)"

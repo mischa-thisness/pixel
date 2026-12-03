@@ -2,12 +2,16 @@
 set -euo pipefail
 
 STAGE_ONLY=0
+DEPLOY_STAGED=0
 KEEP_BACKUP=0
 UNIVERSAL=0
 RECORD_REPO_DIR=1
 for arg in "$@"; do
   case "$arg" in
     --stage-only) STAGE_ONLY=1 ;;
+    # Deploy the bundle an earlier --stage-only run left in dist/ instead of compiling again (update.sh uses
+    # this once the mirror window that deferred an update has closed).
+    --deploy-staged) DEPLOY_STAGED=1 ;;
     # Leave Pixel.app.prev in place so update.sh can restore it if the relaunched app fails its health check.
     --keep-backup) KEEP_BACKUP=1 ;;
     # arm64 + x86_64 in one binary (release builds); the default is this Mac's architecture only.
@@ -48,6 +52,21 @@ STAGED_BUNDLE="${BUILD_OUT}/Pixel.app"
 SDK_PATH="$(xcrun --show-sdk-path)"
 
 mkdir -p "$BUILD_OUT"
+
+if [[ "$DEPLOY_STAGED" -eq 1 ]]; then
+  if [[ "$STAGE_ONLY" -eq 1 ]]; then
+    echo "!! --deploy-staged and --stage-only cannot be combined" >&2
+    exit 2
+  fi
+  if [[ ! -x "${STAGED_BUNDLE}/Contents/MacOS/Pixel" ]]; then
+    echo "!! No staged bundle at ${STAGED_BUNDLE}; run build.sh --stage-only first" >&2
+    exit 1
+  fi
+  echo "==> 1-3. Reusing staged bundle ${STAGED_BUNDLE} (--deploy-staged)..."
+  codesign --verify --strict --verbose=1 "$STAGED_BUNDLE"
+  "${STAGED_BUNDLE}/Contents/MacOS/Pixel" --help >/dev/null
+else
+# Steps 1-3 compile, sign and verify a new bundle in dist/ (skipped with --deploy-staged).
 
 if [[ "$UNIVERSAL" -eq 1 ]]; then
   ARCHS=(arm64 x86_64)
@@ -164,6 +183,7 @@ fi
 codesign "${SIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$STAGED_BUNDLE"
 codesign --verify --strict --verbose=1 "$STAGED_BUNDLE"
 "${STAGED_BUNDLE}/Contents/MacOS/Pixel" --help >/dev/null
+fi
 
 if [[ "$STAGE_ONLY" -eq 1 ]]; then
   echo "==> Staged verified bundle at ${STAGED_BUNDLE} (--stage-only)"
