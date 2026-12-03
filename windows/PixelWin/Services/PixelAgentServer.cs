@@ -638,10 +638,12 @@ public sealed class PixelAgentServer : IDisposable
 
     public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req)
     {
-        string method = req["method"]?.GetValue<string>() ?? "";
         bool hasId = req.ContainsKey("id");
         JsonNode? idNode = hasId ? req["id"]?.DeepClone() : null;
         var paramObj = req["params"] as JsonObject ?? new JsonObject();
+        if (req["method"] is { } methodNode && !(methodNode is JsonValue mv && mv.TryGetValue<string>(out _)))
+            return hasId ? JsonRpcError(idNode, -32600, "Invalid Request: method must be a string") : null;
+        string method = req["method"]?.GetValue<string>() ?? "";
 
         if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
             return null;
@@ -652,7 +654,7 @@ public sealed class PixelAgentServer : IDisposable
             {
                 case "initialize":
                 {
-                    string reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? "2025-11-25";
+                    string reqVer = NodeString(paramObj["protocolVersion"]) ?? "2025-11-25";
                     string negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : "2025-11-25";
                     return JsonRpcResult(idNode, new JsonObject
                     {
@@ -688,7 +690,7 @@ public sealed class PixelAgentServer : IDisposable
 
                 case "resources/read":
                 {
-                    string uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    string uri = NodeString(paramObj["uri"]) ?? "";
                     _engine.LoadConfig();
                     if (ApiDisabledError() is { } blocked)
                     {
@@ -707,7 +709,7 @@ public sealed class PixelAgentServer : IDisposable
 
                 case "prompts/get":
                 {
-                    string pname = paramObj["name"]?.GetValue<string>() ?? "";
+                    string pname = NodeString(paramObj["name"]) ?? "";
                     var pargs = paramObj["arguments"] as JsonObject ?? new JsonObject();
                     var pr = GetPrompt(pname, pargs);
                     if (pr == null)
@@ -717,7 +719,7 @@ public sealed class PixelAgentServer : IDisposable
 
                 case "tools/call":
                 {
-                    string tname = paramObj["name"]?.GetValue<string>() ?? "";
+                    string tname = NodeString(paramObj["name"]) ?? "";
                     var targs = paramObj["arguments"] as JsonObject ?? new JsonObject();
                     var (ok, payload) = await ExecuteToolAsync(tname, targs).ConfigureAwait(false);
                     var node = JsonSerializer.SerializeToNode(payload, CompactJson);
@@ -1380,7 +1382,7 @@ public sealed class PixelAgentServer : IDisposable
                 }
                 if (action == "keyevent")
                 {
-                    // string|integer, like pixel_mcp.py and the Swift server (GetString throws on a JSON number).
+                    // string|integer, like pixel_mcp.py and the Swift server; GetInt also accepts 3.0 for 3.
                     string kc = ((args.TryGetPropertyValue("keycode", out var kcNode) && kcNode is JsonValue kcVal && kcVal.TryGetValue<string>(out string? kcStr)
                         ? kcStr
                         : GetInt(args, "keycode")?.ToString(CultureInfo.InvariantCulture)) ?? "").Trim();
@@ -2768,7 +2770,37 @@ public sealed class PixelAgentServer : IDisposable
     };
 
     private static string? GetString(JsonObject o, string key) =>
-        o.TryGetPropertyValue(key, out var n) && n != null ? n.GetValue<string>() : null;
+        o.TryGetPropertyValue(key, out var n) ? NodeString(n) : null;
+
+    /// <summary>
+    /// A JSON string as-is, a number or bool as its JSON text (so "bitrate": 12 reads as "12"), null for null.
+    /// Objects and arrays are not scalar arguments: they throw ArgumentException, which REST maps to 400
+    /// invalid_arguments and MCP to a JSON-RPC error, instead of the bare InvalidOperationException of GetValue.
+    /// </summary>
+    private static string? NodeString(JsonNode? n)
+    {
+        if (n == null) return null;
+        if (n is JsonValue v)
+        {
+            if (v.TryGetValue<string>(out var s)) return s;
+            if (v.TryGetValue<JsonElement>(out var el))
+            {
+                switch (el.ValueKind)
+                {
+                    case JsonValueKind.String: return el.GetString();
+                    case JsonValueKind.Number: return el.GetRawText();
+                    case JsonValueKind.True: return "true";
+                    case JsonValueKind.False: return "false";
+                    case JsonValueKind.Null: return null;
+                }
+            }
+            if (v.TryGetValue<bool>(out bool b)) return b ? "true" : "false";
+            if (v.TryGetValue<long>(out long l)) return l.ToString(CultureInfo.InvariantCulture);
+            if (v.TryGetValue<double>(out double d)) return d.ToString(CultureInfo.InvariantCulture);
+            return v.ToJsonString();
+        }
+        throw new ArgumentException($"expected a string, number or boolean, got a JSON {(n is JsonArray ? "array" : "object")}");
+    }
 
     private static int? GetInt(JsonObject o, string key)
     {
