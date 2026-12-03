@@ -1909,9 +1909,14 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
     {
         try
         {
-            using var client = new NamedPipeClientStream(".", "WarpKMWin_IPC_v1", PipeDirection.InOut, PipeOptions.Asynchronous);
+            using var client = PixelIpcServer.CreateClient("WarpKMWin_IPC_v1", PipeOptions.Asynchronous);
             using var cts = new CancellationTokenSource(timeoutMs);
             await client.ConnectAsync(cts.Token).ConfigureAwait(false);
+            if (!PixelIpcServer.IsTrustedPipeServer(client))
+            {
+                Log("[warpkm] refusing to send: the WarpKMWin pipe belongs to another account");
+                return null;
+            }
 
             byte[] req = Utf8NoBom.GetBytes(command + "\n");
             await client.WriteAsync(req, cts.Token).ConfigureAwait(false);

@@ -250,9 +250,9 @@ public static class PixelDoctor
         try
         {
             // Connecting and closing without a command is a no-op for the tray's pipe loop.
-            using var client = new NamedPipeClientStream(".", PixelIpcServer.PipeName, PipeDirection.InOut);
+            using var client = PixelIpcServer.CreateClient(PixelIpcServer.PipeName);
             client.Connect(1000);
-            return true;
+            return PixelIpcServer.IsTrustedPipeServer(client);
         }
         catch
         {

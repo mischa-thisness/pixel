@@ -45,28 +45,35 @@ public sealed class PixelIpcServer : IDisposable
         _loopTask = Task.Run(ListenLoopAsync);
     }
 
-    private static NamedPipeServerStream CreateSecuredPipe()
+    /// <summary>
+    /// A pipe instance only the current user (and Administrators) can open. With
+    /// <paramref name="firstInstance"/> the call fails when any process already owns the name, so a
+    /// squatter that created the pipe before the tray started is detected instead of joined.
+    /// Throws when the user SID is unknown: there is no broader fallback ACL.
+    /// </summary>
+    private static NamedPipeServerStream CreateSecuredPipe(bool firstInstance)
     {
+        SecurityIdentifier currentUserSid = WindowsIdentity.GetCurrent().User
+            ?? throw new InvalidOperationException("current user SID unavailable; pipe not created");
+
         var ps = new PipeSecurity();
         ps.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
             PipeAccessRights.FullControl,
             AccessControlType.Allow));
-
         // Current user SID only, so other local accounts cannot connect. The tray never serves this pipe while elevated.
-        SecurityIdentifier? currentUserSid = null;
-        try { currentUserSid = WindowsIdentity.GetCurrent().User; } catch { }
         ps.AddAccessRule(new PipeAccessRule(
-            currentUserSid ?? new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize,
+            currentUserSid,
+            PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize | PipeAccessRights.CreateNewInstance,
             AccessControlType.Allow));
 
+        var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
         return NamedPipeServerStreamAcl.Create(
             PipeName,
             PipeDirection.InOut,
             4,
             PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous,
+            options,
             0,
             0,
             ps);
@@ -75,12 +82,37 @@ public sealed class PixelIpcServer : IDisposable
     private async Task ListenLoopAsync()
     {
         var reqBuf = new byte[1024];
+        // One listening instance is always held, so the pipe name never lapses between clients. When
+        // none is held, the next one must be the first instance of the name.
+        NamedPipeServerStream? listening = null;
+        int firstInstanceFailures = 0;
         while (!_cts.IsCancellationRequested)
         {
+            NamedPipeServerStream? pipe = null;
             try
             {
-                await using var pipe = CreateSecuredPipe();
+                if (listening == null)
+                {
+                    try
+                    {
+                        listening = CreateSecuredPipe(firstInstance: true);
+                        firstInstanceFailures = 0;
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException)
+                    {
+                        // Another process holds \\.\pipe\PixelWin_IPC_v1 (an exiting tray, or a squatter),
+                        // or the user SID is unknown. Fail closed and retry slowly.
+                        if (++firstInstanceFailures == 1 || firstInstanceFailures % 30 == 0)
+                            PixelEngine.Log($"[ipc] pipe not created, CLI commands are not served: {ex.Message}");
+                        await Task.Delay(2000, _cts.Token);
+                        continue;
+                    }
+                }
+
+                pipe = listening;
+                listening = null;
                 await pipe.WaitForConnectionAsync(_cts.Token);
+                try { listening = CreateSecuredPipe(firstInstance: false); } catch { listening = null; }
 
                 using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
                 readCts.CancelAfter(3000);
@@ -110,8 +142,39 @@ public sealed class PixelIpcServer : IDisposable
             catch (Exception ex)
             {
                 PixelEngine.Log($"[ipc] error: {ex.Message}");
-                await Task.Delay(100);
+                try { await Task.Delay(100, _cts.Token); } catch (OperationCanceledException) { break; }
             }
+            finally
+            {
+                if (pipe != null) await pipe.DisposeAsync();
+            }
+        }
+        if (listening != null) await listening.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Pipe client that lets the server identify, but never impersonate, the caller
+    /// (SECURITY_IDENTIFICATION instead of the default SECURITY_IMPERSONATION).
+    /// </summary>
+    internal static NamedPipeClientStream CreateClient(string pipeName, PipeOptions options = PipeOptions.None) =>
+        new(".", pipeName, PipeDirection.InOut, options, TokenImpersonationLevel.Identification);
+
+    /// <summary>
+    /// True when the connected pipe was created by this user (or by Administrators), so a pipe of
+    /// the same name created first by another account is never sent commands or text.
+    /// </summary>
+    internal static bool IsTrustedPipeServer(PipeStream client)
+    {
+        try
+        {
+            var owner = client.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (owner == null) return false;
+            using var me = WindowsIdentity.GetCurrent();
+            return (me.User != null && owner.Equals(me.User)) ||owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -185,9 +248,14 @@ public sealed class PixelIpcServer : IDisposable
         {
             return Task.Run(async () =>
             {
-                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                using var client = CreateClient(PipeName, PipeOptions.Asynchronous);
                 using var connectCts = new CancellationTokenSource(1200);
                 await client.ConnectAsync(connectCts.Token);
+                if (!IsTrustedPipeServer(client))
+                {
+                    PixelEngine.Log("[ipc] refusing to send the command: the pipe belongs to another account");
+                    return (Ok: false, Body: "");
+                }
 
                 using var ioCts = new CancellationTokenSource(15000);
                 byte[] req = Utf8NoBom.GetBytes(cmdLine + "\n");
@@ -496,7 +564,7 @@ Files:
         _cts.Cancel();
         try
         {
-            using var wake = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+            using var wake = CreateClient(PipeName);
             wake.Connect(100);
         }
         catch { }
