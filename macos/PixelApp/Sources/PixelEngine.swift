@@ -2515,9 +2515,30 @@ final class PixelModel: ObservableObject {
         }
 
         for path in candidates {
-            if fm.fileExists(atPath: path) {
-                return path
+            guard fm.fileExists(atPath: path) else { continue }
+            let real = (path as NSString).resolvingSymlinksInPath
+            if let problem = Self.updateScriptTrustProblem(real) {
+                Self.log("[update] ignoring \(path): \(problem)")
+                continue
             }
+            return real
+        }
+        return nil
+    }
+
+    /// Why update.sh must not be run, or nil when it may: the script and its folder must belong to the
+    /// current user and must not be writable by the group or by others (another account could edit it).
+    static func updateScriptTrustProblem(_ path: String) -> String? {
+        let fm = FileManager.default
+        let dir = (path as NSString).deletingLastPathComponent
+        for (label, item) in [("script", path), ("folder", dir)] {
+            guard let attrs = try? fm.attributesOfItem(atPath: item),
+                  let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value,
+                  let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue else {
+                return "cannot read the \(label)'s owner and permissions"
+            }
+            if owner != getuid() { return "the \(label) is owned by another account" }
+            if perms & 0o022 != 0 { return "the \(label) is writable by the group or others" }
         }
         return nil
     }

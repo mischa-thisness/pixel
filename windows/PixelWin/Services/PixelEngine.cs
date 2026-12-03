@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Net.Http;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -1582,28 +1583,91 @@ Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger 
     // Auto-Update Integration (windows/update.ps1 & \PixelWin-Updater)
     // -------------------------------------------------------------------------
 
+    /// <summary>
+    /// windows\update.ps1 of the checkout this exe was built from, or null. Only fixed layouts are
+    /// accepted (no walk up the directory tree), and the script is run only when it and its folder
+    /// are owned by the current user (or Administrators / SYSTEM) and are not writable by broad
+    /// groups such as Users, Authenticated Users or Everyone.
+    /// </summary>
     public static string? ResolveUpdateScriptPath()
+    {
+        foreach (string candidate in UpdateScriptCandidates())
+        {
+            if (!File.Exists(candidate)) continue;
+            string? problem = UpdateScriptTrustProblem(candidate);
+            if (problem == null) return candidate;
+            Log($"[update] ignoring {candidate}: {problem}");
+        }
+        return null;
+    }
+
+    private static IEnumerable<string> UpdateScriptCandidates()
+    {
+        // <repo>\windows\PixelWin\publish\PixelWin.exe (build.ps1) or
+        // <repo>\windows\PixelWin\bin\<configuration>\<tfm>\PixelWin.exe (dotnet build).
+        DirectoryInfo? project = null;
+        try
+        {
+            var baseDir = new DirectoryInfo(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
+            if (baseDir.Name.Equals("publish", StringComparison.OrdinalIgnoreCase))
+                project = baseDir.Parent;
+            else if (baseDir.Parent?.Parent is { } bin && bin.Name.Equals("bin", StringComparison.OrdinalIgnoreCase))
+                project = bin.Parent;
+        }
+        catch { }
+        if (project != null && project.Name.Equals("PixelWin", StringComparison.OrdinalIgnoreCase)
+            && project.Parent is { } windowsDir && windowsDir.Name.Equals("windows", StringComparison.OrdinalIgnoreCase))
+            yield return Path.Combine(windowsDir.FullName, "update.ps1");
+
+        yield return Path.Combine(UserHome, "Projects", "pixel", "windows", "update.ps1");
+        yield return Path.Combine(UserHome, "Projects", "Pixel", "windows", "update.ps1");
+    }
+
+    private const FileSystemRights UntrustedWriteRights =
+        FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.DeleteSubdirectoriesAndFiles |
+        FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+
+    /// <summary>Why update.ps1 must not be run (untrusted owner or broadly writable), or null when it may.</summary>
+    internal static string? UpdateScriptTrustProblem(string scriptPath)
     {
         try
         {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            for (int i = 0; i < 6 && dir != null; i++)
+            using var me = WindowsIdentity.GetCurrent();
+            var trustedOwners = new List<SecurityIdentifier>
             {
-                string candidate = Path.Combine(dir.FullName, "update.ps1");
-                if (File.Exists(candidate)) return candidate;
-                string nested = Path.Combine(dir.FullName, "windows", "update.ps1");
-                if (File.Exists(nested)) return nested;
-                dir = dir.Parent;
-            }
-        }
-        catch { }
+                new(WellKnownSidType.BuiltinAdministratorsSid, null),
+                new(WellKnownSidType.LocalSystemSid, null)
+            };
+            if (me.User != null) trustedOwners.Add(me.User);
+            var broad = new[]
+            {
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                new SecurityIdentifier(WellKnownSidType.InteractiveSid, null)
+            };
 
-        string[] fallbacks =
+            var file = new FileInfo(scriptPath);
+            var targets = new List<(string Label, FileSystemSecurity Acl)> { ("script", file.GetAccessControl()) };
+            if (file.Directory != null) targets.Add(("folder", file.Directory.GetAccessControl()));
+            foreach (var (label, acl) in targets)
+            {
+                if (acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !trustedOwners.Contains(owner))
+                    return $"the {label} is owned by another account";
+                foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    if (rule.AccessControlType == AccessControlType.Allow
+                        && rule.IdentityReference is SecurityIdentifier sid && broad.Contains(sid)
+                        && (rule.FileSystemRights & UntrustedWriteRights) != 0)
+                        return $"the {label} is writable by {sid.Value}";
+                }
+            }
+            return null;
+        }
+        catch (Exception ex)
         {
-            Path.Combine(UserHome, "Projects", "pixel", "windows", "update.ps1"),
-            Path.Combine(UserHome, "Projects", "Pixel", "windows", "update.ps1")
-        };
-        return fallbacks.FirstOrDefault(File.Exists);
+            return $"cannot read its permissions ({ex.Message})";
+        }
     }
 
     public UpdaterSnapshot ProbeUpdaterState()
