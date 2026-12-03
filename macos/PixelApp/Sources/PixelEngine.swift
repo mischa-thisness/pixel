@@ -2907,6 +2907,27 @@ final class PixelModel: ObservableObject {
          .replacingOccurrences(of: "'", with: "&apos;")
     }
 
+    /// A LaunchAgent template from macos/launchagents/, which build.sh copies into Contents/Resources,
+    /// with each placeholder replaced by its XML-escaped value. install-autoupdate.sh renders the same
+    /// files, so neither job is defined twice. Returns nil when the template is missing, does not parse
+    /// as a property list, or (with expectingArgument) does not run that program argument.
+    static func renderLaunchAgentTemplate(_ name: String,
+                                          replacements: [(String, String)] = [],
+                                          expectingArgument: String? = nil) -> String? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "plist"),
+              var text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        for (placeholder, value) in replacements {
+            text = text.replacingOccurrences(of: placeholder, with: xmlEscape(value))
+        }
+        guard let parsed = try? PropertyListSerialization.propertyList(from: Data(text.utf8), format: nil) as? [String: Any] else {
+            return nil
+        }
+        if let expected = expectingArgument {
+            guard let args = parsed["ProgramArguments"] as? [String], args.contains(expected) else { return nil }
+        }
+        return text
+    }
+
     private func applyAutoUpdate(_ on: Bool) {
         let path = Self.updaterLaunchAgentPath
         let uid = getuid()
@@ -2926,35 +2947,21 @@ final class PixelModel: ObservableObject {
                 let stateDir = NSHomeDirectory() + "/.local/state/pixel-updater"
                 try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
                 try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
-                let escapedScript = Self.xmlEscape(script)
-                let escapedStateDir = Self.xmlEscape(stateDir)
-                let plist = """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-                <plist version="1.0">
-                <dict>
-                    <key>Label</key>
-                    <string>us.thisness.pixel-updater</string>
-                    <key>ProgramArguments</key>
-                    <array>
-                        <string>/bin/bash</string>
-                        <string>\(escapedScript)</string>
-                    </array>
-                    <key>RunAtLoad</key>
-                    <true/>
-                    <key>StartInterval</key>
-                    <integer>300</integer>
-                    <key>ProcessType</key>
-                    <string>Background</string>
-                    <key>Nice</key>
-                    <integer>10</integer>
-                    <key>StandardOutPath</key>
-                    <string>\(escapedStateDir)/launchd.out.log</string>
-                    <key>StandardErrorPath</key>
-                    <string>\(escapedStateDir)/launchd.err.log</string>
-                </dict>
-                </plist>
-                """
+                // Render the bundled copy of macos/launchagents/us.thisness.pixel-updater.plist, the
+                // same template install-autoupdate.sh renders, so the job is defined in one place.
+                let repoDir = ((script as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+                guard let plist = Self.renderLaunchAgentTemplate(
+                        "us.thisness.pixel-updater",
+                        replacements: [("__REPO_DIR__", repoDir), ("__HOME__", NSHomeDirectory())],
+                        expectingArgument: script) else {
+                    DispatchQueue.main.async {
+                        self.suppressAutoUpdateApply = true
+                        self.autoUpdateEnabled = false
+                        self.suppressAutoUpdateApply = false
+                        self.lastBanner = "Updater LaunchAgent template missing or invalid (rebuild Pixel.app with macos/PixelApp/build.sh)."
+                    }
+                    return
+                }
                 try? plist.write(toFile: path, atomically: true, encoding: .utf8)
                 _ = self.runProcess("/bin/launchctl", arguments: ["bootout", "gui/\(uid)", path], timeoutSec: 4.0)
                 _ = self.runProcess("/bin/launchctl", arguments: ["bootstrap", "gui/\(uid)", path], timeoutSec: 4.0)
@@ -2976,24 +2983,13 @@ final class PixelModel: ObservableObject {
         if on {
             let dir = (path as NSString).deletingLastPathComponent
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0">
-            <dict>
-                <key>Label</key>
-                <string>us.thisness.pixelapp</string>
-                <key>ProgramArguments</key>
-                <array>
-                    <string>/Applications/Pixel.app/Contents/MacOS/Pixel</string>
-                </array>
-                <key>RunAtLoad</key>
-                <true/>
-                <key>AbandonProcessGroup</key>
-                <true/>
-            </dict>
-            </plist>
-            """
+            guard let plist = Self.renderLaunchAgentTemplate("us.thisness.pixelapp") else {
+                Self.log("[login] us.thisness.pixelapp.plist template missing or invalid in the app bundle")
+                DispatchQueue.main.async {
+                    self.lastBanner = "Start at Login template missing (rebuild Pixel.app with macos/PixelApp/build.sh)."
+                }
+                return
+            }
             try? plist.write(toFile: path, atomically: true, encoding: .utf8)
         } else {
             try? FileManager.default.removeItem(atPath: path)

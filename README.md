@@ -259,6 +259,7 @@ For optional 5-minute background auto-updates via LaunchAgent:
 ```bash
 ./macos/install-autoupdate.sh
 ```
+`./macos/install-autoupdate.sh --uninstall` removes that LaunchAgent again. Both LaunchAgents are defined once, in `macos/launchagents/`: `build.sh` copies them into the app bundle, and the app's *Start at Login* and *Auto-Update from GitHub* toggles install those same files.
 An update that arrives while a `scrcpy` mirror window is open is compiled once into `macos/PixelApp/dist` (`build.sh --stage-only`, recorded as `staged_sha` in `~/.local/state/pixel-updater/state.json`); later runs only check whether the window has closed, then deploy that staged bundle (`build.sh --deploy-staged`) instead of compiling again. The Windows updater does the same with `build.ps1 -StageOnly` / `build.ps1 -DeployStaged`.
 
 #### Windows 11
@@ -278,6 +279,7 @@ For optional 5-minute background auto-updates via Scheduled Task:
 ```powershell
 .\install-autoupdate.ps1    # from the pixel\windows folder above
 ```
+`install-autoupdate.ps1` is the only definition of `\PixelWin-Updater`: the app's auto-update toggle runs it with `-RegisterOnly` (register the task without the initial update), and `-Uninstall` removes the task.
 Run PixelWin and these scripts as your normal user; PixelWin refuses to run elevated and registers its scheduled tasks with `RunLevel Limited`. **Upgrading:** older versions registered `\PixelWin-Tray` / `\PixelWin-Updater` with `RunLevel Highest` when started as administrator. The first elevated start of a newer build (for example the old `Highest` tray task at the next logon, or `build.ps1 -RestartTray`) switches both tasks to `Limited` and restarts the tray unelevated. To do it by hand, run `install-autoupdate.ps1` once from an elevated PowerShell, or delete the tasks in Task Scheduler and turn *Start at Login* / auto-update on again.
 
 #### Cross-Platform Headless / Linux MCP Server

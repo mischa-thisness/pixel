@@ -3,15 +3,33 @@
 .SYNOPSIS
     One-time bootstrap to register the \PixelWin-Updater Scheduled Task (5-minute poll + logon)
     and run an immediate build & tray deploy on Windows 11.
+.DESCRIPTION
+    This script is the only definition of the updater task: PixelWin's auto-update toggle runs it
+    with -RegisterOnly. -Uninstall removes the task.
 #>
 param(
-    [int]$IntervalMinutes = 5
+    [int]$IntervalMinutes = 5,
+    # Register the task only, without the initial update and deploy (used by PixelWin's toggle).
+    [switch]$RegisterOnly,
+    # Remove the task.
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
 
 $updateScript = Join-Path $PSScriptRoot 'update.ps1'
 $taskName     = 'PixelWin-Updater'
+
+if ($Uninstall) {
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+        Write-Host "==> Removed Scheduled Task \$taskName."
+    }
+    else {
+        Write-Host "==> Scheduled Task \$taskName is not registered."
+    }
+    return
+}
 
 # Always Limited, even from an elevated shell: update.ps1 and build.ps1 live in this user-writable
 # checkout, so a Highest task would let anything that can edit them run as administrator.
@@ -29,7 +47,9 @@ if ($existing -and [string]$existing.Principal.RunLevel -eq 'Highest') {
 }
 
 $psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$updateScript`""
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $psArgs
+# Absolute path, so the task never resolves powershell.exe through a user-controlled PATH entry.
+$psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+$action = New-ScheduledTaskAction -Execute $psExe -Argument $psArgs
 $triggerLogon = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:USERNAME"
 $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
@@ -55,6 +75,10 @@ Register-ScheduledTask `
     -Principal $principal `
     -Settings $settings `
     -Force | Out-Null
+
+if ($RegisterOnly) {
+    return
+}
 
 Write-Host "==> Running initial update & deploy..."
 & $updateScript -Force

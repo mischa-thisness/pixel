@@ -172,6 +172,11 @@ if [[ "$RECORD_REPO_DIR" -eq 1 ]]; then
   plutil -insert PixelRepoDir -string "$REPO_DIR" "${STAGED_BUNDLE}/Contents/Info.plist"
 fi
 cp "${BUILD_OUT}/AppIcon.icns" "${STAGED_BUNDLE}/Contents/Resources/AppIcon.icns"
+# The app's Start at Login and Auto-Update toggles install these templates, the same files
+# install-autoupdate.sh uses, so each LaunchAgent is defined only in macos/launchagents/.
+cp "${PROJECT_DIR}/../launchagents/us.thisness.pixelapp.plist" \
+   "${PROJECT_DIR}/../launchagents/us.thisness.pixel-updater.plist" \
+   "${STAGED_BUNDLE}/Contents/Resources/"
 chmod +x "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
 
 # Hardened runtime: no DYLD_* injection or unsigned libraries. The entitlements only allow the Apple

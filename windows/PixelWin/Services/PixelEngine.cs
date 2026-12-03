@@ -1884,19 +1884,22 @@ Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger 
             {
                 string? script = ResolveUpdateScriptPath();
                 if (string.IsNullOrWhiteSpace(script)) return false;
-                // Always Limited: update.ps1 and build.ps1 live in the user-writable checkout, so
-                // running them elevated would hand admin rights to anything that can edit them.
-                const string runLevel = "Limited";
-                string escaped = script.Replace("'", "''");
-                string psExe = PowerShellExePath.Replace("'", "''");
-                string ps = $@"
-$action = New-ScheduledTaskAction -Execute '{psExe}' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{escaped}""'
-$t1 = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
-$t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
-$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel {runLevel}
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @($t1, $t2) -Principal $principal -Settings $settings -Force | Out-Null";
-                return RunHiddenPowerShellSync(ps);
+                // windows\install-autoupdate.ps1 is the single definition of the updater task (always
+                // RunLevel Limited); -RegisterOnly skips its initial update and deploy. It gets the
+                // same owner/permission check as update.ps1 before it is run.
+                string installer = Path.Combine(Path.GetDirectoryName(script)!, "install-autoupdate.ps1");
+                if (!File.Exists(installer))
+                {
+                    Log($"[update] {installer} not found");
+                    return false;
+                }
+                string? problem = UpdateScriptTrustProblem(installer);
+                if (problem != null)
+                {
+                    Log($"[update] ignoring {installer}: {problem}");
+                    return false;
+                }
+                return RunHiddenPowerShell(new[] { "-ExecutionPolicy", "Bypass", "-File", installer, "-RegisterOnly" });
             }
             else
             {
@@ -2011,7 +2014,10 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         catch (Exception ex) { return (false, ex.Message); }
     }
 
-    private static bool RunHiddenPowerShellSync(string script)
+    private static bool RunHiddenPowerShellSync(string script) =>
+        RunHiddenPowerShell(new[] { "-Command", script });
+
+    private static bool RunHiddenPowerShell(IEnumerable<string> arguments)
     {
         try
         {
@@ -2026,8 +2032,7 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             psi.ArgumentList.Add("-NonInteractive");
             psi.ArgumentList.Add("-WindowStyle");
             psi.ArgumentList.Add("Hidden");
-            psi.ArgumentList.Add("-Command");
-            psi.ArgumentList.Add(script);
+            foreach (string arg in arguments) psi.ArgumentList.Add(arg);
             using var p = Process.Start(psi);
             if (p == null) return false;
             // Drain both pipes so a chatty script cannot block on a full buffer.

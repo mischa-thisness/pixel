@@ -9,6 +9,21 @@ STATE_DIR="${HOME}/.local/state/pixel-updater"
 TARGET_PLIST="${AGENTS_DIR}/us.thisness.pixel-updater.plist"
 APP_PLIST="${AGENTS_DIR}/us.thisness.pixelapp.plist"
 
+case "${1:-}" in
+  "") ;;
+  --uninstall)
+    # Pixel.app's Auto-Update toggle does the same: unload the agent and delete its plist.
+    launchctl bootout "gui/$(id -u)" "$TARGET_PLIST" 2>/dev/null || true
+    rm -f "$TARGET_PLIST"
+    echo "==> Removed LaunchAgent ${TARGET_PLIST}."
+    exit 0
+    ;;
+  *)
+    echo "usage: $0 [--uninstall]" >&2
+    exit 2
+    ;;
+esac
+
 mkdir -p "$AGENTS_DIR" "$STATE_DIR"
 chmod +x "${REPO_DIR}/macos/update.sh" "${REPO_DIR}/macos/PixelApp/build.sh" "${REPO_DIR}/macos/raycast/pixel-hud.sh"
 
