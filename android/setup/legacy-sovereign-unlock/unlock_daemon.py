@@ -4,7 +4,11 @@ Mac Sovereign 2-of-2 Split-Key Unlock & Auto-Lock Daemon (macOS 27 Golden Gate).
 - Provisioning: Generates K_device (32B) + K_auth (32B) for Pixel/Garmin and K_mac (32B) on Mac.
   Derives K_vault = HKDF-SHA256(K_mac || K_device) and encrypts Mac login password P with AES-256-GCM
   (using OpenSSL via /opt/homebrew/opt/openssl@4/bin/openssl or /usr/bin/openssl / Swift CryptoKit helper)
-  into vault.enc (0600 root:wheel). Neither stolen Mac nor stolen Pixel/Garmin alone can recover P!
+  into /var/db/sovereign-unlock/vault.json (0600 root:wheel). Neither stolen Mac nor stolen Pixel/Garmin
+  alone can recover P! Provisioning must run as root (sudo) so the vault is never user-readable.
+- Install: install_daemon.sh copies this script and the helpers into the root-owned
+  /Library/Application Support/SovereignUnlock; as root, --serve refuses to start when the script, the
+  helpers or the vault directory could be modified by a non-root user.
 - Runtime (listens ONLY on 127.0.0.1:18443 behind private Tailscale HTTPS `tailscale serve`):
   * GET  /health    -> {"ok": true, "locked": <bool>}
   * POST /challenge -> returns 16-byte hex single-use nonce (5s TTL)
@@ -26,19 +30,54 @@ import os
 import secrets
 import socketserver
 import subprocess
+import stat
 import sys
 import time
 from pathlib import Path
 from typing import Dict, Tuple
 
 BASE_DIR = Path(os.environ.get("SOVEREIGN_UNLOCK_BASE_DIR", str(Path(__file__).resolve().parent)))
-VAULT_DIR = Path(os.environ.get("SOVEREIGN_UNLOCK_DIR", str(Path.home() / ".config/sovereign-unlock")))
+VAULT_DIR = Path(os.environ.get("SOVEREIGN_UNLOCK_DIR", "/var/db/sovereign-unlock"))
 VAULT_FILE = VAULT_DIR / "vault.json"
 LOCK_PROBE = BASE_DIR / "bin/lock_state_probe"
 VHID_INJECTOR = BASE_DIR / "bin/vhid_injector"
 CRYPTO_BIN = BASE_DIR / "bin/crypto_gcm"
 
-CONSOLE_UID = int(os.environ.get("SOVEREIGN_CONSOLE_UID", str(os.getuid())))
+
+def _euid() -> int:
+    return os.geteuid() if hasattr(os, "geteuid") else -1
+
+
+CONSOLE_UID = int(os.environ.get("SOVEREIGN_CONSOLE_UID", str(os.getuid() if hasattr(os, "getuid") else -1)))
+
+
+def untrusted_path_problem(path: Path) -> str:
+    """Why a non-root user could replace or modify `path` (or "" when it and every parent are root-owned
+    and not group/other-writable). The root daemon must only execute and read such paths."""
+    # realpath first: /var is itself a root-owned symlink to /private/var on macOS.
+    p = Path(os.path.realpath(path))
+    for part in [p, *p.parents]:
+        try:
+            st = os.lstat(part)
+        except OSError as e:
+            return f"{part}: {e.strerror}"
+        if stat.S_ISLNK(st.st_mode):
+            return f"{part} is a symlink"
+        if st.st_uid != 0:
+            return f"{part} is not owned by root"
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return f"{part} is writable by group or others"
+    return ""
+
+
+def root_install_problems() -> list:
+    """Paths the root daemon would trust although a non-root user could change them."""
+    problems = []
+    for path in (Path(__file__).resolve(), LOCK_PROBE, VHID_INJECTOR, CRYPTO_BIN, VAULT_DIR):
+        why = untrusted_path_problem(path)
+        if why:
+            problems.append(why)
+    return problems
 
 
 def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
@@ -71,8 +110,24 @@ def aes_gcm_open(key_hex: str, nonce_hex: str, ciphertext_hex: str, tag_hex: str
     return json.loads(out)["plaintext"]
 
 
+def write_private_file(path: Path, text: str) -> None:
+    """Atomically replaces `path` with a 0600 file (never follows a planted symlink)."""
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def provision(password: str) -> Dict[str, str]:
-    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    VAULT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(VAULT_DIR, 0o700)
     k_mac = secrets.token_bytes(32)
     k_device = secrets.token_bytes(32)
@@ -90,8 +145,7 @@ def provision(password: str) -> Dict[str, str]:
         "ciphertext_hex": sealed["ciphertext_hex"],
         "tag_hex": sealed["tag_hex"],
     }
-    VAULT_FILE.write_text(json.dumps(vault_doc, indent=2))
-    os.chmod(VAULT_FILE, 0o600)
+    write_private_file(VAULT_FILE, json.dumps(vault_doc, indent=2))
 
     # Return ONLY the device half (K_device + K_auth) for provisioning onto Pixel/Garmin; NEVER store K_device on Mac!
     return {
@@ -285,6 +339,9 @@ def main() -> None:
         self_test()
         return
     if args.provision:
+        if _euid() != 0:
+            print("Run --provision as root (sudo) so the vault in " + str(VAULT_DIR) + " is root-only.", file=sys.stderr)
+            sys.exit(1)
         pw = getpass.getpass("Enter macOS login password (encrypted with 2-of-2 split key; never stored plaintext): ")
         pw2 = getpass.getpass("Confirm password: ")
         if pw != pw2 or not pw:
@@ -298,6 +355,15 @@ def main() -> None:
         print("  K_AUTH_HEX   =", out["k_auth_hex"])
         return
     if args.serve:
+        if _euid() == 0:
+            problems = root_install_problems()
+            if problems:
+                print("[MacSovereignUnlock] Refusing to run as root: a non-root user could change what runs or is read.",
+                      file=sys.stderr)
+                for why in problems:
+                    print("  - " + why, file=sys.stderr)
+                print("  Re-run install_daemon.sh to install into /Library/Application Support/SovereignUnlock.", file=sys.stderr)
+                sys.exit(78)
         with socketserver.TCPServer(("127.0.0.1", args.port), Handler) as httpd:
             print(f"[MacSovereignUnlock] Listening on 127.0.0.1:{args.port} (expose privately via `tailscale serve --https=8443 18443`)")
             httpd.serve_forever()

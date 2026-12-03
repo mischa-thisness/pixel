@@ -58,6 +58,7 @@ jobs:
           bash -n android/setup/finish_pixel_install.sh
           bash -n android/setup/linux-setup.sh
           bash -n android/setup/legacy-sovereign-unlock/install_daemon.sh
+          bash -n android/setup/legacy-sovereign-unlock/uninstall_daemon.sh
           python3 -m py_compile mcp/pixel_mcp.py
           python3 -m py_compile android/termux/bin/mesh
           python3 -m py_compile android/setup/ai-voice-bridge/voice_bridge.py
