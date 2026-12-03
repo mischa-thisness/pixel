@@ -2830,6 +2830,26 @@ def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
     return False, {"ok": False, "error": "clipboard_set_failed", "hint": "Ensure Tasker HTTP (:1821), Termux SSH, or Droidrun Portal is reachable."}
 
 
+def parse_portal_clipboard(out: str) -> Optional[str]:
+    """Value of the `result` key in `content call ... --method get_clipboard` output, else None.
+
+    The output is one Bundle, `Result: Bundle[{result=<text>}]`; the text may itself contain quotes,
+    braces, newlines or the word "error", so it is taken verbatim between `result=` and the final
+    `}]`. A Bundle that leads with an `error` key, has no `result` key, or is not a Bundle at all is
+    a failure. Keep identical to PixelEngine.swift / PixelEngine.cs ParsePortalClipboard."""
+    text = (out or "").rstrip("\r\n")
+    start = text.find("Bundle[{")
+    if start < 0 or not text.endswith("}]"):
+        return None
+    inner = text[start + len("Bundle[{"):-2]
+    if inner.startswith("result="):
+        return inner[len("result="):]
+    if inner.startswith("error="):
+        return None
+    idx = inner.find(", result=")
+    return inner[idx + len(", result="):] if idx >= 0 else None
+
+
 def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     tasker_port = int(cfg.get("tasker_port") or 1821)
@@ -2860,11 +2880,9 @@ def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
     serial = resolve_or_reconnect_adb(allow_discovery=True)
     if serial:
         rc, out, _ = run_adb(["-s", serial, "shell", "content call --uri content://com.droidrun.portal/ --method get_clipboard"], timeout=5.0)
-        idx = out.lower().find("result=")
-        if rc == 0 and idx >= 0:
-            val = out[idx + 7:].strip("}] \n\r\"")
-            if val and "error" not in val.lower():
-                return True, {"ok": True, "tier": "portal", "text": val, "chars": len(val)}
+        val = parse_portal_clipboard(out) if rc == 0 else None
+        if val:
+            return True, {"ok": True, "tier": "portal", "text": val, "chars": len(val)}
 
     return False, {"ok": False, "error": "clipboard_get_failed", "hint": "Device offline or Android background clipboard read requires Tasker/Portal."}
 
@@ -4741,6 +4759,21 @@ def run_self_test() -> int:
             edit_cfg(agent_mask_notification_codes=False)
             assert agent_notification_items(sample_items, load_config())[0]["text"] == "Your login code is 908172"
             edit_cfg(agent_mask_notification_codes=True)
+            # Portal clipboard: the value is taken verbatim, never trimmed or rejected for containing "error"
+            for portal_out, want in (
+                ("Result: Bundle[{result=hello}]\n", "hello"),
+                ('Result: Bundle[{result="quoted" {json: [1]} }]', '"quoted" {json: [1]} '),
+                ("Result: Bundle[{result=terror and error codes}]", "terror and error codes"),
+                ("Result: Bundle[{result=line one\nline two\n}]\r\n", "line one\nline two\n"),
+                ("Result: Bundle[{result=}]", ""),
+                ("Result: Bundle[{error=no clipboard access}]", None),
+                ("Result: Bundle[{error=x, result=y}]", None),
+                ("Result: Bundle[{status=ok, result=abc}]", "abc"),
+                ("Result: null", None),
+                ("Error while accessing provider:com.droidrun.portal", None),
+                ("", None),
+            ):
+                assert parse_portal_clipboard(portal_out) == want, (portal_out, parse_portal_clipboard(portal_out))
             # The package filter runs before the limit: matches past the first `limit` items are still found
             many = [{"id": str(i), "key": str(i), "package": "com.example.chat", "app": "Chat", "title": f"t{i}", "text": "x"} for i in range(6)]
             many += [{"id": "m1", "key": "m1", "package": "com.example.mail", "app": "Mail", "title": "Inbox", "text": "y"}]

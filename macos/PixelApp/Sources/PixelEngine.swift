@@ -2078,6 +2078,24 @@ final class PixelModel: ObservableObject {
         return (false, "Clipboard push failed (ensure Termux sshd :8022 or Tasker :1821 is active).")
     }
 
+    /// Value of the `result` key in `content call ... --method get_clipboard` output, else nil.
+    /// The output is one Bundle, `Result: Bundle[{result=<text>}]`; the text may contain quotes,
+    /// braces, newlines or the word "error", so it is taken verbatim between `result=` and the final
+    /// `}]`. A Bundle that leads with an `error` key, has no `result` key, or is not a Bundle is a
+    /// failure. Keep identical to pixel_mcp.py parse_portal_clipboard / PixelEngine.cs.
+    static func parsePortalClipboard(_ out: String) -> String? {
+        var text = out
+        while let last = text.last, last == "\n" || last == "\r" { text.removeLast() }
+        guard let start = text.range(of: "Bundle[{"), text.hasSuffix("}]") else { return nil }
+        let innerEnd = text.index(text.endIndex, offsetBy: -2)
+        guard start.upperBound <= innerEnd else { return nil }
+        let inner = String(text[start.upperBound..<innerEnd])
+        if inner.hasPrefix("result=") { return String(inner.dropFirst("result=".count)) }
+        if inner.hasPrefix("error=") { return nil }
+        guard let r = inner.range(of: ", result=") else { return nil }
+        return String(inner[r.upperBound...])
+    }
+
     func pullClipboardTextSync() -> (Bool, String, String) {
         if let t = tryTaskerGetClipboard(), !t.isEmpty {
             return (true, t, "Pulled \(t.count) chars from Pixel (Tasker)")
@@ -2091,11 +2109,8 @@ final class PixelModel: ObservableObject {
                 ["-s", serial, "shell", "content call --uri content://com.droidrun.portal/ --method get_clipboard"],
                 timeoutSec: 5.0
             )
-            if rc == 0, let r = out.range(of: "result=", options: .caseInsensitive) {
-                let text = String(out[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "}] \n\r\""))
-                if !text.isEmpty && !text.localizedCaseInsensitiveContains("error") {
-                    return (true, text, "Pulled \(text.count) chars from Pixel (Portal)")
-                }
+            if rc == 0, let text = Self.parsePortalClipboard(out), !text.isEmpty {
+                return (true, text, "Pulled \(text.count) chars from Pixel (Portal)")
             }
         }
         return (false, "", "Pixel clipboard empty (Android 17 background reads need Tasker or foreground Termux).")
@@ -2166,12 +2181,9 @@ final class PixelModel: ObservableObject {
                     ["-s", serial, "shell", "content call --uri content://com.droidrun.portal/ --method get_clipboard"],
                     timeoutSec: 5.0
                 )
-                if rc == 0, let r = out.range(of: "result=", options: .caseInsensitive) {
-                    let text = String(out[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "}] \n\r\""))
-                    if !text.isEmpty && !text.localizedCaseInsensitiveContains("error") {
-                        apply(text, source: "Portal")
-                        return
-                    }
+                if rc == 0, let text = Self.parsePortalClipboard(out), !text.isEmpty {
+                    apply(text, source: "Portal")
+                    return
                 }
             }
             self.showBanner("Pixel clipboard empty (Android 17 background reads need Tasker or foreground Termux).")

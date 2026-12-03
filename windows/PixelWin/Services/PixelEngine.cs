@@ -2042,6 +2042,32 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         return "Clipboard push failed (ensure Termux sshd :8022 or Tasker :1821 is active).";
     }
 
+    /// <summary>
+    /// Value of the <c>result</c> key in <c>content call ... --method get_clipboard</c> output, else null.
+    /// The output is one Bundle, <c>Result: Bundle[{result=&lt;text&gt;}]</c>; the text may contain quotes,
+    /// braces, newlines or the word "error", so it is taken verbatim between <c>result=</c> and the final
+    /// <c>}]</c>. A Bundle that leads with an <c>error</c> key, has no <c>result</c> key, or is not a Bundle
+    /// is a failure. Keep identical to pixel_mcp.py parse_portal_clipboard / PixelEngine.swift.
+    /// </summary>
+    public static string? ParsePortalClipboard(string? output)
+    {
+        string text = (output ?? "").TrimEnd('\r', '\n');
+        int start = text.IndexOf("Bundle[{", StringComparison.Ordinal);
+        if (start < 0 || !text.EndsWith("}]", StringComparison.Ordinal))
+            return null;
+        int innerStart = start + "Bundle[{".Length;
+        int innerEnd = text.Length - 2;
+        if (innerEnd < innerStart)
+            return null;
+        string inner = text[innerStart..innerEnd];
+        if (inner.StartsWith("result=", StringComparison.Ordinal))
+            return inner["result=".Length..];
+        if (inner.StartsWith("error=", StringComparison.Ordinal))
+            return null;
+        int idx = inner.IndexOf(", result=", StringComparison.Ordinal);
+        return idx >= 0 ? inner[(idx + ", result=".Length)..] : null;
+    }
+
     public async Task<(bool Ok, string Text, string Status)> PullClipboardFromPixelAsync()
     {
         // Tier 1: Tasker HTTP (:1821)
@@ -2061,13 +2087,9 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             var (rc, outStr, _) = await RunAdbAsync(
                 new[] { "-s", serial, "shell", "content call --uri content://com.droidrun.portal/ --method get_clipboard" },
                 timeoutMs: 5000).ConfigureAwait(false);
-            int idx = outStr.IndexOf("result=", StringComparison.OrdinalIgnoreCase);
-            if (rc == 0 && idx >= 0)
-            {
-                string val = outStr[(idx + 7)..].Trim('}', ']', ' ', '\n', '\r', '"');
-                if (!string.IsNullOrEmpty(val) && !val.Contains("error", StringComparison.OrdinalIgnoreCase))
-                    return (true, val, $"Pulled {val.Length} chars from Pixel (Portal)");
-            }
+            string? val = rc == 0 ? ParsePortalClipboard(outStr) : null;
+            if (!string.IsNullOrEmpty(val))
+                return (true, val, $"Pulled {val.Length} chars from Pixel (Portal)");
         }
 
         return (false, "", "Pixel clipboard empty (Android 17 background reads need Tasker or foreground Termux).");
