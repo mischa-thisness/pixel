@@ -13,15 +13,21 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: jobs only read the repository. promote-stable alone asks for contents: write.
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Windows WPF Build + MCP Self-Test + Cross-OS Parity + PII Hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: "8.0.x"
 
@@ -119,6 +125,27 @@ jobs:
           print(f"Termux manifest OK: {len(listed)} files")
           PY
 
+      - name: Workflow hardening (actions pinned by commit SHA, read-only default token)
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          bad = []
+          for wf in sorted(Path(".github/workflows").glob("*.y*ml")):
+              txt = wf.read_text(encoding="utf-8")
+              if not re.search(r"^permissions:[ \t]*\r?\n[ \t]+contents:[ \t]*read\b", txt, re.M):
+                  bad.append(f"{wf}: no top-level 'permissions: contents: read'")
+              for i, line in enumerate(txt.splitlines(), 1):
+                  m = re.match(r"\s*(?:-\s*)?uses:\s*([^\s#]+)", line)
+                  if m and not m.group(1).startswith("./") and not re.search(r"@[0-9a-f]{40}$", m.group(1)):
+                      bad.append(f"{wf}:{i}: action not pinned to a full commit SHA: {m.group(1)}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Workflow hardening OK")
+          PY
+
       - name: Zero-PII & Hardcoded Path Hygiene Check
         run: |
           python3 - <<'PY'
@@ -135,6 +162,9 @@ jobs:
               r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}"
               r"|\bAKIA[0-9A-Z]{16}\b|\bxox[abposr]-[A-Za-z0-9-]{10,}"
               r"|\bsk-(?:ant-)?[A-Za-z0-9_-]{32,}"
+              r"|\btskey-(?:auth|api|client|webhook)-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}"
+              r"|\bAIza[0-9A-Za-z_-]{35}\b|\b[rs]k_live_[A-Za-z0-9]{20,}"
+              r"|https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"
               r"|\bconst\s+K_(?:WATCH|AUTH)_HEX\s*=\s*\"(?!REPLACE_WITH_)"
           )
 
@@ -166,7 +196,9 @@ jobs:
     name: macOS Swift Build
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Compile macOS Pixel.app (staged verification)
         run: |
           chmod +x macos/PixelApp/build.sh
@@ -181,10 +213,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: "8.0.x"
 
@@ -243,7 +277,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      # Credentials stay in the checkout here: the job pushes stable with this run's token.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
