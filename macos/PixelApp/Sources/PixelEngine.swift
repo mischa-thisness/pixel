@@ -1047,14 +1047,18 @@ final class PixelModel: ObservableObject {
 
             if let colon = endpoint.lastIndex(of: ":"),
                let port = Int(endpoint[endpoint.index(after: colon)...]) {
-                // Only connect to an advertised endpoint that is the pinned phone or a configured
-                // device host; other services just lend their port to those hosts.
-                if matchesPixel {
-                    if !targets.contains(where: { $0.caseInsensitiveCompare(endpoint) == .orderedSame }) {
-                        targets.insert(endpoint, at: 0)
+                // Only connect to an advertised endpoint on a configured device host (the pinned
+                // phone's own advertisement first). An unconfigured address is never selected, and
+                // connecting to it would hand adb's host authentication to whoever answers there.
+                // Other services just lend their port to the configured hosts.
+                if Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(endpoint), cfg) {
+                    if matchesPixel {
+                        if !targets.contains(where: { $0.caseInsensitiveCompare(endpoint) == .orderedSame }) {
+                            targets.insert(endpoint, at: 0)
+                        }
+                    } else {
+                        Self.addUnique(&targets, endpoint)
                     }
-                } else if Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(endpoint), cfg) {
-                    Self.addUnique(&targets, endpoint)
                 }
                 if !cfg.lanIP.isEmpty { Self.addUnique(&targets, "\(cfg.lanIP):\(port)") }
                 if !cfg.tailscaleIP.isEmpty { Self.addUnique(&targets, "\(cfg.tailscaleIP):\(port)") }

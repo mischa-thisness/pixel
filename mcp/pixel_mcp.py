@@ -1804,13 +1804,16 @@ def resolve_or_reconnect_adb(allow_discovery: bool = False) -> Optional[str]:
         if ":" in endpoint:
             port_s = endpoint.rsplit(":", 1)[1]
             if port_s.isdigit():
-                # Only connect to an advertised endpoint that is the pinned phone or a
-                # configured device host; other services just lend their port to those hosts.
-                if pinned and mdns_instance_matches_pinned(svc, pinned):
-                    if endpoint not in targets:
-                        targets.insert(0, endpoint)
-                elif is_configured_device_host(host_of_endpoint(endpoint), cfg):
-                    add_unique(endpoint)
+                # Only connect to an advertised endpoint on a configured device host (the pinned
+                # phone's own advertisement first). An unconfigured address is never selected, and
+                # connecting to it would hand adb's host authentication to whoever answers there.
+                # Other services just lend their port to the configured hosts.
+                if is_configured_device_host(host_of_endpoint(endpoint), cfg):
+                    if pinned and mdns_instance_matches_pinned(svc, pinned):
+                        if endpoint not in targets:
+                            targets.insert(0, endpoint)
+                    else:
+                        add_unique(endpoint)
                 if lan_ip:
                     add_unique(f"{lan_ip}:{port_s}")
                 if ts_ip:
@@ -4320,6 +4323,29 @@ def run_self_test() -> int:
             assert pick_preferred_serial(dev(mdns_other, "203.0.113.5:5555"), sel_cfg) is None
             assert pick_preferred_serial(dev(mdns_other, "192.168.1.20:41234"), sel_cfg) == "192.168.1.20:41234"
             assert pick_preferred_serial(dev(mdns_other), {}) == mdns_other
+            # Discovery never runs `adb connect` against an unconfigured address, even one that
+            # advertises the pinned phone's mDNS name; the pinned phone on a configured host goes first.
+            disc_saved = {k: globals()[k] for k in ("run_adb", "list_adb_devices_detailed", "load_config")}
+            disc_connects: List[str] = []
+            disc_mdns = ("adb-PINNED01-a1b2c3\t_adb-tls-connect._tcp\t203.0.113.9:37001\n"
+                         "adb-OTHER01-d4e5f6\t_adb-tls-connect._tcp\t203.0.113.10:37002\n"
+                         "adb-PINNED01-a1b2c3\t_adb-tls-connect._tcp\t192.168.1.20:37003\n")
+
+            def _disc_adb(a: List[str], timeout: float = 0.0) -> Tuple[int, str, str]:
+                if a[:2] == ["mdns", "services"]:
+                    return 0, disc_mdns, ""
+                if a and a[0] == "connect":
+                    disc_connects.append(a[1])
+                return 1, "", ""
+            try:
+                globals()["run_adb"] = _disc_adb
+                globals()["list_adb_devices_detailed"] = lambda: ([], [])
+                globals()["load_config"] = lambda: dict(sel_cfg)
+                assert resolve_or_reconnect_adb(allow_discovery=True) is None
+            finally:
+                globals().update(disc_saved)
+            assert disc_connects and disc_connects[0] == "192.168.1.20:37003", disc_connects
+            assert not any(t.startswith("203.0.113.") for t in disc_connects), disc_connects
             assert "cannot connect" in diagnose_adb_devices(True, 1, "", "error: cannot connect to daemon\n")["message"]
             assert parse_adb_device_line("SERIAL0001\tno permissions (udev); see [x]") == ("SERIAL0001", "no permissions")
             assert parse_adb_device_line("* daemon started successfully") is None

@@ -605,15 +605,20 @@ public sealed class PixelEngine : IDisposable
             int colon = endpoint.LastIndexOf(':');
             if (colon > 0 && int.TryParse(endpoint[(colon + 1)..], out int port))
             {
-                // Only connect to an advertised endpoint that is the pinned phone or a configured
-                // device host; other services just lend their port to those hosts.
-                if (matchesPixel)
+                // Only connect to an advertised endpoint on a configured device host (the pinned
+                // phone's own advertisement first). An unconfigured address is never selected, and
+                // connecting to it would hand adb's host authentication to whoever answers there.
+                // Other services just lend their port to the configured hosts.
+                if (IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(endpoint)))
                 {
-                    if (!targets.Contains(endpoint, StringComparer.OrdinalIgnoreCase)) targets.Insert(0, endpoint);
-                }
-                else if (IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(endpoint)))
-                {
-                    AddUnique(targets, endpoint);
+                    if (matchesPixel)
+                    {
+                        if (!targets.Contains(endpoint, StringComparer.OrdinalIgnoreCase)) targets.Insert(0, endpoint);
+                    }
+                    else
+                    {
+                        AddUnique(targets, endpoint);
+                    }
                 }
                 if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{port}");
                 if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{port}");
