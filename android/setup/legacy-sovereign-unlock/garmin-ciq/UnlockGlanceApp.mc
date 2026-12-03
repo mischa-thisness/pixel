@@ -6,7 +6,7 @@
 // properties (that would expose them to the Garmin Connect app and Garmin's servers).
 // On launch (DOWN -> START from #1 Glance) the app only shows "Unlock Mac?"; nothing is sent until
 // START is pressed again on that screen. Then:
-//   1. POST https://<mac>.<tailnet>.ts.net:8443/challenge -> receives 16B single-use nonce
+//   1. POST https://<mac>.<tailnet>.ts.net:8445/challenge -> receives 16B single-use nonce
 //   2. Computes mask = SHA256(K_auth || nonce), masked_share = K_watch XOR mask,
 //      mac = HMAC-SHA256(K_auth, "UNLOCK" || nonce || masked_share) using Toybox.Cryptography
 //   3. POST /unlock -> Mac root LaunchDaemon verifies IOConsoleLocked == true, decrypts 2-of-2 vault,

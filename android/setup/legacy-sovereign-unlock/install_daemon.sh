@@ -52,7 +52,8 @@ BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 xcrun swiftc -O "${SCRIPT_DIR}/crypto_gcm.swift" -o "${BUILD_DIR}/crypto_gcm"
 xcrun swiftc -O "${SCRIPT_DIR}/lock_state_probe.swift" -o "${BUILD_DIR}/lock_state_probe"
-xcrun clang++ -std=c++20 -O2 -framework IOKit -framework CoreFoundation   "${SCRIPT_DIR}/vhid_injector.cpp" -o "${BUILD_DIR}/vhid_injector"
+xcrun clang++ -std=c++20 -O2 -framework IOKit -framework CoreFoundation \
+  "${SCRIPT_DIR}/vhid_injector.cpp" -o "${BUILD_DIR}/vhid_injector"
 # Ad-hoc signature by default; set SOVEREIGN_CODESIGN_IDENTITY to sign with a Developer ID.
 for helper in crypto_gcm lock_state_probe vhid_injector; do
   codesign --force --options runtime --sign "${SOVEREIGN_CODESIGN_IDENTITY:--}" "${BUILD_DIR}/${helper}"
@@ -89,6 +90,8 @@ sudo tee /Library/LaunchDaemons/us.thisness.sovereign-unlock.plist >/dev/null <<
     <string>${INSTALL_DIR}</string>
     <key>SOVEREIGN_CONSOLE_UID</key>
     <string>${CONSOLE_UID}</string>
+    <key>SOVEREIGN_UNLOCK_ALLOW_ANY_LAYOUT</key>
+    <string>${SOVEREIGN_UNLOCK_ALLOW_ANY_LAYOUT:-0}</string>
   </dict>
   <key>ProgramArguments</key>
   <array>
@@ -121,6 +124,11 @@ echo "  1) Provision your 2-of-2 split-key vault interactively as root (never to
 echo "       sudo /usr/bin/python3 -I \"${INSTALL_DIR}/unlock_daemon.py\" --provision"
 echo "     (skip this if an existing vault was moved above)"
 echo "  2) Once Tailscale is signed in, expose privately inside your Tailnet ONLY (Android-trusted Let's Encrypt HTTPS):"
-echo "       /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8443 http://127.0.0.1:18443"
+echo "       /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8445 http://127.0.0.1:18443"
 echo "     (NEVER use 'tailscale funnel' — keep strictly private to your Tailnet!)"
+echo "     Port 8445 on purpose: 8443 is the Pixel Peer Mesh and 8444 BookCast on the same Mac. If an older"
+echo "     version of this script told you to serve the unlock daemon on 8443, move it:"
+echo "       /Applications/Tailscale.app/Contents/MacOS/Tailscale serve status"
+echo "       /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --https=8443 off   # only if 8443 maps to 127.0.0.1:18443"
+echo "     then point the watch app's macBaseUrl at :8445 and re-sideload it."
 echo "  To deploy a newer unlock_daemon.py or helpers later, re-run this script. To remove: ./uninstall_daemon.sh"

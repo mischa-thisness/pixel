@@ -1,6 +1,9 @@
 // vhid_injector.cpp — Zero-Dependency Native ARM64 Karabiner-DriverKit-VirtualHIDDevice v8.8.0 (Protocol v7) Injector
 // Reads password strictly from stdin (NEVER argv), locks RAM with mlock(), wipes with memset_s(),
 // verifies IOKit IOConsoleLocked == true BEFORE waking, BEFORE typing, and BEFORE Return (zero blind-typing leak!).
+// Exit codes: 0 typed + Return, 10 not locked, 11 no stdin, 12-14 virtual HID unavailable,
+//   15/16 unlocked during typing, 17 non-ASCII character, 18 login layout not US/ABC (override:
+//   SOVEREIGN_UNLOCK_ALLOW_ANY_LAYOUT=1), 19 password typed but screen unlocked before Return.
 // Build: clang++ -std=c++20 -O2 -framework IOKit -framework CoreFoundation vhid_injector.cpp -o bin/vhid_injector
 
 #define __STDC_WANT_LIB_EXT1__ 1
@@ -16,6 +19,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -180,6 +184,33 @@ bool waitForKeyboardReady(int fd, int timeout_ms) {
   return false;
 }
 
+// asciiToHid() emits US-ANSI usages, so the password is only typed correctly when the login window
+// uses a US-equivalent layout. Anything else would type a wrong password and burn login attempts.
+std::string loginKeyboardLayout() {
+  // /Library/Preferences/com.apple.HIToolbox.plist: the layout loginwindow uses.
+  CFPropertyListRef v = CFPreferencesCopyValue(CFSTR("AppleCurrentKeyboardLayoutInputSourceID"),
+                                               CFSTR("com.apple.HIToolbox"), kCFPreferencesAnyUser,
+                                               kCFPreferencesAnyHost);
+  if (!v) return "";
+  std::string out;
+  if (CFGetTypeID(v) == CFStringGetTypeID()) {
+    char buf[256];
+    if (CFStringGetCString(static_cast<CFStringRef>(v), buf, sizeof(buf), kCFStringEncodingUTF8)) {
+      out = buf;
+    }
+  }
+  CFRelease(v);
+  return out;
+}
+
+bool layoutSupported(const std::string& id) {
+  if (id.empty()) return true;  // never changed from the macOS default (US / ABC)
+  if (id == "com.apple.keylayout.US" || id == "com.apple.keylayout.ABC") return true;
+  // Opt-in for users whose password only uses keys at the same position on their layout.
+  const char* any = getenv("SOVEREIGN_UNLOCK_ALLOW_ANY_LAYOUT");
+  return any != nullptr && std::string(any) == "1";
+}
+
 bool asciiToHid(char c, uint8_t& mod, uint16_t& code) {
   mod = 0;
   code = 0;
@@ -246,11 +277,24 @@ int main(int argc, char** argv) {
     std::cout << (isConsoleLocked() ? "LOCKED" : "UNLOCKED") << std::endl;
     return isConsoleLocked() ? 0 : 2;
   }
+  if (argc > 1 && std::string(argv[1]) == "--check-layout") {
+    const std::string id = loginKeyboardLayout();
+    const bool ok = layoutSupported(id);
+    std::cout << (id.empty() ? "(default)" : id) << (ok ? " SUPPORTED" : " UNSUPPORTED") << std::endl;
+    return ok ? 0 : 18;
+  }
 
   // Strictly require screen lock BEFORE even touching stdin or socket!
   if (!isConsoleLocked()) {
     std::cerr << "ABORT: Screen is NOT locked (IOConsoleLocked == false). Refusing to inject keys." << std::endl;
     return 10;
+  }
+
+  const std::string layout = loginKeyboardLayout();
+  if (!layoutSupported(layout)) {
+    std::cerr << "ABORT: Login keyboard layout " << layout
+              << " is not US/ABC; the US key map would type a wrong password. Zero keys sent." << std::endl;
+    return 18;
   }
 
   std::string secret;
@@ -331,14 +375,20 @@ int main(int argc, char** argv) {
   }
 
   // Final lock-state verification before Return
+  bool returnSent = false;
   if (isConsoleLocked()) {
     tapKey(fd, seq, 0, kKeyReturn);
+    returnSent = true;
   }
 
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   sendFrame(fd, ++seq, kReqKeyboardTerminate, nullptr, 0);
   close(fd);
   wipe();
+  if (!returnSent) {
+    std::cerr << "ABORT: Screen unlocked before Return; password typed but Return NOT sent." << std::endl;
+    return 19;
+  }
   std::cout << "OK: Unlock sequence injected via Karabiner DriverKit VirtualHIDDevice." << std::endl;
   return 0;
 }

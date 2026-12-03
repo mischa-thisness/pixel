@@ -174,6 +174,14 @@ def run_injector(pw: str) -> Tuple[int, str, str]:
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
+# vhid_injector exit codes (see vhid_injector.cpp). 19 means the password was typed but Return was not
+# sent because the screen unlocked first; it is reported as a failure, never as "unlocked".
+INJECTOR_ERRORS = {
+    10: "screen_not_locked", 11: "no_password", 12: "virtual_hid_unavailable", 13: "virtual_hid_unavailable",
+    14: "virtual_hid_unavailable", 15: "lock_state_changed", 16: "lock_state_changed",
+    17: "unsupported_character", 18: "unsupported_keyboard_layout", 19: "return_not_sent",
+}
+
 RATE_WINDOW_SEC = 300.0
 MAX_UNLOCKS_PER_WINDOW = 3      # authenticated unlock attempts (each one types the password)
 MAX_OUTSTANDING_NONCES = 64
@@ -356,7 +364,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         rc, out, err = run_injector(pw)
         pw = "0" * len(pw)
         if rc != 0:
-            self._send(500, {"error": "vhid_inject_failed", "rc": rc, "stderr": err})
+            self._send(500, {"error": "vhid_inject_failed", "reason": INJECTOR_ERRORS.get(rc, "unknown"),
+                             "rc": rc, "stderr": err})
             return
         self._send(200, {"unlocked": True, "detail": out})
 
@@ -532,7 +541,7 @@ def main() -> None:
                 print("  Re-run install_daemon.sh to install into /Library/Application Support/SovereignUnlock.", file=sys.stderr)
                 sys.exit(78)
         with UnlockServer(("127.0.0.1", args.port), Handler) as httpd:
-            print(f"[MacSovereignUnlock] Listening on 127.0.0.1:{args.port} (expose privately via `tailscale serve --https=8443 18443`)")
+            print(f"[MacSovereignUnlock] Listening on 127.0.0.1:{args.port} (expose privately via `tailscale serve --https=8445 http://127.0.0.1:{args.port}`)")
             httpd.serve_forever()
         return
     ap.print_help()

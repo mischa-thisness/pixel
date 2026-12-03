@@ -4,7 +4,7 @@
      settings.xml for these properties. -->
 <resources>
     <properties>
-        <property id="macBaseUrl" type="string">https://studio-mac.your-tailnet.ts.net:8443</property>
+        <property id="macBaseUrl" type="string">https://studio-mac.your-tailnet.ts.net:8445</property>
         <property id="kWatchHex" type="string">REPLACE_WITH_K_DEVICE_HEX_FROM_PROVISION</property>
         <property id="kAuthHex" type="string">REPLACE_WITH_K_AUTH_HEX_FROM_PROVISION</property>
     </properties>

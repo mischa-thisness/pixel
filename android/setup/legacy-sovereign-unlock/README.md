@@ -25,6 +25,28 @@ When started as root, `unlock_daemon.py --serve` refuses to run (exit 78, see
 `/var/log/sovereign-unlock.err.log`) if the script, a helper or the vault directory is not root-owned
 or is writable by group or others.
 
+## Port
+
+The daemon listens on `127.0.0.1:18443`; expose it inside the tailnet only on HTTPS port **8445**:
+
+```bash
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8445 http://127.0.0.1:18443
+```
+
+8443 is the Pixel Peer Mesh and 8444 BookCast on the same Mac, so the unlock daemon must not use
+either. Never use `tailscale funnel`.
+
+## Keyboard layout
+
+`vhid_injector` types with US-ANSI key codes. It refuses (exit 18, HTTP 500 with
+`"reason": "unsupported_keyboard_layout"`) unless the login window layout in
+`/Library/Preferences/com.apple.HIToolbox.plist` is US or ABC, so a non-US layout never costs you
+failed login attempts. Check with `sudo "/Library/Application Support/SovereignUnlock/bin/vhid_injector" --check-layout`.
+If your password only uses keys that sit at the same place on your layout, install with
+`SOVEREIGN_UNLOCK_ALLOW_ANY_LAYOUT=1 ./install_daemon.sh` to skip the check. When the screen unlocks
+(for example by Touch ID) after the password was typed but before Return, the injector exits 19 and
+the daemon answers 500 `"reason": "return_not_sent"` instead of reporting success.
+
 ## Protocol
 
 | Route | Auth | Result |
@@ -71,3 +93,8 @@ Watch builds from before this change had the keys in `UnlockGlanceApp.mc` itself
 soon as the app opened. Move your two values into `resources/properties.xml`, rebuild and sideload
 again. The phone/watch side of the HTTP protocol is unchanged; `GET /health` no longer returns the
 lock state (use the authenticated `POST /status`).
+
+Earlier versions told you to serve the daemon on tailnet port 8443, which collides with the Peer
+Mesh. Check `tailscale serve status`; if 8443 maps to `127.0.0.1:18443`, run
+`tailscale serve --https=8443 off`, serve it on 8445 as above, set `macBaseUrl` to `:8445` and
+re-sideload the watch app.
