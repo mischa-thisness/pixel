@@ -1204,7 +1204,8 @@ public sealed class PixelAgentServer : IDisposable
                         return (false, new { ok = false, error = "invalid_serial" });
                     if (PixelValidation.IsNetworkSerial(serial) && !cfg.AgentAllowDeviceConfig && !IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(serial), cfg))
                         return (false, new { ok = false, error = "serial_host_not_configured", hint = "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.DeviceConfigHint });
-                    UpdateConfigOnDisk(new JsonObject { ["device_serial"] = serial, ["usb_serial"] = serial }, allowDeviceKeys: true);
+                    var (_, _, pinError) = UpdateConfigOnDisk(new JsonObject { ["device_serial"] = serial, ["usb_serial"] = serial }, allowDeviceKeys: true);
+                    if (pinError != null) return (false, ConfigWriteError(pinError));
                     return (true, new { ok = true, device_serial = serial });
                 }
                 return (false, new { ok = false, error = $"invalid_action: {action}" });
@@ -1663,7 +1664,8 @@ public sealed class PixelAgentServer : IDisposable
                     hosts[alias] = cleanUrl;
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
-                    PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
+                    if (PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode }) is string setError)
+                        return (false, ConfigWriteError(setError));
                     return (true, new { ok = true, alias, url = hosts[alias], hosts = RedactHosts(hosts) });
                 }
                 if (action == "remove_host")
@@ -1672,7 +1674,8 @@ public sealed class PixelAgentServer : IDisposable
                     bool removed = hosts.Remove(alias);
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
-                    PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
+                    if (removed && PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode }) is string removeError)
+                        return (false, ConfigWriteError(removeError));
                     return (true, new { ok = true, alias, removed, hosts = RedactHosts(hosts) });
                 }
                 if (action == "probe_status")
@@ -1736,7 +1739,13 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     if (args["updates"] is not JsonObject updates || updates.Count == 0)
                         return (false, new { ok = false, error = "updates object is required" });
-                    var (applied, rejected) = UpdateConfigOnDisk(updates, allowDeviceKeys: cfg.AgentAllowDeviceConfig);
+                    var (applied, rejected, writeError) = UpdateConfigOnDisk(updates, allowDeviceKeys: cfg.AgentAllowDeviceConfig);
+                    if (writeError != null)
+                    {
+                        // Nothing was written: report the keys that would have been applied as rejected too.
+                        var notWritten = rejected.Concat(applied.Select(kv => kv.Key)).ToList();
+                        return (false, new { ok = false, error = "config_parse_error", detail = writeError, hint = ConfigWriteHint, rejected = notWritten });
+                    }
                     var hints = new List<string>();
                     if (rejected.Any(PixelValidation.IsUserOnlyConfigKey)) hints.Add(PixelValidation.GuardrailConfigHint);
                     if (!cfg.AgentAllowDeviceConfig && rejected.Any(PixelValidation.IsDeviceTargetConfigKey)) hints.Add(PixelValidation.DeviceConfigHint);
@@ -1930,7 +1939,7 @@ public sealed class PixelAgentServer : IDisposable
         return false;
     }
 
-    private (JsonObject Applied, List<string> Rejected) UpdateConfigOnDisk(JsonObject updates, bool allowDeviceKeys = false)
+    private (JsonObject Applied, List<string> Rejected, string? Error) UpdateConfigOnDisk(JsonObject updates, bool allowDeviceKeys = false)
     {
         var applied = new JsonObject();
         var rejected = new List<string>();
@@ -1962,44 +1971,80 @@ public sealed class PixelAgentServer : IDisposable
             else if (kv.Key == "usb_serial") toStore["device_serial"] = clean.DeepClone();
         }
 
-        if (toStore.Count > 0) PersistConfigValues(toStore);
-        return (applied, rejected);
+        string? error = toStore.Count > 0 ? PersistConfigValues(toStore) : null;
+        return (applied, rejected, error);
     }
 
+    private const string ConfigWriteHint = "The config file could not be read back or written, so nothing was changed. Ask the user to fix it.";
+
+    private static object ConfigWriteError(string why) =>
+        new { ok = false, error = "config_parse_error", detail = why, hint = ConfigWriteHint };
+
     /// <summary>
-    /// Merges already-validated values into the config file. Never called while the file is
-    /// invalid: an untrusted file is left for the user to repair, not overwritten.
+    /// Merges already-validated values into the config file (read-modify-write of the raw file).
+    /// The base is the file the loader reads (primary, else the legacy pixel-bridge config, which
+    /// this first write migrates to the primary path), never the effective Config, so defaults and
+    /// the PIXEL_ADB_SERIAL / PIXEL_MCP_PORT overrides are not persisted. An invalid file is left for
+    /// the user to repair, not overwritten, and the previous primary file is kept as config.json.bak.
+    /// Returns null on success, else why nothing was written. Same rule as update_config_file
+    /// (mcp/pixel_mcp.py) and persistConfigValues (Swift).
     /// </summary>
-    private void PersistConfigValues(JsonObject values)
+    private string? PersistConfigValues(JsonObject values)
     {
-        if (_engine.ConfigError != null) return;
+        if (_engine.ConfigError is string loadError) return loadError;
         string path = PixelEngine.ResolvePrimaryConfigPath();
-        JsonObject root = LoadRawConfigObject(path);
+        string source = PixelEngine.ResolveConfigSourcePath();
+        if (!TryReadRawConfigObject(source, out JsonObject root, out string? readError))
+            return readError;
         foreach (var kv in values)
             root[kv.Key] = kv.Value?.DeepClone();
 
-        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-        string tmp = path + ".tmp";
-        File.WriteAllText(tmp, root.ToJsonString(PrettyJson) + "\n", Utf8NoBom);
-        File.Move(tmp, path, overwrite: true);
-        _engine.LoadConfig();
-    }
-
-    private JsonObject LoadRawConfigObject(string path)
-    {
         try
         {
-            if (File.Exists(path) && JsonNode.Parse(File.ReadAllText(path)) is JsonObject o)
-                return o;
+            Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+            if (File.Exists(path))
+                File.Copy(path, path + ".bak", overwrite: true);
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, root.ToJsonString(PrettyJson) + "\n", Utf8NoBom);
+            File.Move(tmp, path, overwrite: true);
         }
-        catch { }
-        return JsonSerializer.SerializeToNode(_engine.Config)?.AsObject() ?? new JsonObject();
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"{path}: not writable ({ex.GetType().Name})";
+        }
+        _engine.LoadConfig();
+        return null;
+    }
+
+    /// <summary>
+    /// Reads one config file as a JSON object and type-checks it like the loader does. A missing
+    /// file is an empty object; a file that does not parse or has a wrongly typed key is an error.
+    /// </summary>
+    private static bool TryReadRawConfigObject(string path, out JsonObject root, out string? error)
+    {
+        root = new JsonObject();
+        error = null;
+        if (!File.Exists(path)) return true;
+        try
+        {
+            string raw = File.ReadAllText(path);
+            if (JsonNode.Parse(raw) is not JsonObject obj)
+                throw new JsonException("top level must be a JSON object");
+            _ = JsonSerializer.Deserialize<PixelBridgeConfig>(raw);
+            root = obj;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"{path}: {ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}";
+            return false;
+        }
     }
 
     private JsonNode BuildRedactedConfigNode()
     {
-        string path = PixelEngine.ResolvePrimaryConfigPath();
-        var raw = LoadRawConfigObject(path);
+        // The file the loader actually reads, so legacy-only setups do not show an empty config.
+        TryReadRawConfigObject(PixelEngine.ResolveConfigSourcePath(), out JsonObject raw, out _);
         return RedactNode(raw) ?? new JsonObject();
     }
 

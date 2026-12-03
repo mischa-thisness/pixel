@@ -623,6 +623,22 @@ def legacy_bridge_config_path() -> Path:
     return Path.home() / ".config" / "pixel-bridge" / "config.json"
 
 
+CONFIG_BACKUP_SUFFIX = ".bak"
+
+
+def config_source_path() -> Path:
+    """
+    The one file the config is read from: the primary config when it exists, else the legacy
+    ~/.config/pixel-bridge/config.json (never with PIXEL_CONFIG_PATH). The files are not merged.
+    Same rule as PixelModel.resolveConfigSourcePath (Swift) and PixelEngine.ResolveConfigSourcePath (C#).
+    """
+    primary = primary_config_path()
+    if primary.exists() or os.environ.get("PIXEL_CONFIG_PATH", "").strip():
+        return primary
+    legacy = legacy_bridge_config_path()
+    return legacy if legacy.exists() else primary
+
+
 def mesh_env_path() -> Path:
     override = os.environ.get("PIXEL_MESH_ENV", "").strip()
     if override:
@@ -691,18 +707,10 @@ def load_config() -> Dict[str, Any]:
     cfg = dict(DEFAULT_CONFIG)
     cfg["mesh_hosts"] = {}
     cfg["mesh_token_origins"] = []
-    primary = primary_config_path()
-    legacy = legacy_bridge_config_path()
+    source = config_source_path()
     error = ""
-    # Read legacy bridge config first only when PIXEL_CONFIG_PATH is not isolated
-    if not os.environ.get("PIXEL_CONFIG_PATH") and legacy.exists():
-        raw, why = read_config_file(legacy)
-        if raw is not None:
-            cfg.update(raw)
-        elif not primary.exists():
-            error = why
-    if primary.exists():
-        raw, why = read_config_file(primary)
+    if source.exists():
+        raw, why = read_config_file(source)
         if raw is not None:
             cfg.update(raw)
         else:
@@ -740,18 +748,54 @@ def load_config() -> Dict[str, Any]:
     return cfg
 
 
-def save_config(cfg: Dict[str, Any]) -> Path:
-    path = primary_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    # Owner-only from the first byte: the file can hold agent_remote_token.
+def _write_private_file(path: Path, data: bytes) -> None:
+    """Write via a temp file and rename, owner-only from the first byte (config files can hold
+    agent_remote_token). The rename replaces a link at `path` instead of writing through it."""
+    tmp = path.with_name(path.name + ".tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
     if os.name != "nt":
         os.chmod(str(tmp), 0o600)
     os.replace(tmp, path)
-    return path
+
+
+def update_config_file(updates: Dict[str, Any]) -> Tuple[Optional[Path], str]:
+    """
+    Merge already-validated values into the config file (read-modify-write of the raw file).
+    The base is the file load_config reads (primary, else the legacy bridge config, which is migrated
+    to the primary path by this first write), never the effective config, so defaults and the
+    PIXEL_ADB_SERIAL / PIXEL_MCP_PORT overrides are not persisted. A file that does not parse or
+    type-check is refused, not overwritten, and the previous primary file is kept as config.json.bak.
+    Returns (path, '') or (None, reason). Same rule as persistConfigValues (Swift) and
+    PersistConfigValues (C#).
+    """
+    primary = primary_config_path()
+    source = config_source_path()
+    base: Dict[str, Any] = {}
+    if source.exists():
+        raw, why = read_config_file(source)
+        if raw is None:
+            return None, why
+        base = raw
+    base.update(updates)
+    try:
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        if primary.exists():
+            _write_private_file(primary.with_name(primary.name + CONFIG_BACKUP_SUFFIX), primary.read_bytes())
+        _write_private_file(primary, (json.dumps(base, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    except OSError as e:
+        return None, f"{primary}: not writable ({e.__class__.__name__})"
+    return primary, ""
+
+
+def config_write_error(why: str) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "config_parse_error",
+        "detail": why,
+        "hint": "The config file could not be read back or written, so nothing was changed. Ask the user to fix it.",
+    }
 
 
 # Value-based redaction for strings under keys that do not look secret (mesh URLs, peer status text):
@@ -3076,9 +3120,9 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
                 return False, {"ok": False, "error": "invalid_serial"}
             if is_network_serial(serial) and not bool(cfg.get("agent_allow_device_config", False)) and not is_configured_device_host(host_of_endpoint(serial), cfg):
                 return False, {"ok": False, "error": "serial_host_not_configured", "hint": "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + DEVICE_CONFIG_HINT}
-            cfg["device_serial"] = serial
-            cfg["usb_serial"] = serial
-            save_config(cfg)
+            saved, why = update_config_file({"device_serial": serial, "usb_serial": serial})
+            if saved is None:
+                return False, config_write_error(why)
             return True, {"ok": True, "device_serial": serial, "note": "Empty string enables automatic first-device detection."}
         return False, {"ok": False, "error": f"invalid_action: {action}"}
 
@@ -3410,15 +3454,20 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
                 return False, {"ok": False, "error": "invalid_url", "hint": "url must look like https://host[:port][/path] (http or https; no credentials, query or fragment)."}
             mh = dict(cfg.get("mesh_hosts") or {})
             mh[alias] = parsed_url[0]
+            saved, why = update_config_file({"mesh_hosts": mh})
+            if saved is None:
+                return False, config_write_error(why)
             cfg["mesh_hosts"] = mh
-            save_config(cfg)
             return True, {"ok": True, "alias": alias, "url": mh[alias], "hosts": redact_secrets(load_mesh_hosts(cfg))}
         if action == "remove_host":
             alias = str(args.get("alias") or "").strip().lower()
             mh = dict(cfg.get("mesh_hosts") or {})
             removed = mh.pop(alias, None) is not None
+            if removed:
+                saved, why = update_config_file({"mesh_hosts": mh})
+                if saved is None:
+                    return False, config_write_error(why)
             cfg["mesh_hosts"] = mh
-            save_config(cfg)
             return True, {"ok": True, "alias": alias, "removed": removed, "hosts": redact_secrets(load_mesh_hosts(cfg))}
         if action == "probe_status":
             alias_filter = str(args.get("alias") or "").strip().lower()
@@ -3449,6 +3498,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             if not isinstance(updates, dict) or not updates:
                 return False, {"ok": False, "error": "updates object is required"}
             applied: Dict[str, Any] = {}
+            to_store: Dict[str, Any] = {}
             rejected: List[str] = []
             allow_device_cfg = bool(cfg.get("agent_allow_device_config", False))
             hints: List[str] = []
@@ -3469,13 +3519,20 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
                 if not ok_val:
                     rejected.append(k)
                     continue
-                cfg[k] = clean
+                to_store[k] = clean
                 if k == "device_serial":
-                    cfg["usb_serial"] = clean
+                    to_store["usb_serial"] = clean
                 elif k == "usb_serial":
-                    cfg["device_serial"] = clean
+                    to_store["device_serial"] = clean
                 applied[k] = clean
-            saved = save_config(cfg) if applied else primary_config_path()
+            saved: Optional[Path] = primary_config_path()
+            if to_store:
+                saved, why = update_config_file(to_store)
+                if saved is None:
+                    fail = config_write_error(why)
+                    fail["rejected"] = rejected + [k for k in applied if k not in rejected]
+                    return False, fail
+                cfg = load_config()
             set_res: Dict[str, Any] = {"ok": True, "path": str(saved), "applied": redact_secrets(applied), "rejected": rejected, "config": redact_secrets(cfg)}
             if hints:
                 set_res["hint"] = " ".join(hints)
@@ -4798,6 +4855,64 @@ def run_self_test() -> int:
             loaded = load_config()
             assert loaded["lan_ip"] == "" and loaded["termux_user"] == "" and loaded["tailscale_ip"] == "100.64.0.20"
 
+            # 2c. Config writes are a read-modify-write of the raw file: no defaults, no env overrides,
+            # unknown keys kept, previous file kept as .bak, an unparseable file refused, legacy migrated.
+            rmw_saved_text = tmp_cfg.read_text(encoding="utf-8")
+            rmw_bak = tmp_cfg.with_name(tmp_cfg.name + CONFIG_BACKUP_SUFFIX)
+            sparse = {"agent_tool_profile": "full", "agent_remote_token": "super-secret-test-token", "agent_allow_device_config": True,
+                      "lan_ip": "192.168.1.20", "some_future_key": [1, 2]}
+            tmp_cfg.write_text(json.dumps(sparse), encoding="utf-8")
+            sparse_text = tmp_cfg.read_text(encoding="utf-8")
+            old_serial_env, old_port_env = os.environ.get("PIXEL_ADB_SERIAL"), os.environ.get("PIXEL_MCP_PORT")
+            os.environ["PIXEL_ADB_SERIAL"] = "ENVSERIAL01"
+            os.environ["PIXEL_MCP_PORT"] = "18999"
+            try:
+                assert load_config()["device_serial"] == "ENVSERIAL01" and load_config()["agent_mcp_port"] == 18999
+                rmw_res = call_tool("pixel_config", {"action": "set", "updates": {"adb_port": 5558}})
+                assert rmw_res["applied"] == {"adb_port": 5558}, rmw_res
+                assert json.loads(tmp_cfg.read_text(encoding="utf-8")) == {**sparse, "adb_port": 5558}, \
+                    "only the file contents plus the update are written: no defaults, no env overrides"
+                assert rmw_bak.read_text(encoding="utf-8") == sparse_text, "the previous file is kept as config.json.bak"
+                assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "USBSERIAL02"})["ok"] is True
+                pinned_doc = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+                assert pinned_doc["device_serial"] == "USBSERIAL02" and "agent_mcp_port" not in pinned_doc
+            finally:
+                for env_k, env_v in (("PIXEL_ADB_SERIAL", old_serial_env), ("PIXEL_MCP_PORT", old_port_env)):
+                    if env_v is None:
+                        os.environ.pop(env_k, None)
+                    else:
+                        os.environ[env_k] = env_v
+            # The file broke after it was loaded: the write is refused and the file left as it is
+            tmp_cfg.write_text("{ broken", encoding="utf-8")
+            broken_path, broken_why = update_config_file({"adb_port": 5559})
+            assert broken_path is None and broken_why and tmp_cfg.read_text(encoding="utf-8") == "{ broken"
+            tmp_cfg.write_text(json.dumps({**sparse, "adb_port": "5555"}), encoding="utf-8")
+            assert update_config_file({"lan_ip": "192.168.1.22"})[0] is None, "a type error in the file refuses the write"
+            # Legacy-only setup: the first write migrates the legacy settings into the primary file
+            legacy_dir = Path(td) / "legacy-home"
+            legacy_dir.mkdir()
+            legacy_file = legacy_dir / "pixel-bridge.json"
+            primary_file = legacy_dir / "pixel" / "config.json"
+            legacy_file.write_text(json.dumps({"lan_ip": "192.168.1.30", "termux_user": "u0_a100", "agent_remote_token": "legacy-test-token"}), encoding="utf-8")
+            real_primary, real_legacy = primary_config_path, legacy_bridge_config_path
+            saved_cfg_env = os.environ.pop("PIXEL_CONFIG_PATH")
+            globals()["primary_config_path"] = lambda: primary_file
+            globals()["legacy_bridge_config_path"] = lambda: legacy_file
+            try:
+                assert config_source_path() == legacy_file and load_config()["lan_ip"] == "192.168.1.30"
+                migrated_path, migrated_why = update_config_file({"adb_port": 5560})
+                assert migrated_path == primary_file and not migrated_why, migrated_why
+                migrated = json.loads(primary_file.read_text(encoding="utf-8"))
+                assert migrated == {"lan_ip": "192.168.1.30", "termux_user": "u0_a100", "agent_remote_token": "legacy-test-token", "adb_port": 5560}
+                assert config_source_path() == primary_file and load_config()["termux_user"] == "u0_a100", "legacy settings survive the first write"
+                assert legacy_file.exists(), "the legacy file is left in place"
+            finally:
+                globals()["primary_config_path"] = real_primary
+                globals()["legacy_bridge_config_path"] = real_legacy
+                os.environ["PIXEL_CONFIG_PATH"] = saved_cfg_env
+            tmp_cfg.write_text(rmw_saved_text, encoding="utf-8")
+            load_config()
+
             # 3. Safe /sdcard/ path traversal block
             trav = handle_jsonrpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "pixel_files", "arguments": {"action": "list", "remote_path": "/sdcard/../../etc"}}})
             assert trav and trav["result"]["isError"]
@@ -5126,10 +5241,12 @@ def run_self_test() -> int:
                 saved_cfg_env = os.environ.get("PIXEL_CONFIG_PATH", "")
                 os.environ["PIXEL_CONFIG_PATH"] = str(Path(td) / "perm-check" / "config.json")
                 try:
-                    written = save_config({"agent_remote_token": "x" * 40})
+                    written, _ = update_config_file({"agent_remote_token": "x" * 40})
+                    assert written is not None and update_config_file({"adb_port": 5561})[0] == written
                     assert json.loads(written.read_text(encoding="utf-8"))["agent_remote_token"] == "x" * 40
                     if os.name != "nt":
-                        assert stat.S_IMODE(os.stat(written).st_mode) == 0o600, "save_config must write owner-only"
+                        assert stat.S_IMODE(os.stat(written).st_mode) == 0o600, "config writes must be owner-only"
+                        assert stat.S_IMODE(os.stat(str(written) + CONFIG_BACKUP_SUFFIX).st_mode) == 0o600, "the .bak holds the token too"
                         os.chmod(written, 0o644)
                         _stderr_perm = sys.stderr
                         sys.stderr = open(os.devnull, "w", encoding="utf-8")
@@ -5561,6 +5678,7 @@ def run_self_test() -> int:
             print("[PASS] tool profile: read_only by default and fail-closed; acting tools refused, reads allowed; user-only")
             print("[PASS] untrusted content: notification/clipboard/UI XML/command/mesh text returned in a labelled envelope")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
+            print("[PASS] config writes: raw file + update only (no defaults or env overrides), .bak kept, bad file refused, legacy migrated")
             print("[PASS] tool arguments: wrong types and ranges are invalid_arguments tool errors; a failing request never ends the stdio loop")
             print("[PASS] stdio: UTF-8 in and out regardless of the locale code page")
             print("[PASS] stdio proxy: desktop 400/401/403/503 refusals become JSON-RPC errors (-32001) for the request id")

@@ -159,6 +159,20 @@ public sealed class PixelEngine : IDisposable
     }
 
     /// <summary>
+    /// The one file the config is read from: the primary config when it exists, else the legacy
+    /// ~/.config/pixel-bridge/config.json (never with PIXEL_CONFIG_PATH). The files are not merged.
+    /// Writes start from this file too, so the first write migrates a legacy config to the primary
+    /// path. Same rule as config_source_path (mcp/pixel_mcp.py) and resolveConfigSourcePath (Swift).
+    /// </summary>
+    public static string ResolveConfigSourcePath()
+    {
+        string primary = ResolvePrimaryConfigPath();
+        bool hasEnvOverride = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PIXEL_CONFIG_PATH"));
+        if (File.Exists(primary) || hasEnvOverride) return primary;
+        return File.Exists(BridgeConfigPath) ? BridgeConfigPath : primary;
+    }
+
+    /// <summary>
     /// Guardrail values used when the config file exists but cannot be trusted (unreadable, not
     /// valid JSON, or a value of the wrong type). Never fall back to the permissive defaults.
     /// </summary>
@@ -184,11 +198,8 @@ public sealed class PixelEngine : IDisposable
         string? pathToRead = null;
         try
         {
-            string primary = ResolvePrimaryConfigPath();
-            bool hasEnvOverride = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PIXEL_CONFIG_PATH"));
-            pathToRead = File.Exists(primary)
-                ? primary
-                : (!hasEnvOverride && File.Exists(BridgeConfigPath) ? BridgeConfigPath : null);
+            string source = ResolveConfigSourcePath();
+            pathToRead = File.Exists(source) ? source : null;
 
             if (pathToRead != null)
             {

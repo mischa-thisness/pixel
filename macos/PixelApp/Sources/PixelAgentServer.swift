@@ -1057,7 +1057,8 @@ final class PixelAgentServer: @unchecked Sendable {
                 if PixelValidation.isNetworkSerial(serial) && !cfg.agentAllowDeviceConfig && !Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(serial), cfg) {
                     return (false, ["ok": false, "error": "serial_host_not_configured", "hint": "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.deviceConfigHint])
                 }
-                _ = updateConfigOnDisk(["device_serial": serial, "usb_serial": serial], allowDeviceKeys: true)
+                let (_, _, pinError) = updateConfigOnDisk(["device_serial": serial, "usb_serial": serial], allowDeviceKeys: true)
+                if let pinError { return (false, Self.configWriteError(pinError)) }
                 return (true, ["ok": true, "device_serial": serial])
             default:
                 return (false, ["ok": false, "error": "invalid_action: \(action)"])
@@ -1461,12 +1462,16 @@ final class PixelAgentServer: @unchecked Sendable {
                     return (false, ["ok": false, "error": "invalid_url", "hint": "url must look like https://host[:port][/path] (http or https; no credentials, query or fragment)."])
                 }
                 hosts[alias] = parsedUrl.normalized
-                persistConfigValues(["mesh_hosts": hosts])
+                if let writeError = persistConfigValues(["mesh_hosts": hosts]) {
+                    return (false, Self.configWriteError(writeError))
+                }
                 return (true, ["ok": true, "alias": alias, "url": parsedUrl.normalized, "hosts": Self.redactSecrets(hosts)])
             case "remove_host":
                 let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let removed = hosts.removeValue(forKey: alias) != nil
-                persistConfigValues(["mesh_hosts": hosts])
+                if removed, let writeError = persistConfigValues(["mesh_hosts": hosts]) {
+                    return (false, Self.configWriteError(writeError))
+                }
                 return (true, ["ok": true, "alias": alias, "removed": removed, "hosts": Self.redactSecrets(hosts)])
             case "probe_status":
                 let flt = ((args["alias"] as? String) ?? "").lowercased()
@@ -1532,7 +1537,13 @@ final class PixelAgentServer: @unchecked Sendable {
                 guard let updates = args["updates"] as? [String: Any], !updates.isEmpty else {
                     return (false, ["ok": false, "error": "updates object is required"])
                 }
-                let (applied, rejected) = updateConfigOnDisk(updates, allowDeviceKeys: cfg.agentAllowDeviceConfig)
+                let (applied, rejected, writeError) = updateConfigOnDisk(updates, allowDeviceKeys: cfg.agentAllowDeviceConfig)
+                if let writeError {
+                    // Nothing was written: report the keys that would have been applied as rejected too.
+                    var failure = Self.configWriteError(writeError)
+                    failure["rejected"] = rejected + applied.keys.sorted()
+                    return (false, failure)
+                }
                 var setResult: [String: Any] = [
                     "ok": true,
                     "path": PixelModel.resolvePrimaryConfigPath(),
@@ -1559,17 +1570,29 @@ final class PixelAgentServer: @unchecked Sendable {
 
     // MARK: - Config Persistence & Redaction
 
-    private func loadRawConfigDict() -> [String: Any] {
-        let path = PixelModel.resolvePrimaryConfigPath()
-        if let data = FileManager.default.contents(atPath: path),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            return obj
+    /// Reads one config file as a JSON object and type-checks it like the loader does. A missing
+    /// file is an empty object; a file that does not parse or has a wrongly typed key is an error.
+    private static func readRawConfigDict(_ path: String) -> (dict: [String: Any]?, error: String?) {
+        guard FileManager.default.fileExists(atPath: path) else { return ([:], nil) }
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (nil, "\(path): not readable as a JSON object")
         }
-        return [:]
+        if let typeError = PixelValidation.configTypeError(obj) {
+            return (nil, "\(path): \(typeError)")
+        }
+        return (obj, nil)
     }
 
     private func buildRedactedConfig() -> Any {
-        Self.redactSecrets(loadRawConfigDict())
+        // The file the loader actually reads, so legacy-only setups do not show an empty config.
+        Self.redactSecrets(Self.readRawConfigDict(PixelModel.resolveConfigSourcePath()).dict ?? [:])
+    }
+
+    private static let configWriteHint = "The config file could not be read back or written, so nothing was changed. Ask the user to fix it."
+
+    private static func configWriteError(_ why: String) -> [String: Any] {
+        ["ok": false, "error": "config_parse_error", "detail": why, "hint": configWriteHint]
     }
 
     private static var capturesDir: String {
@@ -1708,7 +1731,7 @@ final class PixelAgentServer: @unchecked Sendable {
         }
     }
 
-    private func updateConfigOnDisk(_ updates: [String: Any], allowDeviceKeys: Bool = false) -> ([String: Any], [String]) {
+    private func updateConfigOnDisk(_ updates: [String: Any], allowDeviceKeys: Bool = false) -> ([String: Any], [String], String?) {
         var applied: [String: Any] = [:]
         var rejected: [String] = []
         var toStore: [String: Any] = [:]
@@ -1733,26 +1756,49 @@ final class PixelAgentServer: @unchecked Sendable {
             if k == "device_serial" { toStore["usb_serial"] = clean }
             else if k == "usb_serial" { toStore["device_serial"] = clean }
         }
-        if !toStore.isEmpty { persistConfigValues(toStore) }
-        return (applied, rejected)
+        let writeError = toStore.isEmpty ? nil : persistConfigValues(toStore)
+        return (applied, rejected, writeError)
     }
 
-    /// Merges already-validated values into the config file. Never called while the file is
-    /// invalid: an untrusted file is left for the user to repair, not overwritten.
-    private func persistConfigValues(_ values: [String: Any]) {
-        if model?.currentConfigError() != nil { return }
+    /// Merges already-validated values into the config file (read-modify-write of the raw file).
+    /// The base is the file the loader reads (primary, else the legacy pixel-bridge config, which this
+    /// first write migrates to the primary path), never the effective config, so defaults and the
+    /// PIXEL_ADB_SERIAL / PIXEL_MCP_PORT overrides are not persisted. An invalid file is left for the
+    /// user to repair, not overwritten, and the previous primary file is kept as config.json.bak.
+    /// Returns nil on success, else why nothing was written. Same rule as update_config_file
+    /// (mcp/pixel_mcp.py) and PersistConfigValues (C#).
+    @discardableResult
+    private func persistConfigValues(_ values: [String: Any]) -> String? {
+        if let loadError = model?.currentConfigError() { return loadError }
         let path = PixelModel.resolvePrimaryConfigPath()
-        var root = loadRawConfigDict()
+        let (base, readError) = Self.readRawConfigDict(PixelModel.resolveConfigSourcePath())
+        guard var root = base else { return readError ?? "\(path): not readable" }
         for (k, v) in values { root[k] = v }
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
-            // The file can hold agent_remote_token: keep it owner-only.
-            if (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil {
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-            }
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) else {
+            return "\(path): values could not be encoded as JSON"
         }
+        if let old = FileManager.default.contents(atPath: path), !Self.writePrivateFile(path + ".bak", old) {
+            return "\(path).bak: not writable"
+        }
+        guard Self.writePrivateFile(path, data) else { return "\(path): not writable" }
         model?.loadConfig()
+        return nil
+    }
+
+    /// Writes through a temp file created owner-only (the config can hold agent_remote_token) and
+    /// renamed over `path`, so a link at `path` is replaced rather than written through.
+    private static func writePrivateFile(_ path: String, _ data: Data) -> Bool {
+        let tmp = path + ".tmp"
+        let fm = FileManager.default
+        try? fm.removeItem(atPath: tmp)
+        guard fm.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
+        guard Darwin.rename(tmp, path) == 0 else {
+            try? fm.removeItem(atPath: tmp)
+            return false
+        }
+        return true
     }
 
     /// Value-based redaction for strings under keys that do not look secret (mesh URLs, peer status text):

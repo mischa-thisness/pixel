@@ -473,12 +473,22 @@ final class PixelModel: ObservableObject {
         return NSHomeDirectory() + "/.config/pixel/config.json"
     }
 
-    func loadConfig() {
-        let primaryPath = Self.resolvePrimaryConfigPath()
+    /// The one file the config is read from: the primary config when it exists, else the legacy
+    /// ~/.config/pixel-bridge/config.json (never with PIXEL_CONFIG_PATH). The files are not merged.
+    /// Writes start from this file too, so the first write migrates a legacy config to the primary
+    /// path. Same rule as config_source_path (mcp/pixel_mcp.py) and ResolveConfigSourcePath (C#).
+    static func resolveConfigSourcePath() -> String {
+        let primaryPath = resolvePrimaryConfigPath()
         let legacyPath = NSHomeDirectory() + "/.config/pixel-bridge/config.json"
         let hasEnvOverride = !(ProcessInfo.processInfo.environment["PIXEL_CONFIG_PATH"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let fm = FileManager.default
-        let cfgPath = fm.fileExists(atPath: primaryPath) ? primaryPath : (!hasEnvOverride && fm.fileExists(atPath: legacyPath) ? legacyPath : primaryPath)
+        if fm.fileExists(atPath: primaryPath) || hasEnvOverride { return primaryPath }
+        return fm.fileExists(atPath: legacyPath) ? legacyPath : primaryPath
+    }
+
+    func loadConfig() {
+        let fm = FileManager.default
+        let cfgPath = Self.resolveConfigSourcePath()
 
         var cfg = PixelBridgeConfig()
         var configError: String? = nil
