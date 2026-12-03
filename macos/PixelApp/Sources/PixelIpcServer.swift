@@ -222,7 +222,8 @@ final class PixelIpcServer {
         }
         let cmdLine = normalizedArgs.joined(separator: " ")
 
-        // 1. Try talking to the running menu bar instance via Unix domain socket
+        // 1. Try talking to the running menu bar instance via Unix domain socket. Once the command
+        //    has been sent it is never re-run standalone: a timeout or dropped reply is an error.
         if let reply = tryCallSocket(cmdLine) {
             writeStdout(reply)
             return reply.uppercased().hasPrefix("ERROR:") ? 1 : 0
@@ -253,14 +254,28 @@ final class PixelIpcServer {
         return connRc == 0 && peerIsCurrentUser(fd)
     }
 
+    /// Seconds the CLI waits for Pixel.app's reply. Longer than the slowest command path (device
+    /// discovery with an offline phone: adb, mDNS, dns-sd, two connects, about 22 s).
+    private static func cliReplyTimeoutSeconds() -> Int {
+        if let raw = ProcessInfo.processInfo.environment["PIXEL_CLI_TIMEOUT"],
+           let s = Int(raw.trimmingCharacters(in: .whitespaces)), s > 0, s <= 3600 {
+            return s
+        }
+        return 60
+    }
+
+    /// nil only when Pixel.app (running as this user) could not be reached, so the caller may run the
+    /// command itself. After the command was sent, a timeout or a dropped connection returns an
+    /// "ERROR:" reply instead, because the app may still be running it.
     private static func tryCallSocket(_ cmdLine: String) -> String? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 
+        let replyTimeout = cliReplyTimeoutSeconds()
         var one: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        setSocketTimeouts(fd: fd, recvSec: 15, sendSec: 3)
+        setSocketTimeouts(fd: fd, recvSec: replyTimeout, sendSec: 3)
 
         guard isPrivateDir(socketDir), var addr = makeUnixAddress(socketPath) else { return nil }
         let connRc = withUnsafePointer(to: &addr) { ptr in
@@ -272,22 +287,36 @@ final class PixelIpcServer {
         // Only send commands (and read replies) when Pixel.app itself, running as this user, answers.
         guard peerIsCurrentUser(fd) else { return nil }
 
-        guard let payload = (cmdLine + "\n").data(using: .utf8),
-              writeAll(fd: fd, data: payload) else {
-            return nil
+        guard let payload = (cmdLine + "\n").data(using: .utf8) else { return nil }
+        guard writeAll(fd: fd, data: payload) else {
+            return "ERROR: could not send the command to Pixel.app (errno=\(errno)). See \(PixelModel.logPath)\n"
         }
 
         var respData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
+        var readErrno: Int32 = 0
         while true {
             let n = Darwin.read(fd, &buf, buf.count)
             if n > 0 {
                 respData.append(buf, count: n)
+            } else if n < 0 && errno == EINTR {
+                continue
             } else {
+                if n < 0 { readErrno = errno }
                 break
             }
         }
-        return String(data: respData, encoding: .utf8)
+        if readErrno == EAGAIN || readErrno == EWOULDBLOCK {
+            return "ERROR: Pixel.app did not answer within \(replyTimeout) s; the command may still be running there. " +
+                "Set PIXEL_CLI_TIMEOUT to wait longer. See \(PixelModel.logPath)\n"
+        }
+        if readErrno != 0 {
+            return "ERROR: the connection to Pixel.app failed before it replied (errno=\(readErrno)). See \(PixelModel.logPath)\n"
+        }
+        guard !respData.isEmpty else {
+            return "ERROR: Pixel.app closed the connection without a reply. See \(PixelModel.logPath)\n"
+        }
+        return String(decoding: respData, as: UTF8.self)
     }
 
     private static func runStandaloneCli(_ args: [String]) -> Int32 {

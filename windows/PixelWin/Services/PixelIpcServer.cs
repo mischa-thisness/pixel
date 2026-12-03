@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -28,9 +29,17 @@ public sealed class PixelIpcServer : IDisposable
         "--desk-presence", "--update", "--doctor", "--mcp", "--mcp-config", "--help", "-h"
     };
 
+    /// <summary>Pipe instances: one listening plus the clients being served concurrently.</summary>
+    private const int MaxPipeInstances = 8;
+    private const double DefaultCliReplyTimeoutSeconds = 60;
+
     private readonly Func<string, Task<string>> _handler;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loopTask;
+    // Guards _activeClients together with pipe creation and disposal, so the decision "a connected
+    // instance still holds the name, a non-first instance is safe" cannot race a client finishing.
+    private readonly object _instanceLock = new();
+    private int _activeClients;
 
     public PixelIpcServer(Func<string, Task<string>> handler)
     {
@@ -71,7 +80,7 @@ public sealed class PixelIpcServer : IDisposable
         return NamedPipeServerStreamAcl.Create(
             PipeName,
             PipeDirection.InOut,
-            4,
+            MaxPipeInstances,
             PipeTransmissionMode.Byte,
             options,
             0,
@@ -81,25 +90,34 @@ public sealed class PixelIpcServer : IDisposable
 
     private async Task ListenLoopAsync()
     {
-        var reqBuf = new byte[1024];
         // One listening instance is always held, so the pipe name never lapses between clients. When
-        // none is held, the next one must be the first instance of the name.
+        // no instance (listening or connected) is held, the next one must be the first instance of the name.
         NamedPipeServerStream? listening = null;
         int firstInstanceFailures = 0;
         while (!_cts.IsCancellationRequested)
         {
-            NamedPipeServerStream? pipe = null;
             try
             {
                 if (listening == null)
                 {
+                    bool first = true;
                     try
                     {
-                        listening = CreateSecuredPipe(firstInstance: true);
+                        lock (_instanceLock)
+                        {
+                            first = _activeClients == 0;
+                            listening = CreateSecuredPipe(firstInstance: first);
+                        }
                         firstInstanceFailures = 0;
                     }
                     catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException)
                     {
+                        if (!first)
+                        {
+                            // Every instance is busy serving a client; wait for one to finish.
+                            await Task.Delay(200, _cts.Token);
+                            continue;
+                        }
                         // Another process holds \\.\pipe\PixelWin_IPC_v1 (an exiting tray, or a squatter),
                         // or the user SID is unknown. Fail closed and retry slowly.
                         if (++firstInstanceFailures == 1 || firstInstanceFailures % 30 == 0)
@@ -109,31 +127,22 @@ public sealed class PixelIpcServer : IDisposable
                     }
                 }
 
-                pipe = listening;
+                NamedPipeServerStream pipe = listening;
                 listening = null;
-                await pipe.WaitForConnectionAsync(_cts.Token);
-                try { listening = CreateSecuredPipe(firstInstance: false); } catch { listening = null; }
-
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                readCts.CancelAfter(3000);
-
-                using var reqMs = new MemoryStream();
-                while (reqMs.Length < 4096)
+                try
                 {
-                    int n = await pipe.ReadAsync(reqBuf, 0, reqBuf.Length, readCts.Token);
-                    if (n <= 0) break;
-                    reqMs.Write(reqBuf, 0, n);
-                    if (Array.IndexOf(reqBuf, (byte)'\n', 0, n) >= 0) break;
+                    await pipe.WaitForConnectionAsync(_cts.Token);
+                }
+                catch
+                {
+                    await pipe.DisposeAsync();
+                    throw;
                 }
 
-                string cmd = Utf8NoBom.GetString(reqMs.ToArray()).Trim();
-                if (!string.IsNullOrEmpty(cmd))
-                {
-                    string reply = await _handler(cmd);
-                    byte[] outBytes = Utf8NoBom.GetBytes(reply + "\n");
-                    await pipe.WriteAsync(outBytes, 0, outBytes.Length, _cts.Token);
-                    await pipe.FlushAsync(_cts.Token);
-                }
+                // Serve each client on its own task so a slow command (device discovery can take
+                // 20 s) never blocks the next CLI call, then offer the next instance right away.
+                lock (_instanceLock) _activeClients++;
+                _ = Task.Run(() => ServeClientAsync(pipe));
             }
             catch (OperationCanceledException)
             {
@@ -144,12 +153,55 @@ public sealed class PixelIpcServer : IDisposable
                 PixelEngine.Log($"[ipc] error: {ex.Message}");
                 try { await Task.Delay(100, _cts.Token); } catch (OperationCanceledException) { break; }
             }
-            finally
-            {
-                if (pipe != null) await pipe.DisposeAsync();
-            }
         }
         if (listening != null) await listening.DisposeAsync();
+    }
+
+    private async Task ServeClientAsync(NamedPipeServerStream pipe)
+    {
+        try
+        {
+            var reqBuf = new byte[1024];
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            readCts.CancelAfter(3000);
+
+            using var reqMs = new MemoryStream();
+            while (reqMs.Length < 4096)
+            {
+                int n = await pipe.ReadAsync(reqBuf, 0, reqBuf.Length, readCts.Token);
+                if (n <= 0) break;
+                reqMs.Write(reqBuf, 0, n);
+                if (Array.IndexOf(reqBuf, (byte)'\n', 0, n) >= 0) break;
+            }
+
+            string cmd = Utf8NoBom.GetString(reqMs.ToArray()).Trim();
+            if (!string.IsNullOrEmpty(cmd))
+            {
+                string reply = await _handler(cmd);
+                byte[] outBytes = Utf8NoBom.GetBytes(reply + "\n");
+                await pipe.WriteAsync(outBytes, 0, outBytes.Length, _cts.Token);
+                await pipe.FlushAsync(_cts.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+            // The server is shutting down.
+        }
+        catch (Exception ex)
+        {
+            PixelEngine.Log($"[ipc] error: {ex.Message}");
+        }
+        finally
+        {
+            lock (_instanceLock)
+            {
+                try { pipe.Dispose(); } catch { }
+                _activeClients--;
+            }
+        }
     }
 
     /// <summary>
@@ -225,11 +277,16 @@ public sealed class PixelIpcServer : IDisposable
         string cmdLine = string.Join(" ", args.Select((a, idx) =>
             idx == 0 && a.StartsWith("--", StringComparison.Ordinal) ? a[2..] : a));
 
-        // 1. Try talking to the running tray instance via Named Pipe
-        if (TryCallPipe(cmdLine, out string pipeOut))
+        // 1. Try talking to the running tray instance via Named Pipe. Once the command has been sent
+        //    it is never re-run standalone (toggles would flip twice): a timeout or a dropped reply is an error.
+        switch (TryCallPipe(cmdLine, out string pipeOut))
         {
-            WriteStdout(pipeOut);
-            return pipeOut.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            case PipeCallResult.Replied:
+                WriteStdout(pipeOut);
+                return pipeOut.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            case PipeCallResult.Failed:
+                WriteStdout(pipeOut + "\n");
+                return 1;
         }
 
         // 2. Fallback when PixelWin tray is not yet running:
@@ -241,42 +298,87 @@ public sealed class PixelIpcServer : IDisposable
         return Task.Run(() => RunStandaloneCliAsync(args)).GetAwaiter().GetResult();
     }
 
-    private static bool TryCallPipe(string cmdLine, out string response)
+    private enum PipeCallResult
     {
-        response = "";
+        /// <summary>No trusted tray answered the connect; the caller may run the command itself.</summary>
+        NotServed,
+        /// <summary>The tray replied; the response holds its reply.</summary>
+        Replied,
+        /// <summary>The command was sent but no reply arrived; the response holds an "ERROR:" line.</summary>
+        Failed
+    }
+
+    /// <summary>
+    /// Seconds the CLI waits for the tray's reply (PIXEL_CLI_TIMEOUT, default 60). Longer than the slowest
+    /// command path: device discovery with an offline phone (adb, mDNS, dns-sd, two connects) takes about 22 s.
+    /// </summary>
+    private static TimeSpan CliReplyTimeout() =>
+        double.TryParse(Environment.GetEnvironmentVariable("PIXEL_CLI_TIMEOUT"), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out double s) && s > 0 && s <= 3600
+            ? TimeSpan.FromSeconds(s)
+            : TimeSpan.FromSeconds(DefaultCliReplyTimeoutSeconds);
+
+    private static PipeCallResult TryCallPipe(string cmdLine, out string response)
+    {
+        TimeSpan replyTimeout = CliReplyTimeout();
+        (PipeCallResult Result, string Body) outcome;
         try
         {
-            return Task.Run(async () =>
+            outcome = Task.Run(async () =>
             {
                 using var client = CreateClient(PipeName, PipeOptions.Asynchronous);
-                using var connectCts = new CancellationTokenSource(1200);
-                await client.ConnectAsync(connectCts.Token);
+                try
+                {
+                    using var connectCts = new CancellationTokenSource(1200);
+                    await client.ConnectAsync(connectCts.Token);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or UnauthorizedAccessException)
+                {
+                    return (PipeCallResult.NotServed, "");
+                }
                 if (!IsTrustedPipeServer(client))
                 {
                     PixelEngine.Log("[ipc] refusing to send the command: the pipe belongs to another account");
-                    return (Ok: false, Body: "");
+                    return (PipeCallResult.NotServed, "");
                 }
 
-                using var ioCts = new CancellationTokenSource(15000);
-                byte[] req = Utf8NoBom.GetBytes(cmdLine + "\n");
-                await client.WriteAsync(req, ioCts.Token);
-                await client.FlushAsync(ioCts.Token);
+                try
+                {
+                    using var ioCts = new CancellationTokenSource(replyTimeout);
+                    byte[] req = Utf8NoBom.GetBytes(cmdLine + "\n");
+                    await client.WriteAsync(req, ioCts.Token);
+                    await client.FlushAsync(ioCts.Token);
 
-                using var ms = new MemoryStream();
-                var buf = new byte[4096];
-                int n;
-                while ((n = await client.ReadAsync(buf, ioCts.Token)) > 0)
-                    ms.Write(buf, 0, n);
+                    using var ms = new MemoryStream();
+                    var buf = new byte[4096];
+                    int n;
+                    while ((n = await client.ReadAsync(buf, ioCts.Token)) > 0)
+                        ms.Write(buf, 0, n);
 
-                return (Ok: true, Body: Utf8NoBom.GetString(ms.ToArray()));
-            }).GetAwaiter().GetResult() is { Ok: true, Body: var body }
-                ? (response = body) != null
-                : false;
+                    if (ms.Length == 0)
+                        return (PipeCallResult.Failed, $"ERROR: the PixelWin tray closed the connection without a reply. See {PixelEngine.LogPath}");
+                    return (PipeCallResult.Replied, Utf8NoBom.GetString(ms.ToArray()));
+                }
+                catch (OperationCanceledException)
+                {
+                    return (PipeCallResult.Failed,
+                        $"ERROR: the PixelWin tray did not answer within {replyTimeout.TotalSeconds:0} s; the command may still be running there. " +
+                        $"Set PIXEL_CLI_TIMEOUT to wait longer. See {PixelEngine.LogPath}");
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    return (PipeCallResult.Failed, $"ERROR: the connection to the PixelWin tray failed before it replied ({ex.Message}). See {PixelEngine.LogPath}");
+                }
+            }).GetAwaiter().GetResult();
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            // Failures before the command was sent (for example the pipe could not be created).
+            PixelEngine.Log($"[ipc] CLI pipe call failed: {ex.Message}");
+            outcome = (PipeCallResult.NotServed, "");
         }
+        response = outcome.Body;
+        return outcome.Result;
     }
 
     private static async Task<int> RunDoctorCliAsync(bool json)

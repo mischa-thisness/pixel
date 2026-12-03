@@ -269,6 +269,8 @@ cd pixel\windows
 ```
 PixelWin keeps its preferences and startup status in `%LOCALAPPDATA%\PixelWin\` and its log in `%LOCALAPPDATA%\PixelWin\Logs\pixelwin.log` (`PixelWin.exe status` and `PixelWin.exe help` print the path). Builds before this kept them in `PixelWin\publish\data\`; the first start of a newer build copies the preferences and log across once and leaves the old folder in place.
 
+**CLI and the running app:** `pixel <command>` / `PixelWin.exe <command>` hands the command to the running menu-bar / tray app and runs it in its own process only when no app answers. Once the app has the command it is never run a second time locally: if no reply arrives within `PIXEL_CLI_TIMEOUT` seconds (default `60`, above the slowest discovery path) the CLI prints an `ERROR:` line and exits `1`, because the command may still be running in the app.
+
 For optional 5-minute background auto-updates via Scheduled Task:
 ```powershell
 .\install-autoupdate.ps1    # from the pixel\windows folder above
