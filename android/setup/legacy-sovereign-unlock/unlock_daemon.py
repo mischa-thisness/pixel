@@ -12,7 +12,9 @@ Mac Sovereign 2-of-2 Split-Key Unlock & Auto-Lock Daemon (macOS 27 Golden Gate).
 - Threaded server, 10s socket timeouts, at most 16 concurrent connections, one unlock at a time.
 - Runtime (listens ONLY on 127.0.0.1:18443 behind private Tailscale HTTPS `tailscale serve`):
   * GET  /health    -> {"ok": true} (liveness only; runs no helper)
-  * POST /challenge -> returns 16-byte hex single-use nonce (10s TTL, at most 64 outstanding)
+  * POST /challenge -> returns 16-byte hex single-use nonce (10s TTL). Nonces are stateless (expiry + random
+                       + truncated HMAC under a per-process key), so flooding /challenge cannot evict the
+                       owner's outstanding nonce; only consumed nonces are remembered until they expire.
   * POST /status    -> verifies HMAC-SHA256(K_auth, "STATUS" || nonce), returns lock/clamshell/display state
   * POST /unlock    -> verifies HMAC-SHA256(K_auth, "UNLOCK" || nonce || masked_share),
                        unmasks K_device = masked_share XOR SHA256(K_auth || nonce),
@@ -56,26 +58,27 @@ CONSOLE_UID = int(os.environ.get("SOVEREIGN_CONSOLE_UID", str(os.getuid() if has
 def untrusted_path_problem(path: Path) -> str:
     """Why a non-root user could replace or modify `path` (or "" when it and every parent are root-owned
     and not group/other-writable). The root daemon must only execute and read such paths."""
-    # realpath first: /var is itself a root-owned symlink to /private/var on macOS.
-    p = Path(os.path.realpath(path))
-    for part in [p, *p.parents]:
-        try:
-            st = os.lstat(part)
-        except OSError as e:
-            return f"{part}: {e.strerror}"
-        if stat.S_ISLNK(st.st_mode):
-            return f"{part} is a symlink"
-        if st.st_uid != 0:
-            return f"{part} is not owned by root"
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            return f"{part} is writable by group or others"
+    # Both the path as configured and its resolved target: a symlink is only as safe as the directory
+    # it sits in (realpath alone would skip that directory), and /var is itself a root-owned symlink
+    # to /private/var on macOS.
+    for p in (Path(os.path.abspath(path)), Path(os.path.realpath(path))):
+        for part in [p, *p.parents]:
+            try:
+                st = os.lstat(part)
+            except OSError as e:
+                return f"{part}: {e.strerror}"
+            if st.st_uid != 0:
+                return f"{part} is not owned by root"
+            # A symlink's own mode bits are never used; its target is checked in the resolved pass.
+            if not stat.S_ISLNK(st.st_mode) and st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return f"{part} is writable by group or others"
     return ""
 
 
 def root_install_problems() -> list:
     """Paths the root daemon would trust although a non-root user could change them."""
     problems = []
-    for path in (Path(__file__).resolve(), LOCK_PROBE, VHID_INJECTOR, CRYPTO_BIN, VAULT_DIR):
+    for path in (Path(os.path.abspath(__file__)), LOCK_PROBE, VHID_INJECTOR, CRYPTO_BIN, VAULT_DIR):
         why = untrusted_path_problem(path)
         if why:
             problems.append(why)
@@ -184,7 +187,7 @@ INJECTOR_ERRORS = {
 
 RATE_WINDOW_SEC = 300.0
 MAX_UNLOCKS_PER_WINDOW = 3      # authenticated unlock attempts (each one types the password)
-MAX_OUTSTANDING_NONCES = 64
+MAX_USED_NONCES = 65536         # consumed nonces remembered until they expire (replay protection)
 NONCE_TTL_SEC = 10.0            # covers Tailscale + Garmin Connect HTTPS RTT
 SOCKET_TIMEOUT_SEC = 10.0
 MAX_CONNECTIONS = 16
@@ -197,25 +200,42 @@ class State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.unlock_busy = threading.Lock()
-        self.nonces: Dict[str, float] = {}
+        self.nonce_key = secrets.token_bytes(32)
+        self.used: Dict[bytes, int] = {}
         self.attempts: list = []
         self.bad_macs: list = []
 
+    def _nonce_tag(self, body: bytes) -> bytes:
+        return hmac.new(self.nonce_key, b"NONCE" + body, hashlib.sha256).digest()[:8]
+
     def issue_nonce(self) -> str:
-        now = time.time()
-        with self.lock:
-            self.nonces = {k: v for k, v in self.nonces.items() if v > now}
-            while len(self.nonces) >= MAX_OUTSTANDING_NONCES:
-                self.nonces.pop(min(self.nonces, key=self.nonces.get))
-            n = secrets.token_hex(16)
-            self.nonces[n] = now + NONCE_TTL_SEC
-            return n
+        """16 bytes: 4-byte expiry (unix seconds) + 4 random bytes + 8-byte HMAC tag. Nothing is stored,
+        so unauthenticated callers requesting challenges cannot push out the owner's nonce."""
+        body = int(time.time() + NONCE_TTL_SEC).to_bytes(4, "big") + secrets.token_bytes(4)
+        return (body + self._nonce_tag(body)).hex()
 
     def consume_nonce(self, n: str) -> bool:
+        """True once per nonce we issued that has not expired. Keyed on the decoded bytes, so a
+        re-cased or re-spaced copy of a used nonce is still a replay."""
+        try:
+            raw = bytes.fromhex(n)
+        except ValueError:
+            return False
+        if len(raw) != 16 or not hmac.compare_digest(raw[8:], self._nonce_tag(raw[:8])):
+            return False
+        exp = int.from_bytes(raw[:4], "big")
         now = time.time()
+        if exp < now:
+            return False
         with self.lock:
-            exp = self.nonces.pop(n, 0.0)
-        return exp > now
+            if len(self.used) >= MAX_USED_NONCES:
+                self.used = {k: v for k, v in self.used.items() if v >= now}
+                if len(self.used) >= MAX_USED_NONCES:
+                    return False  # fail closed rather than forget a nonce that could be replayed
+            if raw in self.used:
+                return False
+            self.used[raw] = exp
+        return True
 
     def check_rate_limit(self) -> bool:
         """Counts one authenticated unlock attempt; False once the window's budget is spent."""
@@ -448,6 +468,15 @@ def protocol_self_test() -> None:
             code, st = call("POST", "/status", {"nonce": nonce, "mac": mac})
             assert code == 200 and st["state"]["locked"] is True, (code, st)
             assert call("POST", "/status", {"nonce": nonce, "mac": mac})[0] == 401, "nonce must be single-use"
+            assert call("POST", "/status", {"nonce": nonce.upper(), "mac": mac})[0] == 401, "re-cased replay"
+            # Flooding /challenge must not invalidate a nonce the owner already holds.
+            held = call("POST", "/challenge", {})[1]["nonce"]
+            for _ in range(200):
+                call("POST", "/challenge", {})
+            mac = hmac.new(k_auth, b"STATUS" + bytes.fromhex(held), hashlib.sha256).hexdigest()
+            assert call("POST", "/status", {"nonce": held, "mac": mac})[0] == 200, "challenge flood evicted a nonce"
+            forged = held[:16] + "00" * 8
+            assert call("POST", "/status", {"nonce": forged, "mac": mac})[0] == 401, "nonce tag must be checked"
             for _ in range(5):
                 assert unlock(False) == 403, "bad MAC must be rejected"
             assert not injected, "bad MAC must never reach the injector"
@@ -461,7 +490,7 @@ def protocol_self_test() -> None:
             srv.server_close()
             VAULT_FILE, STATE, check_locked, aes_gcm_open, run_injector = saved
     print("PROTOCOL_SELF_TEST_PASSED: MAC before rate limit, trimmed /health, authenticated /status, "
-          "single-use nonces, threaded server survives a stalled client")
+          "single-use stateless nonces survive a challenge flood, threaded server survives a stalled client")
 
 
 def self_test() -> None:

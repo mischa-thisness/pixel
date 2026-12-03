@@ -52,7 +52,7 @@ the daemon answers 500 `"reason": "return_not_sent"` instead of reporting succes
 | Route | Auth | Result |
 |---|---|---|
 | `GET /health` | none | `{"ok": true}` only (no lock, clamshell or display state, no helper run) |
-| `POST /challenge` | none | single-use 16-byte nonce, valid 10 s (at most 64 outstanding) |
+| `POST /challenge` | none | single-use 16-byte nonce, valid 10 s (stateless: a flood of challenges cannot push out yours) |
 | `POST /status` | `HMAC(K_auth, "STATUS" ‖ nonce)` | lock, clamshell and display state |
 | `POST /lock` | `HMAC(K_auth, "LOCK" ‖ nonce)` | locks the Mac |
 | `POST /unlock` | `HMAC(K_auth, "UNLOCK" ‖ nonce ‖ masked_share)` | types the password if the screen is locked |
