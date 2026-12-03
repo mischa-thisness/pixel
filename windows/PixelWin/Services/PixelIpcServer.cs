@@ -465,7 +465,7 @@ public sealed class PixelIpcServer : IDisposable
 
         string updSuffix = updater.PendingRestart
             ? " (pending restart)"
-            : (updater.Status is "failed" or "dirty_skipped" ? $" ({updater.Status})" : "");
+            : (updater.Status is "failed" or "dirty_skipped" or "branch_skipped" ? $" ({updater.Status})" : "");
         string updLabel = (autoUpdateEnabled ? "On" : "Off") + updSuffix;
 
         if (!t.Connected)

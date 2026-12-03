@@ -216,7 +216,7 @@ public static class PixelDoctor
         {
             bool autoUpd = engine.GetAutoUpdateEnabled();
             var upd = engine.ProbeUpdaterState();
-            if (upd.Status is "failed" or "dirty_skipped")
+            if (upd.Status is "failed" or "dirty_skipped" or "branch_skipped")
                 report.Checks.Add(new("updater", "warn", $"last update {upd.Status}" + (string.IsNullOrWhiteSpace(upd.LastError) ? "" : $": {upd.LastError}"),
                     "Run 'PixelWin.exe update --check' and see the updater log."));
             else if (upd.PendingRestart)

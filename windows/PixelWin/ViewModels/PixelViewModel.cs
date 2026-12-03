@@ -380,7 +380,7 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
                     {
                         if (updSnap.PendingRestart)
                             BannerText = "Update staged — will apply automatically once mirror closes.";
-                        else if (updSnap.Status is "failed" or "dirty_skipped" && !string.IsNullOrWhiteSpace(updSnap.LastError))
+                        else if (updSnap.Status is "failed" or "dirty_skipped" or "branch_skipped" && !string.IsNullOrWhiteSpace(updSnap.LastError))
                             BannerText = $"Auto-update ({updSnap.Status}): {updSnap.LastError}";
                     }
                 });

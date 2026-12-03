@@ -382,7 +382,7 @@ final class PixelModel: ObservableObject {
                     if self.lastBanner == nil || self.lastBanner?.isEmpty == true {
                         if updSnap.pendingRestart {
                             self.lastBanner = "Update staged — will apply automatically once mirror closes."
-                        } else if (updSnap.status == "failed" || updSnap.status == "dirty_skipped") && !updSnap.lastError.isEmpty {
+                        } else if (updSnap.status == "failed" || updSnap.status == "dirty_skipped" || updSnap.status == "branch_skipped") && !updSnap.lastError.isEmpty {
                             self.lastBanner = "Auto-update (\(updSnap.status)): \(updSnap.lastError)"
                         }
                     }

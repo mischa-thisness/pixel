@@ -21,6 +21,8 @@ $logFile   = Join-Path $stateDir 'update.log'
 # Release branch to deploy. PIXEL_UPDATE_BRANCH=main follows every push again (not recommended).
 $branch    = if ($env:PIXEL_UPDATE_BRANCH) { $env:PIXEL_UPDATE_BRANCH } else { 'stable' }
 $fallbackBranch = 'main'
+# Local branches the checkout may be on while it is updated (fast-forwarded to the release commit).
+$deployBranches = @($branch, $fallbackBranch)
 $publishDir = Join-Path $PSScriptRoot 'PixelWin\publish'
 $liveExe    = Join-Path $publishDir 'PixelWin.exe'
 $backupExe  = Join-Path $publishDir 'PixelWin.exe.bak'
@@ -148,18 +150,49 @@ try {
             exit 1
         }
 
-        # A checkout that already contains the release commit (e.g. it pulled main earlier) has nothing to pull.
-        if ($localSha -ne $remoteSha) {
-            $isAncestor = $false
-            try {
-                & git merge-base --is-ancestor $remoteSha $localSha 2>$null
-                $isAncestor = ($LASTEXITCODE -eq 0)
-            } catch {}
-            if ($isAncestor) { $remoteSha = $localSha }
+        # Only the release commit itself is deployed: never a feature branch, a detached HEAD, uncommitted
+        # edits or local commits that are not on the release ref. Returns the reason, or '' when it may.
+        function Get-DeployBlocker {
+            # Native stderr can surface as a terminating error under 'Stop' in Windows PowerShell 5.1.
+            $cur = ''
+            try { $cur = (& git symbolic-ref --quiet --short HEAD 2>$null | Out-String).Trim() } catch {}
+            if (-not $cur) {
+                return "checkout is not on a branch (detached HEAD); switch to $($deployBranches[0]) or $fallbackBranch"
+            }
+            if ($deployBranches -notcontains $cur) {
+                return "checkout is on branch '$cur', not $($deployBranches[0]) or $fallbackBranch"
+            }
+            if ($localSha -ne $remoteSha) {
+                $haveRemote = $false
+                $isAncestor = $false
+                try {
+                    & git cat-file -e "${remoteSha}^{commit}" 2>$null
+                    $haveRemote = ($LASTEXITCODE -eq 0)
+                    if ($haveRemote) {
+                        & git merge-base --is-ancestor $localSha $remoteSha 2>$null
+                        $isAncestor = ($LASTEXITCODE -eq 0)
+                    }
+                } catch {}
+                if ($haveRemote -and -not $isAncestor) {
+                    return "local HEAD $($localSha.Substring(0,7)) has commits that are not on origin/$branch ($($remoteSha.Substring(0,7)))"
+                }
+            }
+            return ''
+        }
+
+        function Exit-BranchSkipped([string]$Reason) {
+            Write-Log "not deploying: $Reason"
+            Write-State 'branch_skipped' $localSha $remoteSha $deployedSha $pending $lastFailedSha $Reason ''
+            Write-Output "Skipped auto-update: $Reason."
+            exit 1
         }
 
         if ($CheckOnly) {
-            if ($localSha -ne $remoteSha) {
+            $blocker = Get-DeployBlocker
+            if ($blocker) {
+                Write-Output "BRANCH_SKIPPED $($localSha.Substring(0,7)) ($blocker)"
+                exit 0
+            } elseif ($localSha -ne $remoteSha) {
                 Write-Output "UPDATE_AVAILABLE $($localSha.Substring(0,7)) -> $($remoteSha.Substring(0,7))"
                 exit 0
             } elseif ($pending) {
@@ -188,30 +221,41 @@ try {
         $needsWinBuild = $false
         $baseSha = $deployedSha
 
-        if ($localSha -ne $remoteSha) {
-            $dirty = (& git status --porcelain 2>$null | Out-String).Trim()
-            if ($dirty) {
-                Write-Log "dirty working tree in $repoDir — skipping auto-update"
-                Write-State 'dirty_skipped' $localSha $remoteSha $deployedSha $pending $lastFailedSha 'Local uncommitted changes present' ''
-                Write-Output 'Skipped auto-update: local working tree has uncommitted changes.'
-                exit 1
-            }
+        # Protect local uncommitted work, and never build it (also not when HEAD already is the release commit)
+        $dirty = (& git status --porcelain 2>$null | Out-String).Trim()
+        if ($dirty) {
+            Write-Log "dirty working tree in $repoDir — skipping auto-update"
+            Write-State 'dirty_skipped' $localSha $remoteSha $deployedSha $pending $lastFailedSha 'Local uncommitted changes present' ''
+            Write-Output 'Skipped auto-update: local working tree has uncommitted changes.'
+            exit 1
+        }
+        $blocker = Get-DeployBlocker
+        if ($blocker) { Exit-BranchSkipped $blocker }
 
-            Write-Log "pulling origin/$branch ($($localSha.Substring(0,7)) -> $($remoteSha.Substring(0,7)))"
-            & git fetch --quiet origin $branch 2>&1 | Out-Null
+        if ($localSha -ne $remoteSha) {
+            Write-Log "fetching origin/$branch ($($localSha.Substring(0,7)) -> $($remoteSha.Substring(0,7)))"
+            & git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 Write-Log "git fetch failed for $($remoteSha.Substring(0,7))"
-                Write-State 'failed' $localSha $remoteSha $deployedSha $pending $remoteSha 'git fetch failed' ''
+                Write-State 'failed' $localSha $remoteSha $deployedSha $pending $lastFailedSha 'git fetch failed' ''
                 exit 1
             }
-            & git pull --ff-only --quiet origin $branch 2>&1 | Out-Null
+            # Re-check now that the release commit is present locally (local commits not on the release ref).
+            $blocker = Get-DeployBlocker
+            if ($blocker) { Exit-BranchSkipped $blocker }
+            & git merge --ff-only --quiet $remoteSha 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) {
-                Write-Log "git pull --ff-only failed for $($remoteSha.Substring(0,7))"
-                Write-State 'failed' $localSha $remoteSha $deployedSha $pending $remoteSha 'git pull --ff-only failed' ''
+                Write-Log "fast-forward to $($remoteSha.Substring(0,7)) failed"
+                Write-State 'failed' $localSha $remoteSha $deployedSha $pending $remoteSha 'git merge --ff-only failed' ''
                 exit 1
             }
 
             $localSha = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+            if ($localSha -ne $remoteSha) {
+                Write-Log "HEAD $($localSha.Substring(0,7)) is not the release commit $($remoteSha.Substring(0,7)) after fast-forward"
+                Write-State 'failed' $localSha $remoteSha $deployedSha $pending $remoteSha 'checkout did not land on the release commit' ''
+                exit 1
+            }
         }
 
         if ($baseSha -ne $localSha) {

@@ -468,7 +468,7 @@ final class PixelIpcServer {
         let updSuffix: String
         if updater.pendingRestart {
             updSuffix = " (pending restart)"
-        } else if updater.status == "failed" || updater.status == "dirty_skipped" {
+        } else if updater.status == "failed" || updater.status == "dirty_skipped" || updater.status == "branch_skipped" {
             updSuffix = " (\(updater.status))"
         } else {
             updSuffix = ""

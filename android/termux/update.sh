@@ -28,6 +28,8 @@ DEPLOY_KEY="${HOME}/.ssh/id_ed25519_pixel_ro"
 # PIXEL_UPDATE_BRANCH=main follows every push again (not recommended).
 BRANCH="${PIXEL_UPDATE_BRANCH:-stable}"
 FALLBACK_BRANCH="main"
+# Local branches the checkout may be on while it is updated (fast-forwarded to the release commit).
+DEPLOY_BRANCHES=("$BRANCH" "$FALLBACK_BRANCH")
 
 mkdir -p "$STATE_DIR" "$(dirname "$LOCK_DIR")"
 
@@ -144,6 +146,10 @@ cd "$REPO_DIR"
 LOCAL_SHA="$(git rev-parse HEAD)"
 # Set when the last sync of this commit failed its syntax check: retry instead of reporting up to date.
 LAST_FAILED_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("last_failed_sha", ""))' "$STATE_FILE" 2>/dev/null || true)"
+# Commit whose scripts were last installed: a HEAD that reached the release commit some other way
+# (a manual pull) is installed too instead of being reported as up to date.
+DEPLOYED_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("deployed_sha", ""))' "$STATE_FILE" 2>/dev/null || true)"
+[[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
 
 LS_REMOTE="$(git ls-remote origin "refs/heads/${BRANCH}" "refs/heads/${FALLBACK_BRANCH}" 2>/dev/null || true)"
 if [[ -z "$LS_REMOTE" ]]; then
@@ -164,13 +170,41 @@ if [[ -z "$REMOTE_SHA" ]]; then
   exit 1
 fi
 
-# A checkout that already contains the release commit (e.g. it pulled main earlier) has nothing to pull.
-if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]] && git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
-  REMOTE_SHA="$LOCAL_SHA"
-fi
+# Only the release commit itself is installed: never a feature branch, a detached HEAD, uncommitted
+# edits or local commits that are not on the release ref. Prints the reason, or nothing when it may.
+deploy_blocker() {
+  local cur b
+  cur="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [[ -z "$cur" ]]; then
+    echo "checkout is not on a branch (detached HEAD); switch to ${DEPLOY_BRANCHES[0]} or ${FALLBACK_BRANCH}"
+    return 0
+  fi
+  for b in "${DEPLOY_BRANCHES[@]}"; do
+    [[ "$cur" == "$b" ]] && cur=""
+  done
+  if [[ -n "$cur" ]]; then
+    echo "checkout is on branch '${cur}', not ${DEPLOY_BRANCHES[0]} or ${FALLBACK_BRANCH}"
+    return 0
+  fi
+  if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]] && git cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null \
+    && ! git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA" 2>/dev/null; then
+    echo "local HEAD ${LOCAL_SHA:0:7} has commits that are not on origin/${BRANCH} (${REMOTE_SHA:0:7})"
+  fi
+  return 0
+}
+
+skip_branch() {
+  log "not deploying: $1"
+  write_state "branch_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "$LAST_FAILED_SHA" "$1" ""
+  echo "Skipped auto-update: $1."
+  exit 1
+}
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-  if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+  BLOCKER="$(deploy_blocker)"
+  if [[ -n "$BLOCKER" ]]; then
+    echo "BRANCH_SKIPPED ${LOCAL_SHA:0:7} (${BLOCKER})"
+  elif [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
     echo "UPDATE_AVAILABLE ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7}"
   else
     echo "UP_TO_DATE ${LOCAL_SHA:0:7}"
@@ -178,33 +212,56 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$FORCE" -eq 0 && "$LAST_FAILED_SHA" != "$LOCAL_SHA" ]]; then
+if [[ "$LOCAL_SHA" == "$REMOTE_SHA" && "$DEPLOYED_SHA" == "$LOCAL_SHA" && "$FORCE" -eq 0 && "$LAST_FAILED_SHA" != "$LOCAL_SHA" ]]; then
   write_state "up_to_date" "$LOCAL_SHA" "$REMOTE_SHA" "" "" ""
   echo "Pixel Termux is up to date (${LOCAL_SHA:0:7})."
   exit 0
 fi
 
 NEEDS_SYNC=0
-OLD_SHA="$LOCAL_SHA"
+OLD_SHA="$DEPLOYED_SHA"
+
+# Protect local uncommitted work, and never install it (also not when HEAD already is the release commit)
+if [[ -n "$(git status --porcelain)" ]]; then
+  log "dirty working tree in ${REPO_DIR} — skipping auto-update"
+  write_state "dirty_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "$LAST_FAILED_SHA" "Local uncommitted changes present" ""
+  echo "Skipped auto-update: local working tree has uncommitted changes."
+  exit 1
+fi
+BLOCKER="$(deploy_blocker)"
+[[ -n "$BLOCKER" ]] && skip_branch "$BLOCKER"
 
 if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
-  if [[ -n "$(git status --porcelain)" ]]; then
-    log "dirty working tree in ${REPO_DIR} — skipping auto-update"
-    write_state "dirty_skipped" "$LOCAL_SHA" "$REMOTE_SHA" "$LAST_FAILED_SHA" "Local uncommitted changes present" ""
-    echo "Skipped auto-update: local working tree has uncommitted changes."
+  log "fetching origin/${BRANCH} (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
+  if ! git fetch --quiet --no-tags origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
+    log "git fetch failed for ${REMOTE_SHA:0:7}"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$LAST_FAILED_SHA" "git fetch failed" ""
     exit 1
   fi
-
-  log "pulling origin/${BRANCH} (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
-  if ! git fetch --quiet origin "$BRANCH" || ! git pull --ff-only --quiet origin "$BRANCH"; then
-    log "git pull --ff-only failed for ${REMOTE_SHA:0:7}"
-    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$REMOTE_SHA" "git pull --ff-only failed" ""
+  # Re-check now that the release commit is present locally (local commits not on the release ref).
+  BLOCKER="$(deploy_blocker)"
+  [[ -n "$BLOCKER" ]] && skip_branch "$BLOCKER"
+  if ! git merge --ff-only --quiet "$REMOTE_SHA"; then
+    log "fast-forward to ${REMOTE_SHA:0:7} failed"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$REMOTE_SHA" "git merge --ff-only failed" ""
     exit 1
   fi
 
   LOCAL_SHA="$(git rev-parse HEAD)"
-  CHANGED="$(git diff --name-only "$OLD_SHA" "$LOCAL_SHA" || true)"
-  if echo "$CHANGED" | grep -qE '^android/termux/'; then
+  if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
+    log "HEAD ${LOCAL_SHA:0:7} is not the release commit ${REMOTE_SHA:0:7} after fast-forward"
+    write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$REMOTE_SHA" "checkout did not land on the release commit" ""
+    exit 1
+  fi
+fi
+
+if [[ "$OLD_SHA" != "$LOCAL_SHA" ]]; then
+  if git cat-file -e "${OLD_SHA}^{commit}" 2>/dev/null; then
+    CHANGED="$(git diff --name-only "$OLD_SHA" "$LOCAL_SHA" || true)"
+    if echo "$CHANGED" | grep -qE '^android/termux/'; then
+      NEEDS_SYNC=1
+    fi
+  else
     NEEDS_SYNC=1
   fi
 fi

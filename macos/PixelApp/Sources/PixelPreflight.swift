@@ -463,7 +463,7 @@ enum PixelDoctor {
         // 7. Updater
         let autoUpd = m.isAutoUpdateEnabledSync()
         let upd = m.probeUpdaterStateSync()
-        if upd.status == "failed" || upd.status == "dirty_skipped" {
+        if upd.status == "failed" || upd.status == "dirty_skipped" || upd.status == "branch_skipped" {
             report.checks.append(DoctorCheck(id: "updater", status: "warn",
                 summary: "last update \(upd.status)" + (upd.lastError.isEmpty ? "" : ": \(upd.lastError)"),
                 hint: "Run 'pixel update --check' and see the updater log."))
