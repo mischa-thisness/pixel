@@ -9,16 +9,43 @@
 #   PIXEL_SENSITIVE_NOTIFICATION_PACKAGES="com.termux.api" ./finish_pixel_install.sh
 # To revoke a grant made by an earlier version of this script:
 #   adb shell cmd appops set --user 0 <package> RECEIVE_SENSITIVE_NOTIFICATIONS default
+#
+# APKs are installed only when their SHA-256 matches a line in SHA256SUMS next to them (the
+# `sha256sum` / `shasum -a 256` format: "<64 hex>  <file name>"). Copy each hash from the publisher
+# (the F-Droid package page for Termux and Termux:Boot, the GitHub release for Mobilerun Portal),
+# never from a hash you computed over the file you downloaded. An APK without a matching line is skipped.
+#   PIXEL_APK_DIR=/path/to/apks ./finish_pixel_install.sh      (default: ~/pixel-10-pro-setup/apks)
 set -euo pipefail
 export PATH="/opt/homebrew/bin:$PATH"
-cd "$HOME/pixel-10-pro-setup/apks"
+cd "${PIXEL_APK_DIR:-$HOME/pixel-10-pro-setup/apks}"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+
+# Prints the pinned SHA-256 for a file name from SHA256SUMS (lower-case), or nothing.
+pinned_sha256() {
+  [[ -f SHA256SUMS ]] || return 0
+  awk -v f="$1" '{ name = $2; sub(/^\*/, "", name); if (name == f && $1 ~ /^[0-9A-Fa-f]{64}$/) { print tolower($1); exit } }' SHA256SUMS
+}
 
 for apk in \
   com.termux_fdroid_1002.apk \
   com.termux.boot_fdroid_1000.apk \
   mobilerun-portal-v0.8.2.apk; do
   if [[ -f "$apk" ]]; then
-    echo "==> Installing $apk (approve Play Protect dialog on Pixel screen if prompted)..."
+    want="$(pinned_sha256 "$apk")"
+    if [[ -z "$want" ]]; then
+      echo "==> Skipping $apk: no SHA-256 for it in $(pwd)/SHA256SUMS (see the header of this script)." >&2
+      continue
+    fi
+    got="$(sha256_of "$apk" | tr 'A-F' 'a-f')"
+    if [[ "$got" != "$want" ]]; then
+      echo "==> Skipping $apk: SHA-256 $got does not match the pinned $want. Re-download it." >&2
+      continue
+    fi
+    echo "==> Installing $apk (SHA-256 verified; approve Play Protect dialog on Pixel screen if prompted)..."
     adb install -r --no-streaming "$apk"
   fi
 done
