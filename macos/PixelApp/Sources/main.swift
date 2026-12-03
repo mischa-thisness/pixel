@@ -147,6 +147,11 @@ final class PixelAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             mcpState = "http://127.0.0.1:\(srv.port)/mcp"
         } else {
             mcpState = "disabled (" + (agentServer?.startError ?? "not started") + ")"
+            // Say it in the popover, not only in the log: MCP clients configured for this port reach
+            // nothing (or another process) while the listener is down.
+            if let err = agentServer?.startError, !err.isEmpty {
+                model.lastBanner = "Agent API / MCP is off: \(err). Run 'pixel doctor'."
+            }
         }
         PixelModel.log("[boot] Pixel.app v1.4.0 started pid=\(ProcessInfo.processInfo.processIdentifier) adb=\(model.adbPath.isEmpty ? "(not found)" : model.adbPath) scrcpy=\(model.scrcpyPath.isEmpty ? "(not found)" : model.scrcpyPath) ipc=\(PixelIpcServer.socketPath) mcp=\(mcpState)")
 

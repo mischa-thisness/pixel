@@ -112,6 +112,10 @@ public partial class App : System.Windows.Application
         _ipc = new PixelIpcServer(cmd => _vm.HandleIpcCommandAsync(cmd, () => _window?.ToggleFlyout(_tray?.TryGetAnchorPoint())));
         _agentServer = new PixelAgentServer(_vm, _engine);
         _agentServer.Start();
+        // Say it in the flyout, not only in the log: MCP clients configured for this port reach nothing
+        // (or another process) while the listener is down.
+        if (!_agentServer.IsListening && !string.IsNullOrEmpty(_agentServer.StartError))
+            _vm.BannerText = $"Agent API / MCP is off: {_agentServer.StartError}. Run 'PixelWin.exe doctor'.";
 
         bool initialLight = TrayIconRenderer.IsLightTaskbar();
         _lastIconKey = (false, false, false, initialLight);
