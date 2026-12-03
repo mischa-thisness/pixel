@@ -22,6 +22,8 @@
   "mac_tailscale_ip": "100.64.0.10",
   "mac_tailscale_dns": "studio-mac.tailnet.ts.net",
   "warpkm_peers": "lan:192.168.1.10:48890,ts:100.64.0.10:48890,lan:192.168.1.11:48890,ts:100.64.0.11:48890",
+  "warpkm_listen": "auto",
+  "warpkm_android_sha256": "",
   "agent_mcp_enabled": true,
   "agent_mcp_port": 18434,
   "agent_remote_token": "",

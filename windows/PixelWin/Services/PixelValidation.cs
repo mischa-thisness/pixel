@@ -75,7 +75,7 @@ internal static class PixelValidation
         or "agent_allow_device_config" or "agent_allow_mesh_config" or "unredacted_notifications"
         or "agent_unredacted_notifications" or "agent_mask_notification_codes" or "agent_tool_profile"
         or "transfer_dir" or "mesh_hosts" or "mesh_token_origins" or "adb_path" or "scrcpy_path"
-        or "tasker_auth" or "tasker_allow_lan";
+        or "tasker_auth" or "tasker_allow_lan" or "warpkm_listen" or "warpkm_android_sha256";
 
     public const string GuardrailConfigHint =
         "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. " +

@@ -56,7 +56,8 @@ enum PixelValidation {
         "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
         "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications",
         "agent_unredacted_notifications", "agent_mask_notification_codes", "agent_tool_profile", "transfer_dir",
-        "mesh_hosts", "mesh_token_origins", "adb_path", "scrcpy_path", "tasker_auth", "tasker_allow_lan"
+        "mesh_hosts", "mesh_token_origins", "adb_path", "scrcpy_path", "tasker_auth", "tasker_allow_lan",
+        "warpkm_listen", "warpkm_android_sha256"
     ]
 
     static func isAgentWritableConfigKey(_ key: String) -> Bool { agentWritableConfigKeys.contains(key) }
@@ -81,7 +82,7 @@ enum PixelValidation {
     private static let configStringTypeKeys = [
         "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns", "termux_user",
         "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir", "agent_tool_profile",
-        "adb_path", "scrcpy_path", "tasker_auth"
+        "adb_path", "scrcpy_path", "tasker_auth", "warpkm_listen", "warpkm_android_sha256"
     ]
     private static let configIntTypeKeys = [
         "adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port", "agent_mcp_port"
@@ -505,6 +506,41 @@ enum PixelValidation {
 
     private static func hex<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 {
         bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: WarpKM Android peer
+
+    static let warpkmPeerPort = 48890
+
+    /// Listen address for the WarpKM peer started on the phone (user-only "warpkm_listen").
+    /// "auto" (default, also for unknown values) binds to the phone's tailscale_ip when it is an IP
+    /// in the Tailscale ranges, else to lan_ip when it is a private IP; "tailnet" / "lan" force one
+    /// of them; "all" restores the old all-interfaces ":48890". nil = no usable address.
+    static func warpkmListenAddress(mode: String, tailscaleIP: String, lanIP: String) -> String? {
+        let m = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if m == "all" { return ":\(warpkmPeerPort)" }
+        var tsHost: String? = nil
+        if let ts = parseIPLiteral(tailscaleIP.trimmingCharacters(in: .whitespacesAndNewlines)), isTailnetAddress(ts) {
+            tsHost = urlHost(ts)
+        }
+        var lanHost: String? = nil
+        if let lan = parseIPLiteral(lanIP.trimmingCharacters(in: .whitespacesAndNewlines)), isPrivateLanAddress(lan) {
+            lanHost = urlHost(lan)
+        }
+        let host: String?
+        switch m {
+        case "tailnet": host = tsHost
+        case "lan": host = lanHost
+        default: host = tsHost ?? lanHost
+        }
+        guard let h = host, !h.isEmpty else { return nil }
+        return "\(h):\(warpkmPeerPort)"
+    }
+
+    /// Lowercase hex SHA-256 of a file's contents, or nil when it cannot be read.
+    static func sha256Hex(ofFile path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return hex(SHA256.hash(data: data))
     }
 
     /// Auth headers for one Tasker request. "bearer" sends the token; "hmac" sends X-Pixel-Auth,

@@ -483,6 +483,8 @@ USER_ONLY_CONFIG_KEYS = frozenset((
     "adb_path", "scrcpy_path",
     # Tasker bridge transport: an agent must not be able to downgrade it.
     "tasker_auth", "tasker_allow_lan",
+    # WarpKM peer on the phone (macOS app): listen address and expected binary hash.
+    "warpkm_listen", "warpkm_android_sha256",
 ))
 GUARDRAIL_CONFIG_HINT = (
     "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. "
@@ -573,6 +575,7 @@ CONFIG_KEY_TYPES: Dict[str, type] = {
     "agent_unredacted_notifications": bool, "agent_mask_notification_codes": bool, "agent_tool_profile": str,
     "transfer_dir": str, "mesh_hosts": dict, "mesh_token_origins": list,
     "adb_path": str, "scrcpy_path": str, "tasker_auth": str, "tasker_allow_lan": bool,
+    "warpkm_listen": str, "warpkm_android_sha256": str,
 }
 # What every guardrail is set to when the config file cannot be trusted.
 FAIL_CLOSED_CONFIG: Dict[str, Any] = {
@@ -4323,6 +4326,8 @@ def run_self_test() -> int:
             # IP literals only, and in hmac mode the token never appears in a header.
             tk_locked = call_tool("pixel_config", {"action": "set", "updates": {"tasker_auth": "bearer", "tasker_allow_lan": True}})
             assert sorted(tk_locked["rejected"]) == ["tasker_allow_lan", "tasker_auth"] and "user-only" in tk_locked["hint"], tk_locked
+            wk_locked = call_tool("pixel_config", {"action": "set", "updates": {"warpkm_listen": "all", "warpkm_android_sha256": "00"}})
+            assert sorted(wk_locked["rejected"]) == ["warpkm_android_sha256", "warpkm_listen"] and "user-only" in wk_locked["hint"], wk_locked
             tk_base = {"tailscale_ip": "100.64.0.20", "lan_ip": "192.168.1.20"}
             assert tasker_hosts(tk_base) == ["100.64.0.20"], tasker_hosts(tk_base)
             assert tasker_hosts({**tk_base, "tasker_allow_lan": True}) == ["100.64.0.20"], "LAN needs hmac"

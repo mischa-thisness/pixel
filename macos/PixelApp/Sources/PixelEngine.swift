@@ -127,6 +127,10 @@ struct PixelBridgeConfig {
     /// User-only: show unredacted notification text in the menu bar UI and CLI. Off by default.
     var unredactedNotifications: Bool = false
     var warpkmPeers: String = ""
+    /// User-only: where the WarpKM peer on the phone listens ("auto", "tailnet", "lan" or "all").
+    var warpkmListen: String = "auto"
+    /// User-only: expected SHA-256 (hex) of warpkm-android; when set, a different binary is not pushed.
+    var warpkmAndroidSHA256: String = ""
     var agentMcpEnabled: Bool = true
     var agentMcpPort: Int = 18434
     var agentRemoteToken: String = ""
@@ -514,6 +518,8 @@ final class PixelModel: ObservableObject {
             if let tu = obj["termux_user"] as? String { cfg.termuxUser = Self.sanitizeConfigString("termux_user", tu) }
             if let unred = obj["unredacted_notifications"] as? Bool { cfg.unredactedNotifications = unred }
             if let wp = obj["warpkm_peers"] as? String { cfg.warpkmPeers = wp }
+            if let wl = obj["warpkm_listen"] as? String { cfg.warpkmListen = wl }
+            if let wh = obj["warpkm_android_sha256"] as? String { cfg.warpkmAndroidSHA256 = wh }
             if let en = obj["agent_mcp_enabled"] as? Bool { cfg.agentMcpEnabled = en }
             if let mp = obj["agent_mcp_port"] as? Int, mp >= 1024 && mp <= 65535 { cfg.agentMcpPort = mp }
             if let tok = obj["agent_remote_token"] as? String { cfg.agentRemoteToken = tok }
@@ -1768,14 +1774,25 @@ final class PixelModel: ObservableObject {
         guard FileManager.default.fileExists(atPath: warpkmAndroidBin) else {
             return (false, "Missing \(warpkmAndroidBin)")
         }
-        let peers = currentConfig().warpkmPeers
+        let cfg = currentConfig()
+        // Never listen on every interface of the phone unless the user asked for it ("all").
+        guard let listenAddr = PixelValidation.warpkmListenAddress(mode: cfg.warpkmListen, tailscaleIP: cfg.tailscaleIP, lanIP: cfg.lanIP) else {
+            return (false, "WarpKM peer not started: set tailscale_ip (Tailscale IP) or lan_ip (private IP) in the config file, or \"warpkm_listen\": \"all\"")
+        }
+        let expectedHash = cfg.warpkmAndroidSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !expectedHash.isEmpty {
+            guard let actual = PixelValidation.sha256Hex(ofFile: warpkmAndroidBin), actual == expectedHash else {
+                return (false, "WarpKM peer not pushed: \(warpkmAndroidBin) does not match warpkm_android_sha256")
+            }
+        }
+        let peers = cfg.warpkmPeers
         let safePeers = peers.replacingOccurrences(of: "'", with: "")
         _ = runAdb(["-s", serial, "shell", "pkill -x warpkm-android 2>/dev/null || true"], timeoutSec: 3.0)
         let (pushRc, _, pushErr) = runAdb(["-s", serial, "push", warpkmAndroidBin, "/data/local/tmp/warpkm-android"], timeoutSec: 8.0)
         guard pushRc == 0 else {
             return (false, "WarpKM push failed: \(pushErr)")
         }
-        let launchCmd = "chmod 755 /data/local/tmp/warpkm-android && rm -f /data/local/tmp/warpkm-android.log && setsid /data/local/tmp/warpkm-android -listen :48890 -peers '\(safePeers)' -role client -log /data/local/tmp/warpkm-android.log </dev/null >/dev/null 2>&1 &"
+        let launchCmd = "chmod 755 /data/local/tmp/warpkm-android && rm -f /data/local/tmp/warpkm-android.log && setsid /data/local/tmp/warpkm-android -listen '\(listenAddr)' -peers '\(safePeers)' -role client -log /data/local/tmp/warpkm-android.log </dev/null >/dev/null 2>&1 &"
         let (runRc, _, runErr) = runAdb(["-s", serial, "shell", launchCmd], timeoutSec: 5.0)
         if runRc != 0 {
             return (false, "WarpKM launch failed: \(runErr)")
