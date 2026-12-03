@@ -1,10 +1,30 @@
 import Foundation
 import Darwin
 
-/// User-isolated Unix Domain Socket IPC server (`/tmp/pixelapp-<uid>.sock`, mode 0600) + CLI runner.
+/// User-isolated Unix Domain Socket IPC server + CLI runner. The socket lives in a per-user folder
+/// (`~/Library/Application Support/PixelApp/pixelapp.sock`, folder 0700, socket 0600), never in the
+/// shared /tmp, and both ends check the peer's uid.
 /// 1:1 command & JSON schema parity with Windows PixelWin (`PixelIpcServer.cs`).
 final class PixelIpcServer {
+    /// Per-user socket folder. Falls back to the per-user temp folder (confstr DARWIN_USER_TEMP_DIR)
+    /// when the Application Support path would not fit in sun_path (104 bytes).
+    static var socketDir: String {
+        let support = NSHomeDirectory() + "/Library/Application Support/PixelApp"
+        if (support + "/pixelapp.sock").utf8.count < 100 { return support }
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 {
+            let tmp = String(cString: buf)
+            if !tmp.isEmpty { return (tmp as NSString).standardizingPath + "/PixelApp" }
+        }
+        return support
+    }
+
     static var socketPath: String {
+        socketDir + "/pixelapp.sock"
+    }
+
+    /// Socket path used by earlier releases; removed at start when it is ours.
+    private static var legacySocketPath: String {
         "/tmp/pixelapp-\(getuid()).sock"
     }
 
@@ -34,6 +54,12 @@ final class PixelIpcServer {
 
     private func start() {
         let path = Self.socketPath
+        guard Self.prepareSocketDir() else {
+            PixelModel.log("[ipc] socket folder \(Self.socketDir) is not owned by this user or not private; IPC disabled")
+            return
+        }
+        Self.removeLegacySocket()
+        // Inside our own 0700 folder, so a stale socket can only be ours.
         Darwin.unlink(path)
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -50,11 +76,14 @@ final class PixelIpcServer {
             return
         }
 
+        // Restrictive umask so the socket is never reachable by others, not even between bind and chmod.
+        let oldMask = umask(0o077)
         let bindRc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                 Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
+        umask(oldMask)
         guard bindRc == 0 else {
             PixelModel.log("[ipc] bind(\(path)) failed: errno=\(errno)")
             Darwin.close(fd)
@@ -123,6 +152,10 @@ final class PixelIpcServer {
         var one: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         Self.setSocketTimeouts(fd: fd, recvSec: 3, sendSec: 5)
+        guard Self.peerIsCurrentUser(fd) else {
+            PixelModel.log("[ipc] rejected a client running as another user")
+            return
+        }
 
         var reqData = Data()
         var buf = [UInt8](repeating: 0, count: 1024)
@@ -211,13 +244,13 @@ final class PixelIpcServer {
         defer { Darwin.close(fd) }
         var one: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        guard var addr = makeUnixAddress(socketPath) else { return false }
+        guard isPrivateDir(socketDir), var addr = makeUnixAddress(socketPath) else { return false }
         let connRc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                 Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        return connRc == 0
+        return connRc == 0 && peerIsCurrentUser(fd)
     }
 
     private static func tryCallSocket(_ cmdLine: String) -> String? {
@@ -229,13 +262,15 @@ final class PixelIpcServer {
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setSocketTimeouts(fd: fd, recvSec: 15, sendSec: 3)
 
-        guard var addr = makeUnixAddress(socketPath) else { return nil }
+        guard isPrivateDir(socketDir), var addr = makeUnixAddress(socketPath) else { return nil }
         let connRc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                 Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard connRc == 0 else { return nil }
+        // Only send commands (and read replies) when Pixel.app itself, running as this user, answers.
+        guard peerIsCurrentUser(fd) else { return nil }
 
         guard let payload = (cmdLine + "\n").data(using: .utf8),
               writeAll(fd: fd, data: payload) else {
@@ -496,6 +531,55 @@ final class PixelIpcServer {
     }
 
     // MARK: - Low-Level POSIX Helpers
+
+    // MARK: - Socket folder and peer checks
+
+    /// Creates the socket folder (0700) when missing. False when it exists but is a symlink, is owned by
+    /// another user, or is reachable by the group or others and cannot be tightened.
+    private static func prepareSocketDir() -> Bool {
+        let dir = socketDir
+        var st = stat()
+        if lstat(dir, &st) != 0 {
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
+            do {
+                try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+            } catch {
+                return false
+            }
+            guard lstat(dir, &st) == 0 else { return false }
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else { return false }
+        if (st.st_mode & 0o077) != 0 {
+            guard chmod(dir, 0o700) == 0 else { return false }
+        }
+        return true
+    }
+
+    /// A real directory owned by this user with no group/other access (checked by the CLI before connecting).
+    private static func isPrivateDir(_ dir: String) -> Bool {
+        var st = stat()
+        guard lstat(dir, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == getuid() && (st.st_mode & 0o077) == 0
+    }
+
+    /// The connected peer runs as this user (getpeereid). Used by both the server and the CLI.
+    private static func peerIsCurrentUser(_ fd: Int32) -> Bool {
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        guard getpeereid(fd, &uid, &gid) == 0 else { return false }
+        return uid == getuid()
+    }
+
+    /// Removes the /tmp socket of earlier releases when it is ours, so a stale CLI fails fast.
+    private static func removeLegacySocket() {
+        var st = stat()
+        let legacy = legacySocketPath
+        if lstat(legacy, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() {
+            Darwin.unlink(legacy)
+        }
+    }
 
     private static func makeUnixAddress(_ path: String) -> sockaddr_un? {
         var addr = sockaddr_un()
