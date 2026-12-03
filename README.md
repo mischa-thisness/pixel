@@ -169,7 +169,7 @@ pixel/
 │   ├── PixelApp/                 # Native SwiftUI/AppKit macOS menu bar app + Unix IPC + Embedded MCP
 │   ├── update.sh                 # Zero-exposure Git-pull auto-updater (rollback-safe)
 │   ├── install-autoupdate.sh     # One-command macOS LaunchAgent bootstrap (5-min poll)
-│   ├── hammerspoon/              # Optional Flex Display, Full Mirror, AirPods handoff & ADB kill-switch
+│   ├── hammerspoon/              # Unsupported example: Flex Display, Full Mirror, AirPods handoff & ADB kill-switch
 │   ├── launchagents/             # us.thisness.pixelapp.plist + us.thisness.pixel-updater.plist
 │   └── raycast/                  # pixel-hud.sh Raycast launcher
 ├── windows/
@@ -190,7 +190,8 @@ pixel/
 │   │   ├── github_known_hosts    # GitHub's pinned SSH host keys (only for PIXEL_REPO_SSH=1)
 │   │   └── termux.properties.example
 │   └── setup/                    # Provisioning helpers (finish_pixel_install.sh, linux-setup.sh,
-│                                 # ai-voice-bridge/voice_bridge.py, legacy-sovereign-unlock/)
+│                                 # ai-voice-bridge/voice_bridge.py; legacy-sovereign-unlock/ is an
+│                                 # unsupported example not used by the apps)
 ├── shared_icons/                 # Exported monochrome SF Symbols PNGs + SharedSymbolAssets.cs
 ├── config/
 │   ├── config.example.json       # Shared ~/.config/pixel/config.json schema (NO secrets)

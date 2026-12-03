@@ -1,6 +1,14 @@
 -- Extracted from ~/.hammerspoon/init.lua (Section 7: Pixel 10 Pro XL & AirPods Handoff)
+-- UNSUPPORTED EXAMPLE: not installed, tested or kept in step with the apps; adapt it to your setup.
 -- Requires scrcpy 5.0+ (--hwdec, --flex-display, --new-display) at /opt/homebrew/bin/scrcpy;
 -- an older scrcpy exits immediately. Run `pixel doctor` to check the installed version.
+-- Uses `hyper` (modifier table) and `agentHUD(text, seconds)` from your init.lua when it defines
+-- them; otherwise the fallbacks below are used.
+
+hyper = hyper or { "cmd", "alt", "ctrl", "shift" }
+agentHUD = agentHUD or function(text, seconds)
+  hs.alert.show(text, seconds or 1.5)
+end
 
 -- 7. Pixel 10 Pro XL Sovereign Controls & AirPods Pro Bidirectional Handoff
 local function readJSONFile(path)
@@ -11,10 +19,21 @@ local function readJSONFile(path)
   return hs.json.decode(raw) or {}
 end
 
-local function pixelBridgeCfg()
+-- Same files the apps read: ~/.config/pixel/ when the file exists there, else the legacy
+-- ~/.config/pixel-bridge/ copy (never both).
+local function pixelConfigFile(name)
   local home = os.getenv("HOME")
-  return readJSONFile(home .. "/.config/pixel-bridge/config.json"),
-         readJSONFile(home .. "/.config/pixel-bridge/secrets.json")
+  local primary = home .. "/.config/pixel/" .. name
+  local f = io.open(primary, "r")
+  if f then
+    f:close()
+    return readJSONFile(primary)
+  end
+  return readJSONFile(home .. "/.config/pixel-bridge/" .. name)
+end
+
+local function pixelBridgeCfg()
+  return pixelConfigFile("config.json"), pixelConfigFile("secrets.json")
 end
 
 function launchPixelFlexDisplay(appPkg)
@@ -144,7 +163,7 @@ function claimAirPodsOnMac()
   local cfg, sec = pixelBridgeCfg()
   local mac = validAirPodsMac(cfg)
   if not mac then
-    agentHUD("Set airpods_mac (AA:BB:CC:DD:EE:FF) in ~/.config/pixel-bridge/config.json first", 2.5)
+    agentHUD("Set airpods_mac (AA:BB:CC:DD:EE:FF) in ~/.config/pixel/config.json first", 2.5)
     return
   end
   taskerPost(cfg, sec, "/airpods/disconnect", nil)

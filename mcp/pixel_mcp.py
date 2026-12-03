@@ -4415,6 +4415,14 @@ def serve_http(host: str, port: int) -> int:
 # Client Config Generator & Isolated Self-Test
 # ---------------------------------------------------------------------------
 
+def stdio_client_python() -> str:
+    """Interpreter for a printed stdio client config. On Windows "python3" often resolves to the
+    Microsoft Store stub, so the interpreter running this script (by full path) is used there."""
+    if os.name == "nt" and sys.executable:
+        return sys.executable
+    return "python3"
+
+
 def print_client_config(client: str) -> None:
     script_path = str(Path(__file__).resolve())
     port = int(os.environ.get("PIXEL_MCP_PORT") or DEFAULT_MCP_PORT)
@@ -4426,7 +4434,7 @@ def print_client_config(client: str) -> None:
             # Installed as the pixel-mcp package (pipx, uvx, pip): run it with the interpreter it lives in.
             server: Dict[str, Any] = {"command": sys.executable, "args": ["-m", "pixel_mcp"]}
         else:
-            server = {"command": "python3", "args": [script_path]}
+            server = {"command": stdio_client_python(), "args": [script_path]}
         out: Dict[str, Any] = {"mcpServers": {"pixel": server}}
     else:
         # HTTP clients must send the bearer token. The printed config contains it: keep it private.
