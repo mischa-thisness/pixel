@@ -89,14 +89,22 @@ final class PixelAgentServer: @unchecked Sendable {
         "Send 'Authorization: Bearer <token>'. The token is PIXEL_MCP_TOKEN, else agent_remote_token in the config file, "
         + "else the contents of the agent-token file next to it (~/.config/pixel/agent-token)."
 
-    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
-        let ab = Array(a.utf8)
-        let bb = Array(b.utf8)
-        guard ab.count == bb.count, !ab.isEmpty else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+    /// Compares the provided token with the expected one. The time depends only on the expected token's
+    /// length, never on where the inputs differ or on the provided length.
+    static func constantTimeEquals(_ provided: String, _ expected: String) -> Bool {
+        let pb = Array(provided.utf8)
+        let eb = Array(expected.utf8)
+        guard !pb.isEmpty, !eb.isEmpty else { return false }
+        var diff: UInt8 = pb.count == eb.count ? 0 : 1
+        for i in 0..<eb.count { diff |= eb[i] ^ (i < pb.count ? pb[i] : 0) }
         return diff == 0
     }
+
+    /// Remote mode (non-loopback bind) is plain HTTP: the user-chosen token must be long enough not to be
+    /// guessed. Same limit as MIN_REMOTE_TOKEN_LENGTH in mcp/pixel_mcp.py and the C# server.
+    static let minRemoteTokenLength = 32
+
+    private let authThrottle = PixelAuthThrottle()
 
     // MARK: - POSIX Loopback HTTP/1.1 + SSE Listener
 
@@ -108,9 +116,25 @@ final class PixelAgentServer: @unchecked Sendable {
         }
         stateLock.unlock()
 
+        // PIXEL_MCP_HOST may name 0.0.0.0 or one IPv4 address (prefer the tailnet address). Remote mode is
+        // plain HTTP and needs an explicit token of at least minRemoteTokenLength characters.
         let hostEnv = ProcessInfo.processInfo.environment["PIXEL_MCP_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let bindAny = (hostEnv == "0.0.0.0") && !Self.explicitToken(model: model).isEmpty
-        let bindIP: in_addr_t = bindAny ? INADDR_ANY : inet_addr("127.0.0.1")
+        var bindIP: in_addr_t = inet_addr("127.0.0.1")
+        var bindLabel = "127.0.0.1"
+        if !hostEnv.isEmpty && hostEnv != "127.0.0.1" && hostEnv != "localhost" {
+            var parsed = in_addr()
+            let wanted: in_addr_t? = hostEnv == "0.0.0.0" ? INADDR_ANY
+                : (inet_pton(AF_INET, hostEnv, &parsed) == 1 ? parsed.s_addr : nil)
+            if wanted == nil {
+                PixelModel.log("[mcp] ignoring PIXEL_MCP_HOST (not 0.0.0.0 or an IPv4 address); listening on 127.0.0.1 only")
+            } else if Self.explicitToken(model: model).count < Self.minRemoteTokenLength {
+                PixelModel.log("[mcp] remote bind refused: set PIXEL_MCP_TOKEN or agent_remote_token to at least \(Self.minRemoteTokenLength) random characters; listening on 127.0.0.1 only")
+            } else if let w = wanted {
+                bindIP = w
+                bindLabel = hostEnv
+                PixelModel.log("[mcp] WARNING: remote mode is plain HTTP on \(hostEnv). Prefer the tailnet address over 0.0.0.0, or put a TLS reverse proxy in front.")
+            }
+        }
 
         // Every request needs the bearer token, so the server does not start without one.
         if Self.configuredToken(model: model, create: true).isEmpty {
@@ -145,7 +169,7 @@ final class PixelAgentServer: @unchecked Sendable {
 
         if !bindPort(port) {
             // Never fall back to another port: clients (and their token) would go to whoever holds this one.
-            startError = "cannot bind \(bindAny ? "0.0.0.0" : "127.0.0.1"):\(port) (errno=\(errno))"
+            startError = "cannot bind \(bindLabel):\(port) (errno=\(errno))"
             PixelModel.log("[mcp] listener disabled: \(startError ?? ""). Another process is using the port; stop it or set agent_mcp_port / PIXEL_MCP_PORT.")
             Darwin.close(fd)
             return
@@ -258,19 +282,32 @@ final class PixelAgentServer: @unchecked Sendable {
             return
         }
 
-        // 2. Every route and every peer (loopback included) must present the bearer token.
+        // 2. Remote peers that keep sending wrong tokens are slowed down (remote mode is plain HTTP).
+        let throttled = !remoteIP.hasPrefix("127.")
+        if throttled {
+            let waitS = authThrottle.retryAfter(remoteIP)
+            if waitS > 0 {
+                writeJsonResponse(fd: fd, status: 429, obj: ["ok": false, "error": "too_many_auth_failures", "retry_after_s": waitS],
+                                  extraHeaders: ["Retry-After": String(waitS)], headOnly: method == "HEAD")
+                return
+            }
+        }
+
+        // 3. Every route and every peer (loopback included) must present the bearer token.
         model?.loadConfig()
         let expectedTok = Self.configuredToken(model: model, create: true)
         let authHdr = headers["authorization"] ?? ""
         let providedTok = authHdr.lowercased().hasPrefix("bearer ") ? String(authHdr.dropFirst(7)).trimmingCharacters(in: .whitespaces) : ""
 
         if expectedTok.isEmpty || !Self.constantTimeEquals(providedTok, expectedTok) {
+            if throttled { authThrottle.recordFailure(remoteIP) }
             writeJsonResponse(fd: fd, status: 401,
                               obj: ["ok": false, "error": "unauthorized", "hint": Self.unauthorizedHint],
                               extraHeaders: ["WWW-Authenticate": "Bearer realm=\"pixel\""],
                               headOnly: method == "HEAD")
             return
         }
+        if throttled { authThrottle.reset(remoteIP) }
 
         // POST bodies must be JSON (a cross-site form or text/plain "simple request" is refused).
         if method == "POST" && !body.isEmpty && !PixelValidation.isJsonContentType(headers["content-type"]) {
@@ -2141,6 +2178,52 @@ final class PixelAgentServer: @unchecked Sendable {
 
     private func jsonRpcError(id: Any, code: Int, message: String) -> [String: Any] {
         ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    }
+}
+
+// MARK: - Failed-auth throttle
+
+/// Per-client limit on failed bearer-token attempts from non-loopback peers: after `limit` failures within
+/// `window` seconds the client gets 429 until the oldest failure leaves the window. Same limits as
+/// AuthFailureThrottle in mcp/pixel_mcp.py and PixelAuthThrottle in the C# server.
+final class PixelAuthThrottle {
+    static let limit = 10
+    static let window: TimeInterval = 60
+    private static let maxClients = 4096
+
+    private let lock = NSLock()
+    private var fails: [String: [TimeInterval]] = [:]
+
+    private func recent(_ ip: String, now: TimeInterval) -> [TimeInterval] {
+        let kept = (fails[ip] ?? []).filter { now - $0 < Self.window }
+        fails[ip] = kept.isEmpty ? nil : kept
+        return kept
+    }
+
+    /// Seconds the client must wait, or 0 when it may try again.
+    func retryAfter(_ ip: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let kept = recent(ip, now: now)
+        guard kept.count >= Self.limit else { return 0 }
+        return max(1, Int((kept[kept.count - Self.limit] + Self.window - now).rounded(.up)))
+    }
+
+    func recordFailure(_ ip: String) {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if fails[ip] == nil && fails.count >= Self.maxClients {
+            for other in Array(fails.keys) { _ = recent(other, now: now) }
+            if fails.count >= Self.maxClients, let victim = fails.keys.first { fails[victim] = nil }
+        }
+        var kept = recent(ip, now: now)
+        kept.append(now)
+        fails[ip] = kept
+    }
+
+    func reset(_ ip: String) {
+        lock.lock(); defer { lock.unlock() }
+        fails[ip] = nil
     }
 }
 

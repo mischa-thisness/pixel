@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -147,15 +148,25 @@ public sealed class PixelAgentServer : IDisposable
 
     private static readonly Dictionary<string, string> UnauthorizedHeaders = new() { ["WWW-Authenticate"] = "Bearer realm=\"pixel\"" };
 
-    private static bool ConstantTimeEquals(string a, string b)
+    /// <summary>
+    /// Compares fixed-length digests in constant time, so the time depends neither on where the tokens
+    /// differ nor on whether their lengths match.
+    /// </summary>
+    private static bool ConstantTimeEquals(string provided, string expected)
     {
-        var ab = Encoding.UTF8.GetBytes(a);
-        var bb = Encoding.UTF8.GetBytes(b);
-        if (ab.Length != bb.Length || ab.Length == 0) return false;
-        int diff = 0;
-        for (int i = 0; i < ab.Length; i++) diff |= ab[i] ^ bb[i];
-        return diff == 0;
+        if (provided.Length == 0 || expected.Length == 0) return false;
+        byte[] a = SHA256.HashData(Encoding.UTF8.GetBytes(provided));
+        byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
+        return CryptographicOperations.FixedTimeEquals(a, b);
     }
+
+    /// <summary>
+    /// Remote mode (non-loopback bind) is plain HTTP: the user-chosen token must be long enough not to be
+    /// guessed. Same limit as MIN_REMOTE_TOKEN_LENGTH in mcp/pixel_mcp.py and the Swift server.
+    /// </summary>
+    internal const int MinRemoteTokenLength = 32;
+
+    private readonly PixelAuthThrottle _authThrottle = new();
 
     public void Start()
     {
@@ -170,9 +181,26 @@ public sealed class PixelAgentServer : IDisposable
             return;
         }
 
-        string? hostEnv = Environment.GetEnvironmentVariable("PIXEL_MCP_HOST")?.Trim();
-        bool wantsAny = hostEnv is "0.0.0.0" or "::" && !string.IsNullOrWhiteSpace(ExplicitToken(_engine));
-        IPAddress bindIp = wantsAny ? IPAddress.Any : IPAddress.Loopback;
+        // PIXEL_MCP_HOST may name 0.0.0.0 / :: or one IP address (prefer the tailnet address). Remote mode is
+        // plain HTTP and needs an explicit token of at least MinRemoteTokenLength characters.
+        string hostEnv = Environment.GetEnvironmentVariable("PIXEL_MCP_HOST")?.Trim() ?? "";
+        IPAddress bindIp = IPAddress.Loopback;
+        if (hostEnv.Length > 0 && hostEnv is not ("127.0.0.1" or "localhost"))
+        {
+            IPAddress? wanted = hostEnv is "0.0.0.0" or "::" ? IPAddress.Any
+                : IPAddress.TryParse(hostEnv, out var parsedIp) ? parsedIp : null;
+            if (wanted == null)
+                PixelEngine.Log("[mcp] ignoring PIXEL_MCP_HOST (not 0.0.0.0 or an IP address); listening on 127.0.0.1 only");
+            else if (IPAddress.IsLoopback(wanted))
+                bindIp = IPAddress.Loopback;
+            else if (ExplicitToken(_engine).Length < MinRemoteTokenLength)
+                PixelEngine.Log($"[mcp] remote bind refused: set PIXEL_MCP_TOKEN or agent_remote_token to at least {MinRemoteTokenLength} random characters; listening on 127.0.0.1 only");
+            else
+            {
+                bindIp = wanted;
+                PixelEngine.Log($"[mcp] WARNING: remote mode is plain HTTP on {hostEnv}. Prefer the tailnet address over 0.0.0.0, or put a TLS reverse proxy in front.");
+            }
+        }
 
         // Every request needs the bearer token, so the server does not start without one.
         if (string.IsNullOrEmpty(ConfiguredToken(_engine, create: true)))
@@ -262,7 +290,27 @@ public sealed class PixelAgentServer : IDisposable
                 return;
             }
 
-            // 2. Every route and every peer (loopback included) must present the bearer token.
+            // 2. Remote peers that keep sending wrong tokens are slowed down (remote mode is plain HTTP).
+            string peer = "";
+            bool throttled = false;
+            if (client.Client.RemoteEndPoint is IPEndPoint remoteEp)
+            {
+                IPAddress peerIp = remoteEp.Address.IsIPv4MappedToIPv6 ? remoteEp.Address.MapToIPv4() : remoteEp.Address;
+                peer = peerIp.ToString();
+                throttled = !IPAddress.IsLoopback(peerIp);
+            }
+            if (throttled)
+            {
+                int waitS = _authThrottle.RetryAfter(peer);
+                if (waitS > 0)
+                {
+                    await WriteJsonAsync(stream, 429, new { ok = false, error = "too_many_auth_failures", retry_after_s = waitS },
+                        new Dictionary<string, string> { ["Retry-After"] = waitS.ToString(CultureInfo.InvariantCulture) }, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // 3. Every route and every peer (loopback included) must present the bearer token.
             _engine.LoadConfig();
             string expectedTok = ConfiguredToken(_engine, create: true);
             headers.TryGetValue("authorization", out string? authHdr);
@@ -272,11 +320,13 @@ public sealed class PixelAgentServer : IDisposable
 
             if (string.IsNullOrEmpty(expectedTok) || !ConstantTimeEquals(providedTok, expectedTok))
             {
+                if (throttled) _authThrottle.RecordFailure(peer);
                 byte[] deny = Encoding.UTF8.GetBytes(UnauthorizedJson);
                 await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
                     method == "HEAD" ? Array.Empty<byte>() : deny, UnauthorizedHeaders, ct, contentLengthOverride: deny.Length).ConfigureAwait(false);
                 return;
             }
+            if (throttled) _authThrottle.Reset(peer);
 
             // POST bodies must be JSON (a cross-site form or text/plain "simple request" is refused).
             headers.TryGetValue("content-type", out string? contentTypeHdr);

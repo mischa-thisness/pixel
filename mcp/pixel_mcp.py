@@ -26,6 +26,7 @@ import hmac
 import http.client
 import http.server
 import io
+import ipaddress
 import json
 import os
 import re
@@ -624,7 +625,7 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def constant_time_eq(a: str, b: str) -> bool:
+def constant_time_eq(a: str, b: str) -> bool:  # hmac.compare_digest: no early exit on content
     if not a or not b:
         return False
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
@@ -760,6 +761,84 @@ def host_header_allowed(value: Optional[str], extra: Optional[List[str]] = None)
     if name == "localhost" or _HOST_IPV4_RE.fullmatch(name):
         return True
     return name in (extra if extra is not None else allowed_host_names())
+
+
+# Remote mode (non-loopback bind) is plain HTTP: the user-chosen token must be long enough not to be
+# guessed, and failed attempts from non-loopback peers are throttled. Same limits in the Swift and C# servers.
+MIN_REMOTE_TOKEN_LENGTH = 32
+AUTH_FAIL_LIMIT = 10
+AUTH_FAIL_WINDOW_S = 60.0
+
+
+def remote_bind_error(host: str) -> Optional[str]:
+    """None when binding `host` is allowed, else why not (non-loopback needs a strong explicit token)."""
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return None
+    tok = explicit_token()
+    if not tok:
+        return "Refusing non-loopback bind without PIXEL_MCP_TOKEN or agent_remote_token configured."
+    if len(tok) < MIN_REMOTE_TOKEN_LENGTH:
+        return (f"Refusing non-loopback bind: PIXEL_MCP_TOKEN / agent_remote_token must be at least "
+                f"{MIN_REMOTE_TOKEN_LENGTH} random characters (for example: python3 -c \"import secrets; print(secrets.token_hex(32))\").")
+    return None
+
+
+def is_loopback_peer(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return bool((mapped or addr).is_loopback)
+
+
+class AuthFailureThrottle:
+    """Per-client limit on failed bearer-token attempts: after `limit` failures within `window_s`
+    seconds the client gets 429 until the oldest failure leaves the window."""
+
+    def __init__(self, limit: int = AUTH_FAIL_LIMIT, window_s: float = AUTH_FAIL_WINDOW_S,
+                 max_clients: int = 4096, clock: Any = time.monotonic) -> None:
+        self.limit = limit
+        self.window_s = window_s
+        self.max_clients = max_clients
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._fails: Dict[str, List[float]] = {}
+
+    def _recent(self, ip: str, now: float) -> List[float]:
+        recent = [t for t in self._fails.get(ip, []) if now - t < self.window_s]
+        if recent:
+            self._fails[ip] = recent
+        else:
+            self._fails.pop(ip, None)
+        return recent
+
+    def retry_after(self, ip: str) -> int:
+        """Seconds the client must wait, or 0 when it may try again."""
+        with self._lock:
+            now = self.clock()
+            recent = self._recent(ip, now)
+            if len(recent) < self.limit:
+                return 0
+            return max(1, int(recent[-self.limit] + self.window_s - now + 0.999))
+
+    def record_failure(self, ip: str) -> None:
+        with self._lock:
+            now = self.clock()
+            if ip not in self._fails and len(self._fails) >= self.max_clients:
+                for other in list(self._fails):
+                    self._recent(other, now)
+                if len(self._fails) >= self.max_clients:
+                    self._fails.pop(next(iter(self._fails)))
+            self._recent(ip, now)
+            self._fails.setdefault(ip, []).append(now)
+
+    def reset(self, ip: str) -> None:
+        with self._lock:
+            self._fails.pop(ip, None)
+
+
+AUTH_THROTTLE = AuthFailureThrottle()
 
 
 def is_json_content_type(value: Optional[str]) -> bool:
@@ -3164,13 +3243,21 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
 
-    def _check_security(self, path: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+    def _check_security(self, path: str) -> Optional[Tuple[int, Dict[str, Any], Optional[Dict[str, str]]]]:
         # Block all browser Origin: headers (CSRF & DNS-rebinding defense)
         if self.headers.get("Origin"):
-            return 403, {"ok": False, "error": "browser_origin_forbidden"}
+            return 403, {"ok": False, "error": "browser_origin_forbidden"}, None
         # DNS rebinding: same-origin requests after a rebind carry no Origin, but their Host is the attacker's name.
         if not host_header_allowed(self.headers.get("Host")):
-            return 403, {"ok": False, "error": "host_not_allowed", "hint": HOST_NOT_ALLOWED_HINT}
+            return 403, {"ok": False, "error": "host_not_allowed", "hint": HOST_NOT_ALLOWED_HINT}, None
+
+        # Remote peers that keep sending wrong tokens are slowed down (remote mode is plain HTTP).
+        peer = str(self.client_address[0]) if self.client_address else ""
+        throttled = not is_loopback_peer(peer)
+        if throttled:
+            wait_s = AUTH_THROTTLE.retry_after(peer)
+            if wait_s:
+                return 429, {"ok": False, "error": "too_many_auth_failures", "retry_after_s": wait_s}, {"Retry-After": str(wait_s)}
 
         # Every route and every peer (loopback included) must present the bearer token.
         cfg = load_config()
@@ -3178,13 +3265,17 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         provided_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
         if not expected_tok or not constant_time_eq(provided_tok, expected_tok):
-            return 401, {"ok": False, "error": "unauthorized", "hint": UNAUTHORIZED_HINT}
+            if throttled:
+                AUTH_THROTTLE.record_failure(peer)
+            return 401, {"ok": False, "error": "unauthorized", "hint": UNAUTHORIZED_HINT}, None
+        if throttled:
+            AUTH_THROTTLE.reset(peer)
 
         # Discovery stays readable (with the token) so a client can see why the API is off.
         if path not in ("/.well-known/agent.json", "/openapi.json"):
             blocked = api_disabled_error(cfg)
             if blocked:
-                return 503, blocked
+                return 503, blocked, None
 
         return None
 
@@ -3198,7 +3289,7 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         denied = self._check_security(path)
         if denied:
-            self._send_json(denied[0], denied[1])
+            self._send_json(*denied)
             return
         if path == "/mcp":
             self._send_empty(204, {"Mcp-Session-Id": _SESSION_ID})
@@ -3210,7 +3301,7 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         denied = self._check_security(path)
         if denied:
-            self._send_json(denied[0], denied[1])
+            self._send_json(*denied)
             return
 
         port = self._server_port()
@@ -3269,7 +3360,7 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         denied = self._check_security(path)
         if denied:
-            self._send_json(denied[0], denied[1])
+            self._send_json(*denied)
             return
 
         length = int(self.headers.get("Content-Length") or "0")
@@ -3449,8 +3540,9 @@ def serve_stdio() -> int:
 
 
 def serve_http(host: str, port: int) -> int:
-    if host not in ("127.0.0.1", "::1", "localhost") and not explicit_token():
-        print("ERROR: Refusing non-loopback bind without PIXEL_MCP_TOKEN or agent_remote_token configured.", file=sys.stderr)
+    bind_err = remote_bind_error(host)
+    if bind_err:
+        print(f"ERROR: {bind_err}", file=sys.stderr)
         return 2
     if not configured_token(create=True):
         print(f"ERROR: Could not read or create the API token file {agent_token_path()}; refusing to start without authentication.", file=sys.stderr)
@@ -3467,6 +3559,10 @@ def serve_http(host: str, port: int) -> int:
         print("[pixel-mcp] The server is running but answers 503 agent_config_invalid until the config file is fixed.", file=sys.stderr, flush=True)
     token_source = "PIXEL_MCP_TOKEN / agent_remote_token" if explicit_token() else str(agent_token_path())
     print(f"[pixel-mcp] Streamable HTTP MCP + REST + SSE listening on http://{host}:{actual_port}/mcp (bearer token required: {token_source})", file=sys.stderr, flush=True)
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        print("[pixel-mcp] WARNING: remote mode is plain HTTP. Bind a tailnet/VPN address rather than 0.0.0.0, or put a "
+              "TLS reverse proxy in front; the token and all phone data are readable on any other network path.",
+              file=sys.stderr, flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -4185,6 +4281,35 @@ def run_self_test() -> int:
                 assert http_status("/api/v1/tool/pixel_status", {**auth, "Content-Type": "text/plain"}, b"{}") == 415
                 assert http_status("/mcp", {**auth, "Content-Type": "application/json; charset=utf-8"}, mcp_body) == 200
                 assert is_json_content_type("application/vnd.api+json") and not is_json_content_type("text/json")
+
+                # Remote mode: strong explicit token required, failed attempts from remote peers throttled
+                saved_env_tok = os.environ.pop("PIXEL_MCP_TOKEN", None)
+                os.environ["PIXEL_MCP_TOKEN"] = "x" * (MIN_REMOTE_TOKEN_LENGTH - 1)
+                assert remote_bind_error("0.0.0.0") and remote_bind_error("127.0.0.1") is None
+                os.environ["PIXEL_MCP_TOKEN"] = secrets.token_hex(16)
+                assert remote_bind_error("0.0.0.0") is None and remote_bind_error("100.64.0.1") is None
+                if saved_env_tok is None:
+                    os.environ.pop("PIXEL_MCP_TOKEN", None)
+                else:
+                    os.environ["PIXEL_MCP_TOKEN"] = saved_env_tok
+                assert is_loopback_peer("127.0.0.1") and is_loopback_peer("::1") and is_loopback_peer("::ffff:127.0.0.1")
+                assert not is_loopback_peer("100.64.0.1") and not is_loopback_peer("") and not is_loopback_peer("fe80::1")
+                fake_now = [1000.0]
+                thr = AuthFailureThrottle(limit=3, window_s=60.0, max_clients=2, clock=lambda: fake_now[0])
+                for _ in range(3):
+                    assert thr.retry_after("100.64.0.9") == 0
+                    thr.record_failure("100.64.0.9")
+                assert thr.retry_after("100.64.0.9") == 60 and thr.retry_after("100.64.0.8") == 0
+                fake_now[0] += 59.5
+                assert thr.retry_after("100.64.0.9") == 1
+                fake_now[0] += 1.0
+                assert thr.retry_after("100.64.0.9") == 0, "failures leave the window"
+                thr.record_failure("100.64.0.9")
+                thr.reset("100.64.0.9")
+                assert thr.retry_after("100.64.0.9") == 0
+                for ip in ("100.64.0.1", "100.64.0.2", "100.64.0.3"):
+                    thr.record_failure(ip)
+                assert len(thr._fails) <= 2, "client table is bounded"
 
                 # Kill switch agent_mcp_enabled=false (set by the user in the file) MUST return 503 on /mcp and /api/v1/*
                 edit_cfg(agent_mcp_enabled=False)

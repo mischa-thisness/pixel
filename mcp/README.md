@@ -155,7 +155,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18434/api/v1/events
 
 ## Security Guardrails & Self-Test
 
-- **Loopback-Only Default (`127.0.0.1:18434`):** Non-loopback binding is refused unless `agent_remote_token` / `PIXEL_MCP_TOKEN` is set explicitly.
+- **Loopback-Only Default (`127.0.0.1:18434`):** Non-loopback binding is refused unless `agent_remote_token` / `PIXEL_MCP_TOKEN` is set explicitly to at least 32 random characters. Remote mode is plain HTTP: bind the tailnet address (`PIXEL_MCP_HOST=<tailnet IP>`) or put a TLS reverse proxy in front. Non-loopback clients get `429 too_many_auth_failures` after 10 failed token attempts within 60 seconds.
 - **Mandatory Bearer Token:** Every route answers `401 unauthorized` without `Authorization: Bearer <token>`, also for loopback callers. If the port is already taken the server exits with an error instead of choosing another port.
 - **Browser CSRF & DNS-Rebinding Protection:** Requests carrying an `Origin:` header are rejected with `403 browser_origin_forbidden`; requests whose `Host:` is not `localhost`, an IP address or a name listed in `PIXEL_MCP_ALLOWED_HOSTS` (comma separated) get `403 host_not_allowed`; `POST` bodies must use `Content-Type: application/json` (`415 unsupported_media_type` otherwise); all responses send `Cache-Control: no-store`.
 - **Master Kill Switch:** `"agent_mcp_enabled": false` returns `503` on `/mcp` and `/api/v1/*`, and makes the stdio servers refuse tool calls even when they run standalone.
