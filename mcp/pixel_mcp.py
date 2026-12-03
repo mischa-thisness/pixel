@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import atexit
 import hmac
 import http.client
 import http.server
@@ -32,6 +33,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -1704,16 +1706,21 @@ def parse_foreground_app(raw: str) -> str:
 
 def get_active_mirror_state() -> Dict[str, Any]:
     global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
+    exited_pid: Optional[int] = None
     with _SESSION_LOCK:
         if _SCRCPY_PROC is not None and _SCRCPY_PROC.poll() is not None:
+            exited_pid = _SCRCPY_PROC.pid
             _SCRCPY_PROC = None
             _ACTIVE_MIRROR_MODE = None
             _ACTIVE_MIRROR_AUDIO = False
-        return {
+        state = {
             "active_mirror": _ACTIVE_MIRROR_MODE,
             "include_audio": _ACTIVE_MIRROR_AUDIO,
             "pid": _SCRCPY_PROC.pid if _SCRCPY_PROC is not None else None,
         }
+    if exited_pid is not None:
+        _clear_scrcpy_state(exited_pid)
+    return state
 
 
 def default_video_codec(cfg: Dict[str, Any]) -> str:
@@ -2134,7 +2141,144 @@ def _validate_sdcard_path(remote_path: str) -> Tuple[bool, str]:
     return (True, p) if ok else (False, reason)
 
 
-def _stop_standalone_scrcpy() -> Tuple[bool, str]:
+class StderrTail:
+    """Drains a child's stderr on a daemon thread and keeps only the last few KB, so a chatty scrcpy can never
+    fill the pipe and block (the Swift and C# engines drain theirs the same way)."""
+
+    def __init__(self, stream: Any, max_bytes: int = 8192) -> None:
+        self._buf = bytearray()
+        self._max = max_bytes
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._pump, args=(stream,), name="pixel-scrcpy-stderr", daemon=True)
+        self._thread.start()
+
+    def _pump(self, stream: Any) -> None:
+        try:
+            while True:
+                chunk = stream.read1(4096) if hasattr(stream, "read1") else stream.read(4096)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._buf.extend(chunk)
+                    if len(self._buf) > self._max:
+                        del self._buf[:len(self._buf) - self._max]
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def text(self, wait_s: float = 0.0) -> str:
+        if wait_s > 0:
+            self._thread.join(wait_s)
+        with self._lock:
+            return bytes(self._buf).decode("utf-8", errors="replace").strip()
+
+
+SCRCPY_STATE_FILE_NAME = "scrcpy-session.json"
+
+
+def scrcpy_state_path() -> Path:
+    """Records the standalone scrcpy child (pid, serial) next to the config so a restarted server can stop it."""
+    return primary_config_path().parent / SCRCPY_STATE_FILE_NAME
+
+
+def _write_scrcpy_state(pid: int, serial: str, session: str) -> None:
+    path = scrcpy_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": int(pid), "serial": serial, "session": session, "started": int(time.time())}, f)
+        os.replace(str(tmp), str(path))
+    except OSError:
+        pass
+
+
+def _read_scrcpy_state() -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(scrcpy_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("pid"), int) or isinstance(data.get("pid"), bool) or data["pid"] <= 0:
+        return None
+    return data
+
+
+def _clear_scrcpy_state(pid: Optional[int] = None) -> None:
+    """Remove the state file (only when it still names pid, if one is given)."""
+    if pid is not None:
+        st = _read_scrcpy_state()
+        if st is not None and st.get("pid") != pid:
+            return
+    try:
+        scrcpy_state_path().unlink()
+    except OSError:
+        pass
+
+
+def _system32_exe(name: str) -> str:
+    return os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", name)
+
+
+def process_image_name(pid: int) -> str:
+    """Lower-case executable name of a running process ('' when it is not running or cannot be read)."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run([_system32_exe("tasklist.exe"), "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                                 capture_output=True, text=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+            if not out.startswith('"'):
+                return ""  # "INFO: No tasks are running ..."
+            return out.split('","', 1)[0].strip('"').lower()
+        comm = Path(f"/proc/{int(pid)}/comm")
+        if comm.exists():
+            return comm.read_text(encoding="utf-8", errors="replace").strip().lower()
+        out = subprocess.run(["/bin/ps", "-p", str(int(pid)), "-o", "comm="], capture_output=True, text=True, timeout=5).stdout.strip()
+        return os.path.basename(out).lower()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def _kill_pid(pid: int) -> bool:
+    try:
+        if os.name == "nt":
+            r = subprocess.run([_system32_exe("taskkill.exe"), "/PID", str(int(pid)), "/T", "/F"], capture_output=True, timeout=10,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return r.returncode == 0
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _stop_recorded_scrcpy() -> bool:
+    """Stop a scrcpy this server started before it was restarted. Only the recorded pid is touched, and only while
+    it is still a scrcpy process, so another scrcpy window (the desktop app's, another device's) is left alone."""
+    st = _read_scrcpy_state()
+    if st is None:
+        return False
+    pid = int(st["pid"])
+    if pid == os.getpid() or not process_image_name(pid).startswith("scrcpy"):
+        _clear_scrcpy_state()
+        return False
+    stopped = _kill_pid(pid)
+    _clear_scrcpy_state()
+    return stopped
+
+
+def _stop_standalone_scrcpy(include_recorded: bool = True) -> Tuple[bool, str]:
     global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
     stopped = False
     with _SESSION_LOCK:
@@ -2142,22 +2286,53 @@ def _stop_standalone_scrcpy() -> Tuple[bool, str]:
         _SCRCPY_PROC = None
         _ACTIVE_MIRROR_MODE = None
         _ACTIVE_MIRROR_AUDIO = False
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.5)
-        except Exception:
+    if proc is not None:
+        if proc.poll() is None:
             try:
-                proc.kill()
+                proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
-                pass
-        stopped = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            stopped = True
+        _clear_scrcpy_state(proc.pid)
+    elif include_recorded:
+        stopped = _stop_recorded_scrcpy()
     return stopped, ("Stopped active scrcpy session." if stopped else "No active standalone scrcpy session.")
+
+
+def _stop_scrcpy_at_exit() -> None:
+    """atexit: the scrcpy child must not outlive the server that started it."""
+    try:
+        _stop_standalone_scrcpy(include_recorded=False)
+    except Exception:
+        pass
+
+
+atexit.register(_stop_scrcpy_at_exit)
+
+
+def install_termination_handlers() -> None:
+    """SIGTERM/SIGHUP end the process through SystemExit, so atexit hooks (scrcpy cleanup) run. Main thread only;
+    a handler someone else installed is kept."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            if signal.getsignal(sig) in (signal.SIG_DFL, None):
+                signal.signal(sig, lambda signum, _frame: sys.exit(128 + int(signum)))
+        except (OSError, ValueError):
+            pass
 
 
 def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     global _SCRCPY_PROC, _ACTIVE_MIRROR_MODE, _ACTIVE_MIRROR_AUDIO
-    _stop_standalone_scrcpy()
+    _stop_standalone_scrcpy(include_recorded=False)
     # A missing or too-old scrcpy fails every mode with only an early exit, so check it first.
     tv = tool_versions()
     blocker = scrcpy_launch_blocker(bool(tv["scrcpy"]["path"]), tv["scrcpy"]["version"])
@@ -2231,20 +2406,19 @@ def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, 
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env)
     except Exception as e:
         return False, {"ok": False, "error": f"scrcpy_launch_failed: {e}"}
+    # Drained for the whole session (only the tail is kept), so a full pipe can never stall the mirror.
+    err_tail = StderrTail(proc.stderr) if proc.stderr is not None else None
 
     time.sleep(0.35)
     if proc.poll() is not None:
-        err_txt = ""
-        try:
-            err_txt = (proc.stderr.read() or b"").decode("utf-8", errors="replace").strip() if proc.stderr else ""
-        except Exception:
-            pass
+        err_txt = err_tail.text(wait_s=1.0) if err_tail is not None else ""
         return False, {"ok": False, "error": "scrcpy_exited_immediately", "exit_code": proc.returncode, "stderr": err_txt[-400:]}
 
     with _SESSION_LOCK:
         _SCRCPY_PROC = proc
         _ACTIVE_MIRROR_MODE = session
         _ACTIVE_MIRROR_AUDIO = include_audio
+    _write_scrcpy_state(proc.pid, serial, session)
     return True, {
         "ok": True, "session": session, "message": f"Started {session} ({codec}).", "active_mirror": session,
         "serial": serial, "codec": codec, "pid": proc.pid, "include_audio": include_audio,
@@ -4653,6 +4827,35 @@ def run_self_test() -> int:
                 httpd.shutdown()
                 httpd.server_close()
 
+            # 5b. Standalone scrcpy lifecycle (COR-25): stderr drained for the whole session, recorded pid stopped
+            # after a restart only while it is still a scrcpy process.
+            noisy = subprocess.Popen([sys.executable, "-c", "import sys\nfor _ in range(4000): sys.stderr.write('W' * 99 + '\\n')\nsys.stderr.flush()"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            noisy_tail = StderrTail(noisy.stderr, max_bytes=1024)
+            assert noisy.wait(timeout=20) == 0, "a child writing 400 KB to stderr must not block"
+            tail_txt = noisy_tail.text(wait_s=5.0)
+            assert 0 < len(tail_txt) <= 1024 and tail_txt.endswith("W" * 99), "only the last bytes are kept"
+            assert scrcpy_state_path().parent == primary_config_path().parent
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                assert process_image_name(sleeper.pid) and not process_image_name(sleeper.pid).startswith("scrcpy")
+                _write_scrcpy_state(sleeper.pid, "SERIAL-PLACEHOLDER", "mirror")
+                if os.name != "nt":
+                    assert stat.S_IMODE(os.stat(scrcpy_state_path()).st_mode) == 0o600
+                assert _read_scrcpy_state()["pid"] == sleeper.pid
+                assert _stop_standalone_scrcpy() == (False, "No active standalone scrcpy session.")
+                assert sleeper.poll() is None, "a recorded pid that is no longer scrcpy is never killed"
+                assert _read_scrcpy_state() is None, "the stale record is dropped"
+                _write_scrcpy_state(os.getpid(), "SERIAL-PLACEHOLDER", "mirror")
+                assert _stop_recorded_scrcpy() is False and _read_scrcpy_state() is None
+                scrcpy_state_path().write_text('{"pid": "1"}', encoding="utf-8")
+                assert _read_scrcpy_state() is None
+                _clear_scrcpy_state()
+            finally:
+                sleeper.kill()
+                sleeper.wait(timeout=5)
+
             # 6. Stdio proxy: run locally only when the desktop app is unreachable; never re-run a delivered request
             desktop_hits: List[str] = []
 
@@ -4735,6 +4938,7 @@ def run_self_test() -> int:
             print("[PASS] mesh: hosts user-only by default, strict URL parsing, token only to listed https origins, no redirects")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp, Host allow-list, JSON-only POST (isolated temp config)")
             print("[PASS] HTTP limits: connection and event-stream caps (503), read deadline, 400/413 on bad Content-Length, HEAD never streams")
+            print("[PASS] standalone scrcpy: stderr drained with a bounded tail, recorded pid stopped only while it is still scrcpy")
             print("[PASS] stdio proxy: local fallback only when the desktop is unreachable; a slow desktop call returns an error, never runs twice")
             return 0
         finally:
@@ -4765,6 +4969,8 @@ def main() -> None:
         sys.exit(0 if report["ok"] else 1)
     if args.self_test:
         sys.exit(run_self_test())
+    # Long-running modes: a terminated server still stops the scrcpy window it started (atexit hook).
+    install_termination_handlers()
     if args.http:
         sys.exit(serve_http(args.host, args.port))
     sys.exit(serve_stdio())
