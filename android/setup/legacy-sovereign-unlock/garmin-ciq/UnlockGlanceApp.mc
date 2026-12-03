@@ -18,6 +18,7 @@ import Toybox.WatchUi;
 
 class MacUnlockGlanceApp extends Application.AppBase {
     // Provision locally BEFORE sideloading .prg to GARMIN/APPS/ (NEVER upload keys to Connect IQ Store!)
+    // Never commit provisioned values: CI fails when these two constants hold anything but the placeholders.
     const MAC_BASE_URL = "https://studio-mac.your-tailnet.ts.net:8443";
     const K_WATCH_HEX  = "REPLACE_WITH_K_DEVICE_HEX_FROM_PROVISION";
     const K_AUTH_HEX   = "REPLACE_WITH_K_AUTH_HEX_FROM_PROVISION";

@@ -1497,7 +1497,7 @@ public sealed class PixelAgentServer : IDisposable
                 string action = (GetString(args, "action") ?? "list_hosts").ToLowerInvariant();
                 var hosts = new Dictionary<string, string>(cfg.MeshHosts, StringComparer.OrdinalIgnoreCase);
                 if (action == "list_hosts")
-                    return (true, new { ok = true, hosts, config_file = PixelEngine.ResolvePrimaryConfigPath() });
+                    return (true, new { ok = true, hosts = RedactHosts(hosts), config_file = PixelEngine.ResolvePrimaryConfigPath() });
 
                 if (action == "set_host")
                 {
@@ -1510,7 +1510,7 @@ public sealed class PixelAgentServer : IDisposable
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
                     PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
-                    return (true, new { ok = true, alias, url = hosts[alias], hosts });
+                    return (true, new { ok = true, alias, url = hosts[alias], hosts = RedactHosts(hosts) });
                 }
                 if (action == "remove_host")
                 {
@@ -1519,7 +1519,7 @@ public sealed class PixelAgentServer : IDisposable
                     var mhNode = new JsonObject();
                     foreach (var kv in hosts) mhNode[kv.Key] = kv.Value;
                     PersistConfigValues(new JsonObject { ["mesh_hosts"] = mhNode });
-                    return (true, new { ok = true, alias, removed, hosts });
+                    return (true, new { ok = true, alias, removed, hosts = RedactHosts(hosts) });
                 }
                 if (action == "probe_status")
                 {
@@ -1755,8 +1755,32 @@ public sealed class PixelAgentServer : IDisposable
         return RedactNode(raw) ?? new JsonObject();
     }
 
+    /// <summary>
+    /// Value-based redaction for strings under keys that do not look secret (mesh URLs, peer status text):
+    /// URL credentials, token-like query parameters, bearer values and long random-looking runs. Keep the
+    /// patterns identical to SECRET_VALUE_PATTERNS in mcp/pixel_mcp.py and secretValuePatterns (Swift).
+    /// </summary>
+    private static readonly (Regex Rx, string Replacement)[] SecretValuePatterns =
+    {
+        (new Regex(@"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?#@]+@", RegexOptions.CultureInvariant), "$1***REDACTED***@"),
+        (new Regex(@"(?i)([?&;](?:access_token|refresh_token|id_token|token|auth|key|api_key|apikey|secret|client_secret|password|passwd|pwd|sig|signature)=)[^&#\s""']+", RegexOptions.CultureInvariant), "$1***REDACTED***"),
+        (new Regex(@"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}", RegexOptions.CultureInvariant), "$1***REDACTED***"),
+        (new Regex(@"(?<![A-Za-z0-9_+\-])(?=[A-Za-z0-9_+\-]*[0-9])(?=[A-Za-z0-9_+\-]*[A-Za-z])[A-Za-z0-9_+\-]{32,}={0,2}(?![A-Za-z0-9_+=\-])", RegexOptions.CultureInvariant), "***REDACTED***"),
+    };
+
+    private static Dictionary<string, string> RedactHosts(Dictionary<string, string> hosts) =>
+        hosts.ToDictionary(kv => kv.Key, kv => RedactSecretValues(kv.Value), StringComparer.OrdinalIgnoreCase);
+
+    internal static string RedactSecretValues(string text)
+    {
+        foreach (var (rx, replacement) in SecretValuePatterns) text = rx.Replace(text, replacement);
+        return text;
+    }
+
     private static JsonNode? RedactNode(JsonNode? node)
     {
+        if (node is JsonValue val && val.TryGetValue(out string? str))
+            return JsonValue.Create(RedactSecretValues(str));
         if (node is JsonObject obj)
         {
             var copy = new JsonObject();

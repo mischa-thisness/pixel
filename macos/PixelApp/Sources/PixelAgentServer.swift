@@ -1359,7 +1359,7 @@ final class PixelAgentServer: @unchecked Sendable {
             var hosts = cfg.meshHosts
             switch action {
             case "list_hosts":
-                return (true, ["ok": true, "hosts": hosts, "config_file": PixelModel.resolvePrimaryConfigPath()])
+                return (true, ["ok": true, "hosts": Self.redactSecrets(hosts), "config_file": PixelModel.resolvePrimaryConfigPath()])
             case "set_host":
                 let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let urlStr = ((args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1371,12 +1371,12 @@ final class PixelAgentServer: @unchecked Sendable {
                 }
                 hosts[alias] = parsedUrl.normalized
                 persistConfigValues(["mesh_hosts": hosts])
-                return (true, ["ok": true, "alias": alias, "url": parsedUrl.normalized, "hosts": hosts])
+                return (true, ["ok": true, "alias": alias, "url": parsedUrl.normalized, "hosts": Self.redactSecrets(hosts)])
             case "remove_host":
                 let alias = ((args["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let removed = hosts.removeValue(forKey: alias) != nil
                 persistConfigValues(["mesh_hosts": hosts])
-                return (true, ["ok": true, "alias": alias, "removed": removed, "hosts": hosts])
+                return (true, ["ok": true, "alias": alias, "removed": removed, "hosts": Self.redactSecrets(hosts)])
             case "probe_status":
                 let flt = ((args["alias"] as? String) ?? "").lowercased()
                 // The mesh token also authorises command execution on the peers, so it only goes to the
@@ -1585,7 +1585,30 @@ final class PixelAgentServer: @unchecked Sendable {
         model?.loadConfig()
     }
 
+    /// Value-based redaction for strings under keys that do not look secret (mesh URLs, peer status text):
+    /// URL credentials, token-like query parameters, bearer values and long random-looking runs. Keep the
+    /// patterns identical to SECRET_VALUE_PATTERNS in mcp/pixel_mcp.py and SecretValuePatterns (C#).
+    private static let secretValuePatterns: [(NSRegularExpression, String)] = [
+        (#"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/?#@]+@"#, "$1***REDACTED***@"),
+        (#"(?i)([?&;](?:access_token|refresh_token|id_token|token|auth|key|api_key|apikey|secret|client_secret|password|passwd|pwd|sig|signature)=)[^&#\s"']+"#, "$1***REDACTED***"),
+        (#"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}"#, "$1***REDACTED***"),
+        (#"(?<![A-Za-z0-9_+\-])(?=[A-Za-z0-9_+\-]*[0-9])(?=[A-Za-z0-9_+\-]*[A-Za-z])[A-Za-z0-9_+\-]{32,}={0,2}(?![A-Za-z0-9_+=\-])"#, "***REDACTED***"),
+    ].compactMap { pattern, template in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+    }
+
+    static func redactSecretValues(_ text: String) -> String {
+        var out = text
+        for (rx, template) in secretValuePatterns {
+            out = rx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: template)
+        }
+        return out
+    }
+
     static func redactSecrets(_ obj: Any) -> Any {
+        if let s = obj as? String {
+            return redactSecretValues(s)
+        }
         if let dict = obj as? [String: Any] {
             var copy: [String: Any] = [:]
             for (k, v) in dict {
