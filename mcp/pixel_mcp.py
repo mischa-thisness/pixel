@@ -310,6 +310,16 @@ def prune_captures(root: Optional[Path] = None, now: Optional[float] = None,
     base = str(root if root is not None else captures_dir())
     now = time.time() if now is None else now
     removed = 0
+    if os.name != "nt":
+        # On Linux the captures directory sits in the shared /tmp. Prune only a real directory owned by this
+        # user: in a sticky /tmp no other account can then swap it for a link to one of this user's folders
+        # between listing and unlinking (a pixel_capture to the transfer dir still prunes, so check here).
+        try:
+            st_base = os.lstat(base)
+        except OSError:
+            return 0
+        if not stat.S_ISDIR(st_base.st_mode) or st_base.st_uid != os.getuid():
+            return 0
     with _CAPTURE_PRUNE_LOCK:
         try:
             entries = list(os.scandir(base))
@@ -4712,6 +4722,11 @@ def run_self_test() -> int:
             assert left == sorted([CAPTURE_PART_PREFIX + "inflight.tmp", "pixel-20260100-000000-00000000.png", "pixel-20260101-000000-00000001.png",
                                    "pixel-20260102-000000-00000002.png", "pixel-folder.png", "user-notes.png"]), left
             assert prune_captures(Path(td) / "missing-dir") == 0
+            if os.name != "nt":
+                link_dir = Path(td) / "retention-link"
+                os.symlink(str(ret_dir), str(link_dir))
+                assert prune_captures(link_dir, now=now_ts + 10 * 86400, keep=0) == 0, "a linked captures dir is never pruned"
+                assert (ret_dir / "user-notes.png").exists() and len(list(ret_dir.iterdir())) == len(left)
             assert png_dimensions(fake_png[:24]) == (1080, 2400) and png_dimensions(b"GIF89a" + b"\x00" * 30) == (0, 0)
             assert extract_ui_dump("junk\n" + fake_xml + "\n") == fake_xml and extract_ui_dump("<hierarchy>") is None
 
