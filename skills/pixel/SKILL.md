@@ -18,7 +18,7 @@ Use this skill whenever the user wants to inspect or control a connected Android
    - Read state via `GET http://127.0.0.1:18434/api/v1/status`, subscribe to live updates via `GET http://127.0.0.1:18434/api/v1/events`, or invoke tools via `POST http://127.0.0.1:18434/api/v1/tool/<tool_name>`.
 3. **CLI Fallback:**
    - macOS: `pixel status --json` (and `mirror`, `flex`, `webcam`, `stop`, `reconnect`, `notifications`, `beam-audio`, `warp`, `wake`, `sleep`, `lock`, `mcp-config`).
-   - Windows: `PixelWin.exe status --json` (matching 1:1 flags + `--mcp`, `--mcp-config`).
+   - Windows: `PixelWin.exe status --json` (matching 1:1 flags + `--mcp`, `--mcp-config`). It is a GUI-subsystem exe: capture or pipe its output to get the output and exit code, or call `pixel.cmd` from the same folder, which waits and returns the exit code.
 
 ## High-Signal Tool Selection
 

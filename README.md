@@ -271,6 +271,8 @@ PixelWin keeps its preferences and startup status in `%LOCALAPPDATA%\PixelWin\` 
 
 **CLI and the running app:** `pixel <command>` / `PixelWin.exe <command>` hands the command to the running menu-bar / tray app and runs it in its own process only when no app answers. Once the app has the command it is never run a second time locally: if no reply arrives within `PIXEL_CLI_TIMEOUT` seconds (default `60`, above the slowest discovery path) the CLI prints an `ERROR:` line and exits `1`, because the command may still be running in the app.
 
+**Windows console:** `PixelWin.exe` is a GUI-subsystem program, so an interactive `cmd.exe` or PowerShell neither waits for it nor sets `%ERRORLEVEL%` / `$LASTEXITCODE` unless its output is redirected or piped (as scripts and agents usually do). For interactive use, run `pixel.cmd`, which `build.ps1` places next to `PixelWin.exe` in `windows\PixelWin\publish\`: it takes the same arguments, waits for each command and passes its exit code on (`pixel status`, `pixel mirror flex`; add that folder to `PATH` to type `pixel` anywhere). With the release download, redirect or pipe the output instead, for example `PixelWin.exe status | Out-Host` (this also sets `$LASTEXITCODE`).
+
 For optional 5-minute background auto-updates via Scheduled Task:
 ```powershell
 .\install-autoupdate.ps1    # from the pixel\windows folder above

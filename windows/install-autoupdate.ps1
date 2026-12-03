@@ -60,7 +60,13 @@ Write-Host "==> Running initial update & deploy..."
 & $updateScript -Force
 
 $liveExe = Join-Path $PSScriptRoot 'PixelWin\publish\PixelWin.exe'
-if (Test-Path $liveExe) {
+$liveCli = Join-Path $PSScriptRoot 'PixelWin\publish\pixel.cmd'
+if (Test-Path $liveCli) {
+    # pixel.cmd waits for the command, so its output does not interleave with the prompt.
     Write-Host "==> Done! Verify status:"
-    & $liveExe status
+    & $liveCli status
+}
+elseif (Test-Path $liveExe) {
+    Write-Host "==> Done! Verify status:"
+    & $liveExe status | Out-Host
 }

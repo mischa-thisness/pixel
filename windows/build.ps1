@@ -37,6 +37,8 @@ if ($SelfContained) {
     -o $stageDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 if (-not (Test-Path $stagedExe)) { throw "Staged executable missing: $stagedExe" }
+# Console front end: waits for each CLI command and passes on its exit code (PixelWin.exe is a GUI-subsystem exe).
+Copy-Item -Path (Join-Path $PSScriptRoot 'pixel.cmd') -Destination $stageDir -Force
 
 if ($StageOnly) {
     Write-Host "==> Staged verified build at $stagedExe (-StageOnly)"
