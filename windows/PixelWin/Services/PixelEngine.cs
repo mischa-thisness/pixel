@@ -1655,31 +1655,58 @@ if ($ready) {{ 'TRAY_READY' }}";
         catch { return false; }
     }
 
+    /// <summary>
+    /// True when the task exists and is enabled. Reads the task's XML definition (schtasks /XML), whose
+    /// element names and values are the same in every display language; the /FO LIST text is localized
+    /// ("Status:" / "Disabled"), so parsing it read disabled tasks as enabled on non-English Windows.
+    /// </summary>
     private static bool IsScheduledTaskEnabled(string taskName = ScheduledTaskName)
     {
         try
         {
-            var psi = new ProcessStartInfo(SchtasksExePath, $"/Query /TN \"{taskName}\" /FO LIST")
+            var psi = new ProcessStartInfo(SchtasksExePath)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            psi.ArgumentList.Add("/Query");
+            psi.ArgumentList.Add("/TN");
+            psi.ArgumentList.Add(taskName);
+            psi.ArgumentList.Add("/XML");
             using var p = Process.Start(psi);
             if (p == null) return false;
-            string stdout = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(2000);
-            if (p.ExitCode != 0) return false;
-            foreach (string rawLine in stdout.Split('\n'))
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            _ = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(5000))
             {
-                string ln = rawLine.Trim();
-                if (ln.StartsWith("Status:", StringComparison.OrdinalIgnoreCase))
-                    return !ln.Contains("Disabled", StringComparison.OrdinalIgnoreCase);
+                try { p.Kill(); } catch { }
+                return false;
             }
-            return true;
+            if (p.ExitCode != 0 || !stdoutTask.Wait(1000)) return false;
+            return TaskXmlIsEnabled(stdoutTask.Result) ?? false;
         }
         catch { return false; }
+    }
+
+    /// <summary>
+    /// Settings/Enabled of a Task Scheduler XML definition: true when the element is absent (the
+    /// default), false when it is "false", null when the text is not a task definition.
+    /// </summary>
+    internal static bool? TaskXmlIsEnabled(string xml)
+    {
+        try
+        {
+            // The declaration says UTF-16; parsing from a string ignores it.
+            var root = System.Xml.Linq.XDocument.Parse(xml.Trim()).Root;
+            System.Xml.Linq.XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+            if (root == null || root.Name != ns + "Task") return null;
+            var enabled = root.Element(ns + "Settings")?.Element(ns + "Enabled");
+            if (enabled == null) return true;
+            return !string.Equals(enabled.Value.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (System.Xml.XmlException) { return null; }
     }
 
     public bool GetStartAtLogin()
@@ -2003,7 +2030,15 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
             psi.ArgumentList.Add(script);
             using var p = Process.Start(psi);
             if (p == null) return false;
-            p.WaitForExit(5000);
+            // Drain both pipes so a chatty script cannot block on a full buffer.
+            _ = p.StandardOutput.ReadToEndAsync();
+            _ = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(20_000))
+            {
+                // ExitCode would throw on a running process; a hung registration counts as failed.
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
             return p.ExitCode == 0;
         }
         catch { return false; }

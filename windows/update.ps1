@@ -46,7 +46,7 @@ if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 524288)) {
 # Everything appended to update.log is UTF-8: build output goes through Out-File -Encoding utf8, because in
 # Windows PowerShell 5.1 `*>> $logFile` appends UTF-16LE between Write-Log's UTF-8 lines.
 function Write-Log([string]$Message) {
-    $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
     $line = "[$ts] $Message"
     Add-Content -Path $logFile -Value $line -Encoding UTF8
 }
@@ -92,7 +92,7 @@ function Write-State(
         staged_sha       = $stagedVal
         last_failed_sha  = $LastFailedSha
         last_error       = $LastError
-        last_checked_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        last_checked_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
         last_updated_utc = $updatedVal
     }
     $tmp = "$stateFile.tmp"
@@ -438,7 +438,7 @@ try {
         }
 
         if (-not $needsWinBuild) {
-            $nowUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $nowUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
             Write-Log "pulled $($localSha.Substring(0,7)) (no Windows changes - skipped rebuild)"
             Write-State 'up_to_date' $localSha $remoteSha $localSha $false '' '' $nowUtc
             Write-Output "Updated repo to $($localSha.Substring(0,7)) (no Windows rebuild needed)."
@@ -515,7 +515,7 @@ try {
             Remove-Item -Force $backupExe -ErrorAction SilentlyContinue
         }
 
-        $nowUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $nowUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
         Write-State 'updated' $localSha $remoteSha $localSha $false '' '' $nowUtc
         Write-Log "deployed PixelWin @ $($localSha.Substring(0,7))"
         Write-Output "Updated PixelWin to $($localSha.Substring(0,7))."
