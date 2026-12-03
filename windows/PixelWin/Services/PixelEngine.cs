@@ -502,8 +502,10 @@ public sealed class PixelEngine : IDisposable
         }
         catch { }
 
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-        var stderrTask = proc.StandardError.ReadToEndAsync();
+        var stdoutSink = new StringBuilder();
+        var stderrSink = new StringBuilder();
+        var stdoutTask = DrainAsync(proc.StandardOutput, stdoutSink);
+        var stderrTask = DrainAsync(proc.StandardError, stderrSink);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeoutMs);
@@ -518,9 +520,41 @@ public sealed class PixelEngine : IDisposable
             return (-2, "", "timed out");
         }
 
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
+        // The pipes reach EOF only when every holder closes them. A grandchild that inherited them (for
+        // example an adb server the command started) can keep them open long after the process exited,
+        // so wait briefly for the rest of the output and then use what was read.
+        var drain = Task.WhenAll(stdoutTask, stderrTask);
+        try
+        {
+            await drain.WaitAsync(OutputDrainAfterExit).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Log($"[proc] {Path.GetFileName(exeOrCmd)} exited, but its output pipes are still held open (a child process?); using the output read so far");
+            _ = drain.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        catch
+        {
+            // A read error: keep whatever arrived before it.
+        }
+
+        string stdout, stderr;
+        lock (stdoutSink) stdout = stdoutSink.ToString();
+        lock (stderrSink) stderr = stderrSink.ToString();
         return (proc.ExitCode, stdout.TrimEnd('\r', '\n'), stderr.TrimEnd('\r', '\n'));
+    }
+
+    private static readonly TimeSpan OutputDrainAfterExit = TimeSpan.FromSeconds(2);
+
+    /// <summary>Copies a redirected stream into <paramref name="sink"/> (locked per chunk) until EOF.</summary>
+    private static async Task DrainAsync(StreamReader reader, StringBuilder sink)
+    {
+        var buf = new char[4096];
+        int n;
+        while ((n = await reader.ReadAsync(buf.AsMemory()).ConfigureAwait(false)) > 0)
+        {
+            lock (sink) sink.Append(buf, 0, n);
+        }
     }
 
     public Task<(int ExitCode, string StdOut, string StdErr)> RunAdbAsync(
