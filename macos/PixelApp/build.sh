@@ -19,6 +19,8 @@ done
 CODESIGN_IDENTITY="${PIXEL_CODESIGN_IDENTITY:--}"
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# pixel_stop_tray: stops the menu-bar app but not `Pixel mcp` stdio servers or CLI calls.
+source "${PROJECT_DIR}/../tray-process.sh"
 APP_BUNDLE="/Applications/Pixel.app"
 BACKUP_BUNDLE="/Applications/Pixel.app.prev"
 BUILD_OUT="${PROJECT_DIR}/dist"
@@ -143,7 +145,7 @@ if [[ "$STAGE_ONLY" -eq 1 ]]; then
 fi
 
 echo "==> 4. Atomically swapping ${APP_BUNDLE}..."
-pkill -x Pixel 2>/dev/null || true
+pixel_stop_tray
 sleep 0.25
 
 rm -rf "$BACKUP_BUNDLE"

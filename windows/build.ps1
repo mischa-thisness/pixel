@@ -14,6 +14,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Stop-PixelTray / Move-PixelExeAside: stop the tray but not `PixelWin.exe --mcp` servers or CLI calls.
+. (Join-Path $PSScriptRoot 'tray-process.ps1')
 $projectDir = Join-Path $PSScriptRoot 'PixelWin'
 $publishDir = Join-Path $projectDir 'publish'
 $stageDir   = Join-Path $projectDir 'publish_stage'
@@ -48,13 +50,17 @@ if ($StageOnly) {
 if ($RestartTray) {
     Write-Host "==> Stopping \PixelWin-Tray ..."
     schtasks /End /TN "\PixelWin-Tray" 2>$null | Out-Null
-    Get-Process PixelWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-PixelTray
     Start-Sleep -Milliseconds 450
 }
 
 New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
 if (Test-Path $liveExe) {
-    Copy-Item -Path $liveExe -Destination $backupExe -Force -ErrorAction SilentlyContinue
+    # Rename, not copy: a PixelWin.exe --mcp server (left running, or respawned by its client) locks the live exe
+    # against being overwritten, which would fail the swap.
+    if (-not (Move-PixelExeAside $liveExe $backupExe)) {
+        Copy-Item -Path $liveExe -Destination $backupExe -Force -ErrorAction SilentlyContinue
+    }
 }
 
 try {

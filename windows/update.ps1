@@ -13,6 +13,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Test-PixelTrayRunning / Stop-PixelTray: the tray only, never `PixelWin.exe --mcp` servers or CLI calls.
+. (Join-Path $PSScriptRoot 'tray-process.ps1')
 
 $repoDir   = Split-Path -Parent $PSScriptRoot
 $stateDir  = Join-Path $env:USERPROFILE '.local\state\pixel-updater'
@@ -94,13 +96,13 @@ function Test-TrayHealthy([int]$TimeoutSec = 30) {
     if ($env:PIXEL_UPDATE_HEALTH_TIMEOUT) { $TimeoutSec = [int]$env:PIXEL_UPDATE_HEALTH_TIMEOUT }
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
     while ([DateTime]::UtcNow -lt $deadline) {
-        if (Get-Process -Name 'PixelWin' -ErrorAction SilentlyContinue) {
+        if (Test-PixelTrayRunning) {
             try {
                 $json = (& $liveExe status --json 2>$null | Out-String)
                 $st = $json | ConvertFrom-Json
                 if ($st -and $st.tray_running -eq $true) {
                     Start-Sleep -Seconds 3
-                    if (Get-Process -Name 'PixelWin' -ErrorAction SilentlyContinue) { return $true }
+                    if (Test-PixelTrayRunning) { return $true }
                 }
             } catch {}
         }
@@ -446,9 +448,11 @@ try {
         if (-not (Test-TrayHealthy)) {
             Write-Log "health check failed for $($localSha.Substring(0,7)) (tray not answering); restoring previous PixelWin.exe"
             schtasks /End /TN "\PixelWin-Tray" 2>$null | Out-Null
-            Get-Process PixelWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Stop-PixelTray
             Start-Sleep -Milliseconds 450
             if (Test-Path $backupExe) {
+                # The failed exe may still be held by an MCP stdio server started from it; rename it out of the way.
+                [void](Move-PixelExeAside $liveExe (Join-Path $publishDir 'PixelWin.exe.failed'))
                 Copy-Item -Path $backupExe -Destination $liveExe -Force -ErrorAction SilentlyContinue
                 Remove-Item -Force $backupExe -ErrorAction SilentlyContinue
                 Start-PixelTray

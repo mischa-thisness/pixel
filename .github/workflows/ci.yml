@@ -37,6 +37,7 @@ jobs:
       - name: Validate shell, Python, plist & JSON files
         run: |
           bash -n macos/update.sh
+          bash -n macos/tray-process.sh
           bash -n macos/install-autoupdate.sh
           bash -n macos/PixelApp/build.sh
           bash -n macos/raycast/pixel-hud.sh

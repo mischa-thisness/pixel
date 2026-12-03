@@ -19,6 +19,8 @@ for arg in "$@"; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# pixel_tray_running / pixel_stop_tray: the menu-bar app only, never `Pixel mcp` stdio servers or CLI calls.
+source "${SCRIPT_DIR}/tray-process.sh"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 STATE_DIR="${HOME}/.local/state/pixel-updater"
 STATE_FILE="${STATE_DIR}/state.json"
@@ -427,11 +429,11 @@ launch_app() {
 app_is_healthy() {
   local deadline=$((SECONDS + ${PIXEL_UPDATE_HEALTH_TIMEOUT:-30}))
   while (( SECONDS < deadline )); do
-    if pgrep -x Pixel >/dev/null 2>&1 \
+    if pixel_tray_running \
       && "${APP_BUNDLE}/Contents/MacOS/Pixel" status --json 2>/dev/null \
         | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("tray_running") is True else 1)' 2>/dev/null; then
       sleep 3
-      pgrep -x Pixel >/dev/null 2>&1 && return 0
+      pixel_tray_running && return 0
     fi
     sleep 2
   done
@@ -450,7 +452,7 @@ launch_app
 
 if ! app_is_healthy; then
   log "health check failed for ${LOCAL_SHA:0:7} (menu-bar app not answering); restoring previous Pixel.app"
-  pkill -x Pixel 2>/dev/null || true
+  pixel_stop_tray
   sleep 0.5
   if [[ -d "$BACKUP_BUNDLE" ]]; then
     rm -rf "$APP_BUNDLE"
