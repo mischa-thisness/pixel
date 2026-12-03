@@ -721,6 +721,52 @@ def is_loopback_url(url: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
+# DNS-rebinding defence: a page that rebinds its own name to 127.0.0.1 still sends that name in Host.
+# Accept only localhost, IP literals (a rebinding attack needs a DNS name) and the names the user lists
+# in PIXEL_MCP_ALLOWED_HOSTS (comma separated, e.g. a MagicDNS name for remote mode). Keep the rules
+# identical to PixelValidation.isAllowedHostHeader (Swift) and PixelValidation.IsAllowedHostHeader (C#).
+_HOST_IPV4_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_HOST_IPV6_RE = re.compile(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*")
+_HOST_PORT_RE = re.compile(r"\d{1,5}")
+
+
+def allowed_host_names() -> List[str]:
+    raw = os.environ.get("PIXEL_MCP_ALLOWED_HOSTS", "")
+    return [h.strip().lower().rstrip(".") for h in re.split(r"[,\s]+", raw) if h.strip()]
+
+
+def host_header_allowed(value: Optional[str], extra: Optional[List[str]] = None) -> bool:
+    """True when a request's Host header names this machine (see the comment above).
+    A missing or empty Host is allowed: browsers always send one, so only non-browser clients omit it."""
+    v = (value or "").strip()
+    if not v:
+        return True
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return False
+        rest = v[end + 1:]
+        if rest and not (rest.startswith(":") and _HOST_PORT_RE.fullmatch(rest[1:])):
+            return False
+        return bool(_HOST_IPV6_RE.fullmatch(v[1:end]))
+    if v.count(":") > 1:
+        return False
+    name, sep, port = v.partition(":")
+    if sep and not _HOST_PORT_RE.fullmatch(port):
+        return False
+    name = name.lower().rstrip(".")
+    if not name:
+        return False
+    if name == "localhost" or _HOST_IPV4_RE.fullmatch(name):
+        return True
+    return name in (extra if extra is not None else allowed_host_names())
+
+
+def is_json_content_type(value: Optional[str]) -> bool:
+    media = (value or "").split(";", 1)[0].strip().lower()
+    return media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+
+
 def load_tasker_token() -> str:
     for p in (
         Path.home() / ".config" / "pixel" / "secrets.json",
@@ -3081,6 +3127,11 @@ UNAUTHORIZED_HINT = (
     "Send 'Authorization: Bearer <token>'. The token is PIXEL_MCP_TOKEN, else agent_remote_token in the "
     "config file, else the contents of the agent-token file next to it (~/.config/pixel/agent-token)."
 )
+HOST_NOT_ALLOWED_HINT = (
+    "Connect through 127.0.0.1, localhost or an IP address. To use a host name (for example a MagicDNS "
+    "name in remote mode), list it in PIXEL_MCP_ALLOWED_HOSTS (comma separated)."
+)
+JSON_CONTENT_TYPE_HINT = "POST bodies must be sent with 'Content-Type: application/json'."
 
 
 class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -3117,6 +3168,9 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         # Block all browser Origin: headers (CSRF & DNS-rebinding defense)
         if self.headers.get("Origin"):
             return 403, {"ok": False, "error": "browser_origin_forbidden"}
+        # DNS rebinding: same-origin requests after a rebind carry no Origin, but their Host is the attacker's name.
+        if not host_header_allowed(self.headers.get("Host")):
+            return 403, {"ok": False, "error": "host_not_allowed", "hint": HOST_NOT_ALLOWED_HINT}
 
         # Every route and every peer (loopback included) must present the bearer token.
         cfg = load_config()
@@ -3223,6 +3277,9 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(413, {"ok": False, "error": "payload_too_large"})
             return
         raw_body = self.rfile.read(length) if length > 0 else b""
+        if raw_body and not is_json_content_type(self.headers.get("Content-Type")):
+            self._send_json(415, {"ok": False, "error": "unsupported_media_type", "hint": JSON_CONTENT_TYPE_HINT})
+            return
 
         if path == "/mcp":
             extra = {"Mcp-Session-Id": _SESSION_ID}
@@ -4109,6 +4166,26 @@ def run_self_test() -> int:
                     origin_blocked = (e.code == 403)
                 assert origin_blocked, "Expected 403 for browser Origin header!"
 
+                # DNS rebinding: a Host that is not localhost, an IP literal or a listed name MUST get 403
+                for good_host in (None, f"127.0.0.1:{port}", "localhost", f"LOCALHOST.:{port}", "[::1]:1", "100.64.0.1", "[fe80::1]"):
+                    assert host_header_allowed(good_host, []), good_host
+                for bad_host in ("evil.example", f"evil.example:{port}", "127.0.0.1.evil.example", "localhost.evil.example",
+                                 "localhost:x", "::1", "[::1", "[::1]x", ":18434", "[evil.example]"):
+                    assert not host_header_allowed(bad_host, []), bad_host
+                assert host_header_allowed("pc.tailnet.example:18434", ["pc.tailnet.example"])
+                for bad_host in ("rebind.evil.example", f"rebind.evil.example:{port}"):
+                    assert http_status("/api/v1/status?refresh=false", {**auth, "Host": bad_host}) == 403, bad_host
+                assert http_status("/api/v1/status?refresh=false", {**auth, "Host": f"localhost:{port}"}) == 200
+                os.environ["PIXEL_MCP_ALLOWED_HOSTS"] = "pc.tailnet.example, other.example"
+                assert http_status("/api/v1/status?refresh=false", {**auth, "Host": "pc.tailnet.example"}) == 200
+                os.environ.pop("PIXEL_MCP_ALLOWED_HOSTS", None)
+                # POST bodies must be JSON (a cross-site form or text/plain "simple request" is refused)
+                for ctype in ({}, {"Content-Type": "text/plain"}, {"Content-Type": "application/x-www-form-urlencoded"}):
+                    assert http_status("/mcp", {**auth, **ctype}, mcp_body) == 415, ctype
+                assert http_status("/api/v1/tool/pixel_status", {**auth, "Content-Type": "text/plain"}, b"{}") == 415
+                assert http_status("/mcp", {**auth, "Content-Type": "application/json; charset=utf-8"}, mcp_body) == 200
+                assert is_json_content_type("application/vnd.api+json") and not is_json_content_type("text/json")
+
                 # Kill switch agent_mcp_enabled=false (set by the user in the file) MUST return 503 on /mcp and /api/v1/*
                 edit_cfg(agent_mcp_enabled=False)
                 kill_ok = False
@@ -4226,7 +4303,7 @@ def run_self_test() -> int:
             print("[PASS] device target keys, connect_wireless and pin_serial restricted to user-configured addresses")
             print("[PASS] auth: bearer token required on every route for loopback callers; generated owner-only token file")
             print("[PASS] mesh: hosts user-only by default, strict URL parsing, token only to listed https origins, no redirects")
-            print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp (isolated temp config)")
+            print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp, Host allow-list, JSON-only POST (isolated temp config)")
             print("[PASS] stdio proxy: local fallback only when the desktop is unreachable; a slow desktop call returns an error, never runs twice")
             return 0
         finally:

@@ -254,6 +254,14 @@ public sealed class PixelAgentServer : IDisposable
                 return;
             }
 
+            // DNS rebinding: same-origin requests after a rebind carry no Origin, but their Host is the attacker's name.
+            headers.TryGetValue("host", out string? hostHdr);
+            if (!PixelValidation.IsAllowedHostHeader(hostHdr))
+            {
+                await WriteJsonAsync(stream, 403, new { ok = false, error = "host_not_allowed", hint = PixelValidation.HostNotAllowedHint }, null, method == "HEAD", ct).ConfigureAwait(false);
+                return;
+            }
+
             // 2. Every route and every peer (loopback included) must present the bearer token.
             _engine.LoadConfig();
             string expectedTok = ConfiguredToken(_engine, create: true);
@@ -267,6 +275,14 @@ public sealed class PixelAgentServer : IDisposable
                 byte[] deny = Encoding.UTF8.GetBytes(UnauthorizedJson);
                 await WriteHttpResponseAsync(stream, 401, "application/json; charset=utf-8",
                     method == "HEAD" ? Array.Empty<byte>() : deny, UnauthorizedHeaders, ct, contentLengthOverride: deny.Length).ConfigureAwait(false);
+                return;
+            }
+
+            // POST bodies must be JSON (a cross-site form or text/plain "simple request" is refused).
+            headers.TryGetValue("content-type", out string? contentTypeHdr);
+            if (method == "POST" && body.Length > 0 && !PixelValidation.IsJsonContentType(contentTypeHdr))
+            {
+                await WriteJsonAsync(stream, 415, new { ok = false, error = "unsupported_media_type", hint = PixelValidation.JsonContentTypeHint }, null, false, ct).ConfigureAwait(false);
                 return;
             }
 

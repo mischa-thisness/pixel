@@ -252,6 +252,11 @@ final class PixelAgentServer: @unchecked Sendable {
             writeJsonResponse(fd: fd, status: 403, obj: ["ok": false, "error": "browser_origin_forbidden"])
             return
         }
+        // DNS rebinding: same-origin requests after a rebind carry no Origin, but their Host is the attacker's name.
+        if !PixelValidation.isAllowedHostHeader(headers["host"]) {
+            writeJsonResponse(fd: fd, status: 403, obj: ["ok": false, "error": "host_not_allowed", "hint": PixelValidation.hostNotAllowedHint])
+            return
+        }
 
         // 2. Every route and every peer (loopback included) must present the bearer token.
         model?.loadConfig()
@@ -264,6 +269,12 @@ final class PixelAgentServer: @unchecked Sendable {
                               obj: ["ok": false, "error": "unauthorized", "hint": Self.unauthorizedHint],
                               extraHeaders: ["WWW-Authenticate": "Bearer realm=\"pixel\""],
                               headOnly: method == "HEAD")
+            return
+        }
+
+        // POST bodies must be JSON (a cross-site form or text/plain "simple request" is refused).
+        if method == "POST" && !body.isEmpty && !PixelValidation.isJsonContentType(headers["content-type"]) {
+            writeJsonResponse(fd: fd, status: 415, obj: ["ok": false, "error": "unsupported_media_type", "hint": PixelValidation.jsonContentTypeHint])
             return
         }
 

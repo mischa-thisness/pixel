@@ -346,4 +346,67 @@ internal static class PixelValidation
     public const string DeviceConfigHint =
         "Device address and serial keys are user-only by default. Ask the user to edit the config file, " +
         "or to set \"agent_allow_device_config\": true there.";
+
+    // DNS-rebinding defence: a page that rebinds its own name to 127.0.0.1 still sends that name in Host.
+    // Accept only localhost, IP literals (a rebinding attack needs a DNS name) and the names the user lists
+    // in PIXEL_MCP_ALLOWED_HOSTS (comma separated, e.g. a MagicDNS name for remote mode). Keep the rules
+    // identical to host_header_allowed in mcp/pixel_mcp.py and PixelValidation.isAllowedHostHeader (Swift).
+    private static readonly Regex HostIpv4Regex = new(@"^\d{1,3}(?:\.\d{1,3}){3}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex HostIpv6Regex = new(@"^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\z", RegexOptions.CultureInvariant);
+    private static readonly Regex HostPortRegex = new(@"^\d{1,5}\z", RegexOptions.CultureInvariant);
+
+    public const string HostNotAllowedHint =
+        "Connect through 127.0.0.1, localhost or an IP address. To use a host name (for example a MagicDNS " +
+        "name in remote mode), list it in PIXEL_MCP_ALLOWED_HOSTS (comma separated).";
+
+    public const string JsonContentTypeHint = "POST bodies must be sent with 'Content-Type: application/json'.";
+
+    private static string NormalizeHostName(string value) => value.Trim().ToLowerInvariant().TrimEnd('.');
+
+    public static List<string> AllowedHostNames()
+    {
+        string raw = Environment.GetEnvironmentVariable("PIXEL_MCP_ALLOWED_HOSTS") ?? "";
+        return raw.Split(new[] { ',', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(NormalizeHostName)
+            .Where(h => h.Length > 0)
+            .ToList();
+    }
+
+    /// <summary>
+    /// True when a request's Host header names this machine. A missing or empty Host is allowed:
+    /// browsers always send one, so only non-browser clients omit it.
+    /// </summary>
+    public static bool IsAllowedHostHeader(string? value, IReadOnlyCollection<string>? extra = null)
+    {
+        string v = (value ?? "").Trim();
+        if (v.Length == 0) return true;
+        if (v.StartsWith('['))
+        {
+            int end = v.IndexOf(']');
+            if (end < 0) return false;
+            string rest = v[(end + 1)..];
+            if (rest.Length > 0 && !(rest.StartsWith(':') && HostPortRegex.IsMatch(rest[1..]))) return false;
+            return HostIpv6Regex.IsMatch(v[1..end]);
+        }
+        int colons = v.Count(c => c == ':');
+        if (colons > 1) return false;
+        string name = v;
+        if (colons == 1)
+        {
+            int idx = v.IndexOf(':');
+            name = v[..idx];
+            if (!HostPortRegex.IsMatch(v[(idx + 1)..])) return false;
+        }
+        name = NormalizeHostName(name);
+        if (name.Length == 0) return false;
+        if (name == "localhost" || HostIpv4Regex.IsMatch(name)) return true;
+        return (extra ?? AllowedHostNames()).Contains(name);
+    }
+
+    /// <summary>application/json or an application/*+json media type (parameters such as charset are ignored).</summary>
+    public static bool IsJsonContentType(string? value)
+    {
+        string media = (value ?? "").Split(';', 2)[0].Trim().ToLowerInvariant();
+        return media == "application/json" || (media.StartsWith("application/", StringComparison.Ordinal) && media.EndsWith("+json", StringComparison.Ordinal));
+    }
 }

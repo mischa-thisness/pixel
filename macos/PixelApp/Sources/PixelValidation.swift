@@ -336,4 +336,65 @@ enum PixelValidation {
             return true
         }
     }
+
+    // MARK: - HTTP request checks
+
+    // DNS-rebinding defence: a page that rebinds its own name to 127.0.0.1 still sends that name in Host.
+    // Accept only localhost, IP literals (a rebinding attack needs a DNS name) and the names the user lists
+    // in PIXEL_MCP_ALLOWED_HOSTS (comma separated, e.g. a MagicDNS name for remote mode). Keep the rules
+    // identical to host_header_allowed in mcp/pixel_mcp.py and PixelValidation.IsAllowedHostHeader (C#).
+    private static let hostIpv4Pattern = #"^\d{1,3}(?:\.\d{1,3}){3}\z"#
+    private static let hostIpv6Pattern = #"^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\z"#
+    private static let hostPortPattern = #"^\d{1,5}\z"#
+
+    static let hostNotAllowedHint =
+        "Connect through 127.0.0.1, localhost or an IP address. To use a host name (for example a MagicDNS " +
+        "name in remote mode), list it in PIXEL_MCP_ALLOWED_HOSTS (comma separated)."
+
+    static let jsonContentTypeHint = "POST bodies must be sent with 'Content-Type: application/json'."
+
+    private static func normalizeHostName(_ value: String) -> String {
+        var v = value.trimmingCharacters(in: .whitespaces).lowercased()
+        while v.hasSuffix(".") { v.removeLast() }
+        return v
+    }
+
+    static func allowedHostNames() -> [String] {
+        let raw = ProcessInfo.processInfo.environment["PIXEL_MCP_ALLOWED_HOSTS"] ?? ""
+        return raw.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { normalizeHostName(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// True when a request's Host header names this machine. A missing or empty Host is allowed:
+    /// browsers always send one, so only non-browser clients omit it.
+    static func isAllowedHostHeader(_ value: String?, extra: [String]? = nil) -> Bool {
+        let v = (value ?? "").trimmingCharacters(in: .whitespaces)
+        if v.isEmpty { return true }
+        if v.hasPrefix("[") {
+            guard let end = v.firstIndex(of: "]") else { return false }
+            let inner = String(v[v.index(after: v.startIndex)..<end])
+            let rest = String(v[v.index(after: end)...])
+            if !rest.isEmpty && !(rest.hasPrefix(":") && matches(String(rest.dropFirst()), hostPortPattern)) { return false }
+            return matches(inner, hostIpv6Pattern)
+        }
+        let colons = v.filter { $0 == ":" }.count
+        if colons > 1 { return false }
+        var name = v
+        if colons == 1, let idx = v.firstIndex(of: ":") {
+            name = String(v[..<idx])
+            if !matches(String(v[v.index(after: idx)...]), hostPortPattern) { return false }
+        }
+        name = normalizeHostName(name)
+        if name.isEmpty { return false }
+        if name == "localhost" || matches(name, hostIpv4Pattern) { return true }
+        return (extra ?? allowedHostNames()).contains(name)
+    }
+
+    /// application/json or an application/*+json media type (parameters such as charset are ignored).
+    static func isJsonContentType(_ value: String?) -> Bool {
+        let media = ((value ?? "").split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return media == "application/json" || (media.hasPrefix("application/") && media.hasSuffix("+json"))
+    }
 }
