@@ -192,5 +192,45 @@ class TokenHandling(MeshTestCase):
         self.assertIn("reset to 0600", err.getvalue())
 
 
+class RemoteRepoDir(MeshTestCase):
+    """`mesh update primary/secondary` finds the peer's checkout from PIXEL_*_REPO_DIR, not a fixed folder."""
+
+    def update_command(self, role, extra_env):
+        env = dict(self.env, PIXEL_PRIMARY_URL="https://primary.example.invalid",
+                   PIXEL_SECONDARY_URL="https://secondary.example.invalid", **extra_env)
+        mod = load_mesh(env)
+        sent = []
+        with mock.patch.dict(os.environ, env, clear=False):
+            cfg = mod.load_settings()
+        with mock.patch.object(mod, "call", side_effect=lambda url, path, tok, payload=None, **kw:
+                               sent.append(payload["command"]) or {"stdout": "ok"}):
+            out = mod.run_update_node(role, cfg, "placeholder-mesh-token")
+        return out, sent
+
+    def test_defaults_are_unchanged(self):
+        _, sent = self.update_command("primary", {})
+        self.assertIn('"$HOME/Projects/pixel/macos/update.sh"', sent[0])
+        _, sent = self.update_command("secondary", {})
+        self.assertIn("'Projects\\pixel\\windows\\update.ps1'", sent[0])
+
+    def test_primary_absolute_and_home_relative(self):
+        _, sent = self.update_command("primary", {"PIXEL_PRIMARY_REPO_DIR": "/Users/example/src/pixel"})
+        self.assertEqual(sent, ["/bin/bash /Users/example/src/pixel/macos/update.sh"])
+        _, sent = self.update_command("primary", {"PIXEL_REMOTE_REPO_DIR": "~/code/my pixel"})
+        self.assertEqual(sent, ["/bin/bash \"$HOME\"/'code/my pixel/macos/update.sh'"])
+
+    def test_secondary_absolute_and_profile_relative(self):
+        _, sent = self.update_command("secondary", {"PIXEL_SECONDARY_REPO_DIR": "D:/src/pixel"})
+        self.assertIn("-Command \"& 'D:\\src\\pixel\\windows\\update.ps1'\"", sent[0])
+        _, sent = self.update_command("secondary", {"PIXEL_REMOTE_REPO_DIR": "code\\pixel"})
+        self.assertIn("(Join-Path $env:USERPROFILE 'code\\pixel\\windows\\update.ps1')", sent[0])
+
+    def test_unsafe_folder_is_refused_without_contacting_the_peer(self):
+        for bad in ("/tmp/x; rm -rf ~", "$(id)", "C:\\x'y", "/opt/../etc"):
+            out, sent = self.update_command("primary", {"PIXEL_PRIMARY_REPO_DIR": bad})
+            self.assertIn("invalid repo folder", out, bad)
+            self.assertEqual(sent, [], bad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

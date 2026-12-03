@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x macos/PixelApp/build.sh
-          macos/PixelApp/build.sh --stage-only --universal
+          macos/PixelApp/build.sh --stage-only --universal --no-repo-dir
           lipo -archs macos/PixelApp/dist/Pixel.app/Contents/MacOS/Pixel
           codesign --display --verbose=2 macos/PixelApp/dist/Pixel.app 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Runtime|flags)' || true
 

@@ -2733,7 +2733,13 @@ final class PixelModel: ObservableObject {
         let fm = FileManager.default
         let home = NSHomeDirectory()
 
-        var candidates: [String] = [
+        var candidates: [String] = []
+        // The checkout build.sh recorded in Info.plist (PixelRepoDir) comes first, so a clone outside the
+        // default folders works without install-autoupdate.sh. It gets the same owner/permission check.
+        if let repoDir = Bundle.main.object(forInfoDictionaryKey: "PixelRepoDir") as? String, repoDir.hasPrefix("/") {
+            candidates.append((repoDir as NSString).appendingPathComponent("macos/update.sh"))
+        }
+        candidates += [
             home + "/Projects/pixel/macos/update.sh",
             home + "/Projects/Pixel/macos/update.sh",
             home + "/Developer/Pixel/macos/update.sh"

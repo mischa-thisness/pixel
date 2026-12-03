@@ -254,7 +254,7 @@ cd pixel
 ./macos/PixelApp/build.sh
 open /Applications/Pixel.app
 ```
-`build.sh` links the `pixel` command into `~/.local/bin`, which is not on the default macOS `PATH`; it prints the line to add to `~/.zprofile` when needed. Then run `pixel doctor`.
+`build.sh` links the `pixel` command into `~/.local/bin`, which is not on the default macOS `PATH`; it prints the line to add to `~/.zprofile` when needed. Then run `pixel doctor`. It also records the checkout's folder in the app bundle (`PixelRepoDir` in `Info.plist`), so *Auto-Update from GitHub*, *Check for Updates* and `pixel update` find `macos/update.sh` wherever you cloned the repo (release downloads carry no such entry).
 For optional 5-minute background auto-updates via LaunchAgent:
 ```bash
 ./macos/install-autoupdate.sh
@@ -297,7 +297,7 @@ bash ~/pixel/android/termux/install-autoupdate.sh
 ```
 
 The phone side is built to let Android deep-sleep:
-- **Updates are on demand** (`mesh update`, the *10 Update All Devices* widget, or Termux:Tasker `update-mesh.sh`). For a background check, run `install-autoupdate.sh --periodic` (every 6 h, or `--periodic=HOURS`): it uses `termux-job-scheduler` (Termux:API app required) and only runs on an unmetered network while charging.
+- **Updates are on demand** (`mesh update`, the *10 Update All Devices* widget, or Termux:Tasker `update-mesh.sh`). For a background check, run `install-autoupdate.sh --periodic` (every 6 h, or `--periodic=HOURS`): it uses `termux-job-scheduler` (Termux:API app required) and only runs on an unmetered network while charging. `mesh update primary` / `secondary` run the peer's `macos/update.sh` / `windows\update.ps1` from `~/Projects/pixel` (or `~/Developer/Pixel`) / `%USERPROFILE%\Projects\pixel`; set `PIXEL_PRIMARY_REPO_DIR` / `PIXEL_SECONDARY_REPO_DIR` (or `PIXEL_REMOTE_REPO_DIR` for both) in `config.env` when the repo lives elsewhere.
 - **The Termux wake lock is opt-in.** Without it sshd may not answer while the phone dozes (this affects the Termux SSH clipboard tier). Set `PIXEL_WAKE_LOCK=1` in `~/.config/pixel-mesh/config.env` to hold it from boot, or hold it only while charging with a Tasker *Power: Any* profile that runs `~/.termux/tasker/wake-lock.sh` (exit task `wake-unlock.sh`).
 - **`android/setup/finish_pixel_install.sh` exempts only Termux, Tasker and Tailscale from Doze.** List more apps with `PIXEL_DOZE_EXEMPT_PACKAGES="pkg1 pkg2"`.
 - **Sideloaded APKs are hash-checked.** `finish_pixel_install.sh` installs an APK only when its SHA-256 matches a line in `SHA256SUMS` in the APK folder (`PIXEL_APK_DIR`, default `~/pixel-10-pro-setup/apks`). Copy the hashes from the publisher (F-Droid package page, GitHub release). **Upgrading:** without that file the APKs are skipped; the Restricted Settings and Doze steps still run.

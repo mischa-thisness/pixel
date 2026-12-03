@@ -7,6 +7,8 @@ Reads peer URLs from ~/.config/pixel-mesh/config.env (or ~/.config/pixel/config.
 import concurrent.futures
 import json
 import os
+import re
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -74,6 +76,10 @@ def load_settings() -> dict:
     bookcast_tok_file = Path(get_val("PIXEL_BOOKCAST_TOKEN_FILE",
                                      default=str(Path.home() / ".config" / "pixel-mesh" / "bookcast-token")))
     allow_http = get_val("PIXEL_MESH_ALLOW_HTTP").lower() in ("1", "true", "yes", "on")
+    # Checkout folder of the pixel repo on each peer, for `mesh update`; empty = the default folders.
+    remote_repo = get_val("PIXEL_REMOTE_REPO_DIR")
+    primary_repo = get_val("PIXEL_PRIMARY_REPO_DIR") or remote_repo
+    secondary_repo = get_val("PIXEL_SECONDARY_REPO_DIR") or remote_repo
 
     peers = {}
     for k, v in cfg_hosts.items():
@@ -97,8 +103,52 @@ def load_settings() -> dict:
         "token_file": tok_file,
         "bookcast_token_file": bookcast_tok_file,
         "allow_http": allow_http,
+        "primary_repo_dir": primary_repo,
+        "secondary_repo_dir": secondary_repo,
         "peers": peers,
     }
+
+
+# A peer repo folder goes into a remote shell command, so only plain path characters are accepted.
+_REPO_DIR_RE = re.compile(r"^[A-Za-z0-9 _.,:/\\~@+-]+$")
+
+
+def remote_repo_dir_problem(value):
+    """Why a PIXEL_*_REPO_DIR value cannot be used, or None."""
+    if not _REPO_DIR_RE.match(value) or ".." in value.replace("\\", "/").split("/"):
+        return f"invalid repo folder {value!r} (letters, digits, spaces and _ . , : / \\ ~ @ + - only; no '..')"
+    return None
+
+
+def mac_update_command(repo_dir, flag):
+    """bash command that runs macos/update.sh on the primary (repo_dir: absolute, or relative to $HOME)."""
+    if not repo_dir:
+        return (
+            'S="$HOME/Projects/pixel/macos/update.sh"; '
+            '[ -x "$S" ] || S="$HOME/Developer/Pixel/macos/update.sh"; '
+            f'/bin/bash "$S"{flag}'
+        )
+    script = repo_dir.rstrip("/") + "/macos/update.sh"
+    if script.startswith("/"):
+        target = shlex.quote(script)
+    else:
+        rel = script[2:] if script.startswith("~/") else script
+        target = '"$HOME"/' + shlex.quote(rel)
+    return f"/bin/bash {target}{flag}"
+
+
+def windows_update_command(repo_dir, flag):
+    """PowerShell command that runs windows\\update.ps1 on the secondary (repo_dir: absolute, or relative to the profile)."""
+    if not repo_dir:
+        script = "(Join-Path $env:USERPROFILE 'Projects\\pixel\\windows\\update.ps1')"
+    else:
+        rel = repo_dir.replace("/", "\\").rstrip("\\") + "\\windows\\update.ps1"
+        if re.match(r"^[A-Za-z]:\\", rel) or rel.startswith("\\\\"):
+            script = "'" + rel + "'"
+        else:
+            rel = rel[2:] if rel.startswith("~\\") else rel
+            script = "(Join-Path $env:USERPROFILE '" + rel + "')"
+    return f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& {script}{flag}\""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -150,11 +200,10 @@ def run_update_node(role, cfg, tok, check_only=False):
         if not url:
             return f"=== {label} ===\nNot configured (set PIXEL_PRIMARY_URL in {ENV_FILE})"
         flag = " --check" if check_only else ""
-        remote = (
-            'S="$HOME/Projects/pixel/macos/update.sh"; '
-            '[ -x "$S" ] || S="$HOME/Developer/Pixel/macos/update.sh"; '
-            f'/bin/bash "$S"{flag}'
-        )
+        problem = remote_repo_dir_problem(cfg["primary_repo_dir"]) if cfg["primary_repo_dir"] else None
+        if problem:
+            return f"=== {label} ===\nPIXEL_PRIMARY_REPO_DIR: {problem}"
+        remote = mac_update_command(cfg["primary_repo_dir"], flag)
         try:
             res = call(url, "/v1/exec", tok, {"command": remote}, timeout=90)
             out = (res.get("stdout") or res.get("stderr") or res.get("error") or json.dumps(res)).strip()
@@ -167,7 +216,10 @@ def run_update_node(role, cfg, tok, check_only=False):
         if not url:
             return f"=== {label} ===\nNot configured (set PIXEL_SECONDARY_URL in {ENV_FILE})"
         flag = " -CheckOnly" if check_only else ""
-        remote = f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& (Join-Path $env:USERPROFILE 'Projects\\pixel\\windows\\update.ps1'){flag}\""
+        problem = remote_repo_dir_problem(cfg["secondary_repo_dir"]) if cfg["secondary_repo_dir"] else None
+        if problem:
+            return f"=== {label} ===\nPIXEL_SECONDARY_REPO_DIR: {problem}"
+        remote = windows_update_command(cfg["secondary_repo_dir"], flag)
         try:
             res = call(url, "/v1/exec", tok, {"command": remote}, timeout=120)
             out = (res.get("stdout") or res.get("stderr") or res.get("error") or json.dumps(res)).strip()

@@ -4,6 +4,7 @@ set -euo pipefail
 STAGE_ONLY=0
 KEEP_BACKUP=0
 UNIVERSAL=0
+RECORD_REPO_DIR=1
 for arg in "$@"; do
   case "$arg" in
     --stage-only) STAGE_ONLY=1 ;;
@@ -11,6 +12,8 @@ for arg in "$@"; do
     --keep-backup) KEEP_BACKUP=1 ;;
     # arm64 + x86_64 in one binary (release builds); the default is this Mac's architecture only.
     --universal) UNIVERSAL=1 ;;
+    # Do not record this checkout in the bundle (release builds: a download has no checkout to update from).
+    --no-repo-dir) RECORD_REPO_DIR=0 ;;
   esac
 done
 
@@ -126,6 +129,12 @@ rm -rf "$STAGED_BUNDLE"
 mkdir -p "${STAGED_BUNDLE}/Contents/MacOS" "${STAGED_BUNDLE}/Contents/Resources"
 cp "${BUILD_OUT}/Pixel" "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
 cp "${PROJECT_DIR}/Info.plist" "${STAGED_BUNDLE}/Contents/Info.plist"
+# Record the checkout this bundle was built from, so the in-app updater and `pixel update` find
+# <repo>/macos/update.sh wherever the repo was cloned (the app still applies its owner/permission check).
+if [[ "$RECORD_REPO_DIR" -eq 1 ]]; then
+  REPO_DIR="$(cd "${PROJECT_DIR}/../.." && pwd -P)"
+  plutil -insert PixelRepoDir -string "$REPO_DIR" "${STAGED_BUNDLE}/Contents/Info.plist"
+fi
 cp "${BUILD_OUT}/AppIcon.icns" "${STAGED_BUNDLE}/Contents/Resources/AppIcon.icns"
 chmod +x "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
 
