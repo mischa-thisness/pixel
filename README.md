@@ -271,7 +271,7 @@ PixelWin keeps its preferences and startup status in `%LOCALAPPDATA%\PixelWin\` 
 
 For optional 5-minute background auto-updates via Scheduled Task:
 ```powershell
-.\windows\install-autoupdate.ps1
+.\install-autoupdate.ps1    # from the pixel\windows folder above
 ```
 Run PixelWin and these scripts as your normal user; PixelWin refuses to run elevated and registers its scheduled tasks with `RunLevel Limited`. **Upgrading:** older versions registered `\PixelWin-Tray` / `\PixelWin-Updater` with `RunLevel Highest` when started as administrator. The first elevated start of a newer build (for example the old `Highest` tray task at the next logon, or `build.ps1 -RestartTray`) switches both tasks to `Limited` and restarts the tray unelevated. To do it by hand, run `install-autoupdate.ps1` once from an elevated PowerShell, or delete the tasks in Task Scheduler and turn *Start at Login* / auto-update on again.
 
@@ -283,8 +283,11 @@ python3 mcp/pixel_mcp.py --http --port 18434
 
 #### Android / Termux Mesh Companion
 ```bash
+pkg install -y git
+git clone https://github.com/mischa-thisness/pixel.git ~/pixel
 mkdir -p ~/.config/pixel-mesh
-cp config/pixel-mesh.env.example ~/.config/pixel-mesh/config.env
+cp ~/pixel/config/pixel-mesh.env.example ~/.config/pixel-mesh/config.env
+chmod 600 ~/.config/pixel-mesh/config.env
 # Edit ~/.config/pixel-mesh/config.env with your own peer URLs, then bootstrap:
 bash ~/pixel/android/termux/install-autoupdate.sh
 ```
