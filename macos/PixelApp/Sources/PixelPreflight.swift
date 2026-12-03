@@ -219,6 +219,21 @@ enum PixelPreflight {
                              hint: "Connect the phone by USB and turn on Developer options > USB debugging, or set lan_ip / tailscale_ip in ~/.config/pixel/config.json for Wireless debugging.")
     }
 
+    /// macOS only (no counterpart in PixelPreflight.cs / pixel_mcp.py): a connect to lan_ip failed with
+    /// EHOSTUNREACH, which macOS 15+ returns when the app's Local Network permission is off.
+    static func localNetworkBlocked() -> DeviceProblem {
+        DeviceProblem(code: "local_network_blocked",
+                      message: "The phone's LAN address (lan_ip) answered 'No route to host'; macOS may be blocking Pixel's local network access.",
+                      hint: "Open System Settings > Privacy & Security > Local Network and turn on Pixel, then reconnect. "
+                          + "If it is already on, check that the phone is on this Wi-Fi network and that lan_ip is current.")
+    }
+
+    /// True when adb or a socket error says the host is unreachable (EHOSTUNREACH).
+    static func isNoRouteToHost(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("no route to host") || lower.contains("ehostunreach")
+    }
+
     /// Problems worth a banner without the user asking (an absent phone alone is not).
     static func isActionable(_ p: DeviceProblem?) -> Bool {
         guard let p = p else { return false }

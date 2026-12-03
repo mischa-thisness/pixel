@@ -20,6 +20,23 @@ done
 # Signing identity: unset = ad-hoc ("-"). Set PIXEL_CODESIGN_IDENTITY to a "Developer ID Application: ..."
 # identity in your keychain for a stable, notarizable signature. Both use the hardened runtime.
 CODESIGN_IDENTITY="${PIXEL_CODESIGN_IDENTITY:--}"
+SIGN_TIMESTAMP=0
+[[ "$CODESIGN_IDENTITY" != "-" ]] && SIGN_TIMESTAMP=1
+# Unattended updates do not see PIXEL_CODESIGN_IDENTITY, so a stable local identity (for example a self-signed
+# code-signing certificate) can be named on the first line of this file instead. An ad-hoc signature changes on
+# every rebuild, and macOS may then forget the app's Local Network and Automation permissions.
+IDENTITY_FILE="${HOME}/.config/pixel/codesign-identity"
+if [[ -z "${PIXEL_CODESIGN_IDENTITY:-}" && -f "$IDENTITY_FILE" ]]; then
+  FILE_IDENTITY="$(head -n 1 "$IDENTITY_FILE" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if [[ -n "$FILE_IDENTITY" ]]; then
+    # Not -v: a self-signed certificate that is not marked trusted still signs fine.
+    if security find-identity -p codesigning 2>/dev/null | grep -Fq -- "$FILE_IDENTITY"; then
+      CODESIGN_IDENTITY="$FILE_IDENTITY"
+    else
+      echo "!! Signing identity '${FILE_IDENTITY}' from ${IDENTITY_FILE} is not in the keychain; signing ad hoc" >&2
+    fi
+  fi
+fi
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # pixel_stop_tray: stops the menu-bar app but not `Pixel mcp` stdio servers or CLI calls.
@@ -141,7 +158,7 @@ chmod +x "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
 # Hardened runtime: no DYLD_* injection or unsigned libraries. The entitlements only allow the Apple
 # events that the Termux SSH button sends to Terminal through osascript.
 SIGN_ARGS=(--force --options runtime --entitlements "${PROJECT_DIR}/Pixel.entitlements" --identifier "us.thisness.pixelapp")
-if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+if [[ "$SIGN_TIMESTAMP" -eq 1 ]]; then
   SIGN_ARGS+=(--timestamp)
 fi
 codesign "${SIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$STAGED_BUNDLE"

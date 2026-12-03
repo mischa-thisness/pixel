@@ -732,6 +732,16 @@ final class PixelModel: ObservableObject {
         binLock.unlock()
     }
 
+    /// A Wireless debugging connect to lan_ip failed with "No route to host" and no device is usable. On macOS 15+
+    /// that is what a denied Local Network permission looks like, so say so instead of "Pixel not found".
+    private func noteLocalNetworkBlocked() {
+        binLock.lock()
+        let replace = _lastDeviceProblem == nil || _lastDeviceProblem?.code == "no_device_found"
+        if replace { _lastDeviceProblem = PixelPreflight.localNetworkBlocked() }
+        binLock.unlock()
+        if replace { Self.log("[adb] lan_ip unreachable (No route to host); Local Network permission may be off") }
+    }
+
     /// Banner / CLI text for "no device": the specific reason and next step when known.
     func describeNoDevice() -> String {
         lastDeviceProblem()?.describe ?? "Pixel not found on USB, LAN mDNS, or Tailscale."
@@ -1135,8 +1145,9 @@ final class PixelModel: ObservableObject {
         if !cfg.lanIP.isEmpty { Self.addUnique(&targets, "\(cfg.lanIP):\(cfg.adbPort)") }
         if !cfg.tailscaleIP.isEmpty { Self.addUnique(&targets, "\(cfg.tailscaleIP):\(cfg.adbPort)") }
 
+        var lanNoRoute = false
         for target in targets {
-            let (rc, out, _) = runAdb(["connect", target], timeoutSec: 2.5)
+            let (rc, out, err) = runAdb(["connect", target], timeoutSec: 2.5)
             if rc == 0 && (out.localizedCaseInsensitiveContains("connected to")
                         || out.localizedCaseInsensitiveContains("already connected")) {
                 let (updated, _) = listAdbDevices()
@@ -1145,6 +1156,9 @@ final class PixelModel: ObservableObject {
                     return found
                 }
             }
+            if !cfg.lanIP.isEmpty && target.hasPrefix(cfg.lanIP + ":") && PixelPreflight.isNoRouteToHost(out + "\n" + err) {
+                lanNoRoute = true
+            }
         }
 
         let (finalOnline, _) = listAdbDevices()
@@ -1152,6 +1166,7 @@ final class PixelModel: ObservableObject {
             setLastActiveSerial(finalFound)
             return finalFound
         }
+        if lanNoRoute { noteLocalNetworkBlocked() }
         return nil
     }
 

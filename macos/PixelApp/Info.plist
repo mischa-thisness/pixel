@@ -28,5 +28,12 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Pixel asks Terminal to open the Termux SSH session when you choose it in the menu.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Pixel connects to your phone over your local network for Wireless debugging (adb), finds it with Bonjour, and reaches the optional Tasker clipboard bridge.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_adb-tls-connect._tcp</string>
+        <string>_adb-tls-pairing._tcp</string>
+    </array>
 </dict>
 </plist>
