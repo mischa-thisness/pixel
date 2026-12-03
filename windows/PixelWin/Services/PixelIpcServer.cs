@@ -170,7 +170,7 @@ public sealed class PixelIpcServer : IDisposable
             var owner = client.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
             if (owner == null) return false;
             using var me = WindowsIdentity.GetCurrent();
-            return (me.User != null && owner.Equals(me.User)) ||owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            return (me.User != null && owner.Equals(me.User)) || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
         }
         catch
         {

@@ -44,7 +44,14 @@ public partial class App : System.Windows.Application
 
         // Every mode (CLI, --mcp stdio, tray) leaves the caller's working directory, often a cloned
         // repository opened in an editor, so nothing can ever be resolved against it. All paths the
-        // app uses are absolute; relative capture paths resolve against the captures root.
+        // app uses are absolute; relative capture paths resolve against the captures root. Relative
+        // file overrides given in the environment keep pointing where the user meant.
+        foreach (string envKey in new[] { "PIXEL_CONFIG_PATH", "PIXEL_MESH_TOKEN_FILE" })
+        {
+            string envVal = (Environment.GetEnvironmentVariable(envKey) ?? "").Trim();
+            if (envVal.Length == 0) continue;
+            try { if (!Path.IsPathFullyQualified(envVal)) Environment.SetEnvironmentVariable(envKey, Path.GetFullPath(envVal)); } catch { }
+        }
         try { Environment.CurrentDirectory = Environment.SystemDirectory; } catch { }
 
         bool startHidden = e.Args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase)

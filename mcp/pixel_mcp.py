@@ -5388,7 +5388,12 @@ def main() -> None:
     if args.self_test:
         sys.exit(run_self_test())
     # Long-running modes: leave the client's working directory (often a cloned repository) so that
-    # nothing started later can be resolved against it. Every path the server uses is absolute.
+    # nothing started later can be resolved against it. Every path the server uses is absolute;
+    # relative file overrides given in the environment keep pointing where the user meant.
+    for env_key in ("PIXEL_CONFIG_PATH", "PIXEL_MESH_ENV", "PIXEL_MESH_TOKEN_FILE"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val and not os.path.isabs(env_val):
+            os.environ[env_key] = os.path.abspath(env_val)
     try:
         os.chdir(str(Path.home()))
     except OSError:
