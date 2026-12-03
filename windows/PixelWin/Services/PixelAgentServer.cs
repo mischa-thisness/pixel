@@ -2517,10 +2517,17 @@ public sealed class PixelAgentServer : IDisposable
                     {
                         proxied = true;
                     }
-                    else if (resp.IsSuccessStatusCode || (int)resp.StatusCode is 400 or 401 or 403 or 503)
+                    else if (resp.IsSuccessStatusCode)
                     {
                         string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
                         if (!string.IsNullOrEmpty(body)) writer.WriteLine(body);
+                        proxied = true;
+                    }
+                    else if ((int)resp.StatusCode is 400 or 401 or 403 or 503)
+                    {
+                        string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim();
+                        string? rpcLine = DesktopRefusalAsJsonRpc(line, (int)resp.StatusCode, body);
+                        if (!string.IsNullOrEmpty(rpcLine)) writer.WriteLine(rpcLine);
                         proxied = true;
                     }
                     else if ((int)resp.StatusCode is not (404 or 405))
@@ -2602,6 +2609,43 @@ public sealed class PixelAgentServer : IDisposable
             if (e is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError }) return true;
         }
         return false;
+    }
+
+    private const int DesktopRefusedCode = -32001;
+
+    /// <summary>
+    /// A 400/401/403/503 body from the tray as one stdio line. A JSON-RPC answer passes through; a REST-style
+    /// refusal ({"ok":false,"error":"unauthorized"} and the like) has no id the client could match, so it is
+    /// wrapped as a JSON-RPC error for the request's id. Null for a notification. Same as pixel_mcp.py.
+    /// </summary>
+    private static string? DesktopRefusalAsJsonRpc(string line, int status, string body)
+    {
+        JsonNode? parsed = null;
+        try { parsed = string.IsNullOrWhiteSpace(body) ? null : JsonNode.Parse(body); } catch (JsonException) { }
+        if (parsed is JsonObject po && po["jsonrpc"] is JsonValue jv && jv.TryGetValue<string>(out var ver) && ver == "2.0"
+            && (po.ContainsKey("result") || po.ContainsKey("error")))
+            return body;
+
+        JsonNode? id = null;
+        try
+        {
+            if (JsonNode.Parse(line) is JsonObject req)
+            {
+                if (!req.ContainsKey("id")) return null; // notification: no response
+                id = req["id"]?.DeepClone();
+            }
+        }
+        catch (JsonException) { }
+
+        string reason = parsed is JsonObject ro && ro["error"] is JsonValue ev && ev.TryGetValue<string>(out var es) ? es : "";
+        var err = JsonRpcError(id, DesktopRefusedCode,
+            $"Pixel desktop app refused the request (HTTP {status}{(reason.Length > 0 ? ": " + reason : "")}).");
+        err["error"]!["data"] = new JsonObject
+        {
+            ["http_status"] = status,
+            ["body"] = parsed ?? JsonValue.Create(body.Length > 500 ? body[..500] : body)
+        };
+        return err.ToJsonString(CompactJson);
     }
 
     private static void WriteProxyFailure(StreamWriter writer, string line, string reason)

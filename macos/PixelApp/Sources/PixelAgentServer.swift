@@ -2175,9 +2175,17 @@ final class PixelAgentServer: @unchecked Sendable {
                 if let http = http {
                     let code = http.statusCode
                     if code == 202 { continue }
-                    if (200..<300).contains(code) || [400, 401, 403, 503].contains(code) {
+                    if (200..<300).contains(code) {
                         if let d = data, let txt = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty,
                            let out = (txt + "\n").data(using: .utf8) {
+                            FileHandle.standardOutput.write(out)
+                        }
+                        continue
+                    }
+                    if [400, 401, 403, 503].contains(code) {
+                        let txt = data.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if let rpcLine = desktopRefusalAsJsonRpc(standalone: standalone, line: line, status: code, body: txt),
+                           let out = (rpcLine + "\n").data(using: .utf8) {
                             FileHandle.standardOutput.write(out)
                         }
                         continue
@@ -2231,6 +2239,37 @@ final class PixelAgentServer: @unchecked Sendable {
             return s
         }
         return 45.0
+    }
+
+    private static let desktopRefusedCode = -32001
+
+    /// A 400/401/403/503 body from Pixel.app as one stdio line. A JSON-RPC answer passes through; a REST-style
+    /// refusal ({"ok":false,"error":"unauthorized"} and the like) has no id the client could match, so it is
+    /// wrapped as a JSON-RPC error for the request's id. nil for a notification. Same as pixel_mcp.py.
+    private static func desktopRefusalAsJsonRpc(standalone: PixelAgentServer, line: String, status: Int, body: String) -> String? {
+        let parsed: Any? = body.isEmpty ? nil : body.data(using: .utf8).flatMap {
+            try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed])
+        }
+        if let po = parsed as? [String: Any], (po["jsonrpc"] as? String) == "2.0", po["result"] != nil || po["error"] != nil {
+            return body
+        }
+        var id: Any = NSNull()
+        if let d = line.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            guard let reqId = obj["id"] else { return nil } // notification: no response
+            id = reqId
+        }
+        let reason = ((parsed as? [String: Any])?["error"] as? String) ?? ""
+        let suffix = reason.isEmpty ? "" : ": " + reason
+        var err = standalone.jsonRpcError(id: id, code: desktopRefusedCode,
+                                          message: "Pixel desktop app refused the request (HTTP \(status)\(suffix)).")
+        if var e = err["error"] as? [String: Any] {
+            let bodyValue: Any = parsed ?? String(body.prefix(500))
+            e["data"] = ["http_status": status, "body": bodyValue] as [String: Any]
+            err["error"] = e
+        }
+        guard let d = try? JSONSerialization.data(withJSONObject: err) else { return nil }
+        return String(data: d, encoding: .utf8)
     }
 
     private static func writeProxyFailure(standalone: PixelAgentServer, line: String, reason: String) {

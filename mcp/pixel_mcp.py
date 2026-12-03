@@ -4149,6 +4149,29 @@ def jsonrpc_line_id(raw_line: str) -> Tuple[bool, Any]:
     return True, None
 
 
+DESKTOP_REFUSED_CODE = -32001
+
+
+def desktop_refusal_as_jsonrpc(raw_line: str, status: int, body: str) -> str:
+    """A 400/401/403/503 body from the desktop app as one stdio line. A JSON-RPC answer passes through;
+    a REST-style refusal ({"ok": false, "error": "unauthorized"} and the like) has no id the client could
+    match, so it is wrapped as a JSON-RPC error for the request's id. Notifications get nothing ("")."""
+    try:
+        parsed: Any = json.loads(body) if body.strip() else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
+        return body
+    wants_reply, req_id = jsonrpc_line_id(raw_line)
+    if not wants_reply:
+        return ""
+    reason = str(parsed.get("error") or "") if isinstance(parsed, dict) else ""
+    message = f"Pixel desktop app refused the request (HTTP {status}{': ' + reason if reason else ''})."
+    data: Any = parsed if parsed is not None else body.strip()[:500]
+    return json.dumps({"jsonrpc": "2.0", "id": req_id,
+                       "error": {"code": DESKTOP_REFUSED_CODE, "message": message, "data": {"http_status": status, "body": data}}})
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     """None: the desktop app was not reached (or has no MCP endpoint), so the caller runs the request locally.
     Otherwise (status, body) to write as-is. Once a request was delivered it is never re-run locally: a slow,
@@ -4176,8 +4199,10 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     else:
         if status in (404, 405):
             return None  # no MCP endpoint at that address: nothing ran there
-        if 200 <= status < 300 or status in (400, 401, 403, 503):
+        if 200 <= status < 300:
             return status, body
+        if status in (400, 401, 403, 503):
+            return status, desktop_refusal_as_jsonrpc(raw_line, status, body)
         message = f"Pixel desktop app answered HTTP {status}; the request was not repeated locally."
     wants_reply, req_id = jsonrpc_line_id(raw_line)
     if not wants_reply:
@@ -5485,6 +5510,44 @@ def run_self_test() -> int:
             utf8_out = [json.loads(x) for x in utf8_proc.stdout.decode("utf-8").splitlines() if x.strip()]
             assert utf8_proc.returncode == 0 and len(utf8_out) == 1 and utf8_out[0]["id"] == utf8_id, (utf8_proc.returncode, utf8_out, utf8_proc.stderr[-500:])
 
+            # 9. A desktop refusal (401/403/503 REST body) reaches the client as a JSON-RPC error for its request id
+            class _RefusingDesktop(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    body = json.dumps({"ok": False, "error": "agent_mcp_disabled"}).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, format: str, *args: Any) -> None:
+                    pass
+
+            refusing = ThreadingHTTPServer(("127.0.0.1", 0), _RefusingDesktop)
+            threading.Thread(target=refusing.serve_forever, daemon=True).start()
+            refuse_env = {k: os.environ.get(k) for k in ("PIXEL_MCP_URL", "PIXEL_NO_PROXY", "PIXEL_SELFTEST_OFFLINE")}
+            try:
+                os.environ.pop("PIXEL_NO_PROXY", None)
+                os.environ.pop("PIXEL_SELFTEST_OFFLINE", None)
+                os.environ["PIXEL_MCP_URL"] = f"http://127.0.0.1:{refusing.server_address[1]}"
+                out = run_stdio([{"jsonrpc": "2.0", "id": "r-1", "method": "tools/list"},
+                                 {"jsonrpc": "2.0", "method": "notifications/initialized"}])
+                assert len(out) == 1 and out[0]["id"] == "r-1" and out[0]["error"]["code"] == DESKTOP_REFUSED_CODE, out
+                assert out[0]["error"]["data"] == {"http_status": 503, "body": {"ok": False, "error": "agent_mcp_disabled"}}, out
+                assert "agent_mcp_disabled" in out[0]["error"]["message"]
+            finally:
+                for k, v in refuse_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                refusing.shutdown()
+                refusing.server_close()
+            rpc_400 = json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "bad"}})
+            assert desktop_refusal_as_jsonrpc('{"id": 5}', 400, rpc_400) == rpc_400, "a JSON-RPC body passes through"
+            assert json.loads(desktop_refusal_as_jsonrpc('{"jsonrpc":"2.0","id":5,"method":"ping"}', 401, "not json"))["error"]["data"]["body"] == "not json"
+
             print("[PASS] initialize (2026-01-26), notifications/initialized, ping")
             print("[PASS] tools/list (12 tools with annotations & inputSchemas)")
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
@@ -5500,6 +5563,7 @@ def run_self_test() -> int:
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] tool arguments: wrong types and ranges are invalid_arguments tool errors; a failing request never ends the stdio loop")
             print("[PASS] stdio: UTF-8 in and out regardless of the locale code page")
+            print("[PASS] stdio proxy: desktop 400/401/403/503 refusals become JSON-RPC errors (-32001) for the request id")
             print("[PASS] Tasker bridge: tailnet IP only by default, LAN opt-in with hmac, signed requests never carry the token")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
