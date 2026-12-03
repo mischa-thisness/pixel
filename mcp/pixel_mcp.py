@@ -3651,6 +3651,12 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
                                 b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\nRetry-After: 1\r\n"
                                 b"Cache-Control: no-store\r\nConnection: close\r\n\r\n" + body)
+                # Discard request bytes already received: closing with unread data sends a reset, which
+                # can make the client lose the 503. Non-blocking and bounded, so the accept loop never waits.
+                request.setblocking(False)
+                for _ in range(16):
+                    if not request.recv(65536):
+                        break
             except OSError:
                 pass
             self.shutdown_request(request)
@@ -5028,7 +5034,9 @@ def run_self_test() -> int:
                 idle_socks = [socket.create_connection(("127.0.0.1", port), timeout=3) for _ in range(2)]
                 try:
                     time.sleep(0.3)
-                    over = raw_http(b"GET /api/v1/status?refresh=false HTTP/1.1\r\n" + tok_hdr + b"\r\n")
+                    # The 503 is sent on accept; sending nothing avoids a reset racing it (request bytes that
+                    # arrive after the server closed the socket make the client's recv fail, notably on Windows).
+                    over = raw_http(b"")
                     assert over.startswith(b"HTTP/1.1 503") and b"too_many_connections" in over, over[:200]
                 finally:
                     for s_idle in idle_socks:
