@@ -106,7 +106,7 @@ pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
 | `pixel_clipboard` | No | `get` or `set` Android clipboard via 3-tier bridge (Tasker HTTP → Termux SSH → Droidrun Portal) |
 | `pixel_apps` | No | `list_installed`, `foreground` activity, `launch` package, `force_stop` package, or `open_url` (`http://`/`https://`) |
 | `pixel_input` | No | `tap`, `swipe`, `text`, and `keyevent` over ADB (gated by `agent_allow_input` guardrail) |
-| `pixel_capture` | Yes | Capture PNG `screenshot` (`screencap`) or live accessibility `ui_xml` (`uiautomator dump`) |
+| `pixel_capture` | Yes | Capture PNG `screenshot` (`screencap`) or live accessibility `ui_xml` (`uiautomator dump`); one `adb exec-out` call each, saved under `<temp>/pixel-captures` (pruned to 24 h / newest 100) unless `output_path` is given |
 | `pixel_files` | No | Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/` (blocks path traversal); local files only inside the transfer directory (`~/Pixel/Transfers`, `transfer_dir`, `PIXEL_TRANSFER_DIR`) |
 | `pixel_system` | No | `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, and `volume` controls |
 | `pixel_mesh_command` | No | `list_hosts`, `set_host`, `remove_host` (both need user-only `agent_allow_mesh_config=true`), and non-destructive `probe_status` for peer mesh hosts. The mesh token is sent only to the https origins in user-only `mesh_token_origins`; redirects are never followed |

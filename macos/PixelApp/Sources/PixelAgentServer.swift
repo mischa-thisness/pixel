@@ -1234,8 +1234,7 @@ final class PixelAgentServer: @unchecked Sendable {
                 return (false, ["ok": false, "error": "invalid_mode: \(mode)"])
             }
             let outDir = Self.capturesDir
-            let stamp = String(Int(Date().timeIntervalSince1970))
-            var dest = (outDir as NSString).appendingPathComponent(mode == "screenshot" ? "pixel-\(stamp).png" : "pixel-ui-\(stamp).xml")
+            var dest = (outDir as NSString).appendingPathComponent(Self.captureFileName(mode))
             // Local destination is confined to the captures/transfer directories (checked before any device I/O).
             if let requestedOut = args["output_path"] as? String,
                !requestedOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1250,35 +1249,66 @@ final class PixelAgentServer: @unchecked Sendable {
             guard let serial = m.resolveOrReconnectADB(allowMDNS: true) else {
                 return (false, ["ok": false, "error": "device_offline"])
             }
-            try? FileManager.default.createDirectory(atPath: (dest as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            let destDir = (dest as NSString).deletingLastPathComponent
+            let dirAttrs: [FileAttributeKey: Any]? = destDir == outDir ? [.posixPermissions: 0o700] : nil
+            try? FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true, attributes: dirAttrs)
+            // Output goes to an exclusive owner-only temp file next to dest and is renamed into place when complete.
+            let part = (destDir as NSString).appendingPathComponent("\(Self.capturePartPrefix)\(Self.randomHex(16)).tmp")
+            let fd = open(part, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                return (false, ["ok": false, "error": "capture_write_failed: errno=\(errno)"])
+            }
+            let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var partOpen = true
+            func closePart() {
+                if partOpen {
+                    partOpen = false
+                    try? fh.close()
+                }
+            }
+            defer {
+                closePart()
+                _ = unlink(part)
+            }
             if mode == "screenshot" {
-                let remote = "/data/local/tmp/pixel_mcp_cap.png"
-                let (rc1, _, err1) = m.runAdb(["-s", serial, "shell", "screencap", "-p", remote], timeoutSec: 8.0)
-                if rc1 != 0 { return (false, ["ok": false, "error": "screencap_failed: \(err1)"]) }
-                let (rc2, _, err2) = m.runAdb(["-s", serial, "pull", remote, dest], timeoutSec: 10.0)
-                _ = m.runAdb(["-s", serial, "shell", "rm", "-f", remote], timeoutSec: 3.0)
-                guard rc2 == 0, let raw = FileManager.default.contents(atPath: dest) else {
-                    return (false, ["ok": false, "error": "pull_failed: \(err2)"])
+                // One adb call: the PNG is streamed straight to disk, no device temp file.
+                let (rc, err) = m.runAdbToFile(["-s", serial, "exec-out", "screencap", "-p"], output: fh, timeoutSec: 10.0)
+                closePart()
+                let size = ((try? FileManager.default.attributesOfItem(atPath: part))?[.size] as? NSNumber)?.intValue ?? 0
+                var header = Data()
+                if let reader = FileHandle(forReadingAtPath: part) {
+                    header = reader.readData(ofLength: 24)
+                    try? reader.close()
                 }
-                var w = 0, h = 0
-                if raw.count >= 24 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47 {
-                    w = (Int(raw[16]) << 24) | (Int(raw[17]) << 16) | (Int(raw[18]) << 8) | Int(raw[19])
-                    h = (Int(raw[20]) << 24) | (Int(raw[21]) << 16) | (Int(raw[22]) << 8) | Int(raw[23])
+                let (w, h) = Self.pngDimensions(header)
+                guard rc == 0, w > 0 else {
+                    return (false, ["ok": false, "error": "screencap_failed: \(err.isEmpty ? "device returned no PNG data" : err)"])
                 }
-                return (true, ["ok": true, "mode": "screenshot", "path": dest, "bytes": raw.count, "width": w, "height": h])
+                guard rename(part, dest) == 0 else {
+                    return (false, ["ok": false, "error": "capture_write_failed: errno=\(errno)"])
+                }
+                Self.pruneCaptures(Self.capturesDir)
+                return (true, ["ok": true, "mode": "screenshot", "path": dest, "bytes": size, "width": w, "height": h])
             }
             if mode == "ui_xml" {
-                let remote = "/data/local/tmp/pixel_mcp_ui.xml"
-                let (rc1, _, err1) = m.runAdb(["-s", serial, "shell", "uiautomator", "dump", remote], timeoutSec: 12.0)
-                if rc1 != 0 { return (false, ["ok": false, "error": "uiautomator_dump_failed: \(err1)"]) }
-                let (rc2, _, err2) = m.runAdb(["-s", serial, "pull", remote, dest], timeoutSec: 8.0)
-                _ = m.runAdb(["-s", serial, "shell", "rm", "-f", remote], timeoutSec: 3.0)
-                guard rc2 == 0, let xml = try? String(contentsOfFile: dest, encoding: .utf8) else {
-                    return (false, ["ok": false, "error": "pull_failed: \(err2)"])
+                // One adb call; the device file has a unique name and is removed in the same command.
+                let deviceTmp = "/data/local/tmp/pixel_ui_\(Self.randomHex(16)).xml"
+                let (rc1, out1, err1) = m.runAdb(["-s", serial, "exec-out", Self.uiDumpScript(deviceTmp)], timeoutSec: 15.0)
+                guard rc1 == 0, let xml = Self.extractUiDump(out1) else {
+                    var detail = (err1.isEmpty ? out1 : err1).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if detail.isEmpty { detail = "no output" }
+                    return (false, ["ok": false, "error": "uiautomator_dump_failed: \(String(detail.prefix(300)))"])
                 }
+                let xmlData = Data(xml.utf8)
+                fh.write(xmlData)
+                closePart()
+                guard rename(part, dest) == 0 else {
+                    return (false, ["ok": false, "error": "capture_write_failed: errno=\(errno)"])
+                }
+                Self.pruneCaptures(Self.capturesDir)
                 let nodeCount = xml.components(separatedBy: "<node ").count - 1
                 let incXml = (args["include_xml"] as? Bool) ?? true
-                var payload: [String: Any] = ["ok": true, "mode": "ui_xml", "path": dest, "bytes": xml.utf8.count, "node_count": max(0, nodeCount)]
+                var payload: [String: Any] = ["ok": true, "mode": "ui_xml", "path": dest, "bytes": xmlData.count, "node_count": max(0, nodeCount)]
                 if incXml {
                     payload["xml"] = String(xml.prefix(32768))
                     payload["truncated"] = xml.count > 32768
@@ -1544,6 +1574,85 @@ final class PixelAgentServer: @unchecked Sendable {
 
     private static var capturesDir: String {
         (NSTemporaryDirectory() as NSString).appendingPathComponent("pixel-captures")
+    }
+
+    // Captures are scratch files: the server prunes its own captures (names starting "pixel-") in the
+    // captures directory to the newest captureKeepFiles and drops any older than 24 hours.
+    private static let capturePartPrefix = ".pixel-part-"
+    private static let captureKeepFiles = 100
+    private static let captureRetention: TimeInterval = 24 * 3600
+    private static let capturePruneLock = NSLock()
+
+    private static func randomHex(_ count: Int) -> String {
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(count))
+    }
+
+    /// Default capture name: a sortable stamp plus a random suffix, so concurrent captures never collide.
+    private static func captureFileName(_ mode: String) -> String {
+        let stamp = String(Int(Date().timeIntervalSince1970))
+        let suffix = randomHex(8)
+        return mode == "screenshot" ? "pixel-\(stamp)-\(suffix).png" : "pixel-ui-\(stamp)-\(suffix).xml"
+    }
+
+    /// (width, height) from the first 24 bytes of a PNG, or (0, 0) when it is not a PNG.
+    private static func pngDimensions(_ header: Data) -> (Int, Int) {
+        let b = [UInt8](header)
+        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        guard b.count >= 24, Array(b[0..<8]) == signature else { return (0, 0) }
+        let w = (Int(b[16]) << 24) | (Int(b[17]) << 16) | (Int(b[18]) << 8) | Int(b[19])
+        let h = (Int(b[20]) << 24) | (Int(b[21]) << 16) | (Int(b[22]) << 8) | Int(b[23])
+        return (w, h)
+    }
+
+    /// One device shell command: dump the UI tree to a unique file, print it (or the error), remove it.
+    private static func uiDumpScript(_ devicePath: String) -> String {
+        "p=\(devicePath); m=$(uiautomator dump \"$p\" 2>&1); cat \"$p\" 2>/dev/null || echo \"$m\"; rm -f \"$p\""
+    }
+
+    /// The XML document from uiDumpScript output, or nil when the dump failed.
+    private static func extractUiDump(_ text: String) -> String? {
+        guard let start = text.range(of: "<?xml") ?? text.range(of: "<hierarchy"),
+              let end = text.range(of: "</hierarchy>", options: .backwards),
+              start.lowerBound <= end.lowerBound else { return nil }
+        return String(text[start.lowerBound..<end.upperBound])
+    }
+
+    /// Deletes the server's own captures in `root` that are older than the retention window, and all
+    /// but the newest `keep`. Only regular files named pixel-*.png / pixel-*.xml (and stale partial
+    /// files) directly in that directory are touched; links, folders and other files are left alone.
+    @discardableResult
+    private static func pruneCaptures(_ root: String, keep: Int = captureKeepFiles) -> Int {
+        capturePruneLock.lock()
+        defer { capturePruneLock.unlock() }
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: root) else { return 0 }
+        let now = Date()
+        var removed = 0
+        var kept: [(Date, String)] = []
+        for name in names {
+            let isPart = name.hasPrefix(capturePartPrefix)
+            let isCapture = name.hasPrefix("pixel-") && (name.hasSuffix(".png") || name.hasSuffix(".xml"))
+            if !isPart && !isCapture { continue }
+            let path = (root as NSString).appendingPathComponent(name)
+            // attributesOfItem does not follow a final symlink, so links report .typeSymbolicLink.
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  (attrs[.type] as? FileAttributeType) == .typeRegular,
+                  let mtime = attrs[.modificationDate] as? Date else { continue }
+            let age = now.timeIntervalSince(mtime)
+            if isPart {
+                // Left behind by a crash; live captures finish within seconds.
+                if age > 3600 && unlink(path) == 0 { removed += 1 }
+            } else if age > captureRetention {
+                if unlink(path) == 0 { removed += 1 }
+            } else {
+                kept.append((mtime, path))
+            }
+        }
+        kept.sort { $0.0 > $1.0 }
+        for (_, path) in kept.dropFirst(max(0, keep)) {
+            if unlink(path) == 0 { removed += 1 }
+        }
+        return removed
     }
 
     /// Directory pixel_files may read from and write to (PIXEL_TRANSFER_DIR > config transfer_dir > default).

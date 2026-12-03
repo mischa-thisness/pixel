@@ -1401,8 +1401,7 @@ public sealed class PixelAgentServer : IDisposable
                     return (false, new { ok = false, error = $"invalid_mode: {mode}" });
 
                 string outDir = CapturesDir;
-                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-                string dest = Path.Combine(outDir, mode == "screenshot" ? $"pixel-{stamp}.png" : $"pixel-ui-{stamp}.xml");
+                string dest = Path.Combine(outDir, CaptureFileName(mode));
                 // Local destination is confined to the captures/transfer directories (checked before any device I/O).
                 string? requestedOut = GetString(args, "output_path");
                 if (!string.IsNullOrWhiteSpace(requestedOut))
@@ -1414,46 +1413,81 @@ public sealed class PixelAgentServer : IDisposable
                 string? serial = await _engine.ResolveOrReconnectAdbAsync(allowDiscovery: true).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(serial))
                     return (false, new { ok = false, error = "device_offline" });
-                Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? outDir);
+                string destDir = Path.GetDirectoryName(dest) ?? outDir;
+                Directory.CreateDirectory(destDir);
 
-                if (mode == "screenshot")
+                // Output goes to an exclusive temp file next to dest and is renamed into place when complete.
+                string part = Path.Combine(destDir, CapturePartPrefix + Guid.NewGuid().ToString("N") + ".tmp");
+                try
                 {
-                    const string remote = "/data/local/tmp/pixel_mcp_cap.png";
-                    var (rc1, _, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "screencap", "-p", remote }, 8000).ConfigureAwait(false);
-                    if (rc1 != 0) return (false, new { ok = false, error = $"screencap_failed: {err1}" });
-                    var (rc2, _, err2) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, dest }, 10000).ConfigureAwait(false);
-                    _ = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "rm", "-f", remote }, 3000).ConfigureAwait(false);
-                    if (rc2 != 0 || !File.Exists(dest)) return (false, new { ok = false, error = $"pull_failed: {err2}" });
-                    byte[] raw = await File.ReadAllBytesAsync(dest).ConfigureAwait(false);
-                    int w = 0, h = 0;
-                    if (raw.Length >= 24 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47)
+                    if (mode == "screenshot")
                     {
-                        w = BinaryPrimitives.ReadInt32BigEndian(raw.AsSpan(16, 4));
-                        h = BinaryPrimitives.ReadInt32BigEndian(raw.AsSpan(20, 4));
+                        // One adb call: the PNG is streamed straight to disk, no device temp file.
+                        int rc;
+                        string err;
+                        long size;
+                        var header = new byte[24];
+                        int got;
+                        await using (var fs = new FileStream(part, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                        {
+                            (rc, err) = await _engine.RunAdbToStreamAsync(new[] { "-s", serial, "exec-out", "screencap", "-p" }, fs, 10000).ConfigureAwait(false);
+                            size = fs.Length;
+                            fs.Position = 0;
+                            got = await fs.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false).ConfigureAwait(false);
+                        }
+                        var (w, h) = PngDimensions(header.AsSpan(0, got));
+                        if (rc != 0 || w <= 0)
+                            return (false, new { ok = false, error = $"screencap_failed: {(string.IsNullOrEmpty(err) ? "device returned no PNG data" : err)}" });
+                        File.Move(part, dest, overwrite: true);
+                        part = "";
+                        PruneCaptures(CapturesDir);
+                        return (true, new { ok = true, mode = "screenshot", path = dest, bytes = size, width = w, height = h });
                     }
-                    return (true, new { ok = true, mode = "screenshot", path = dest, bytes = raw.Length, width = w, height = h });
-                }
-                if (mode == "ui_xml")
-                {
-                    const string remote = "/data/local/tmp/pixel_mcp_ui.xml";
-                    var (rc1, _, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "uiautomator", "dump", remote }, 12000).ConfigureAwait(false);
-                    if (rc1 != 0) return (false, new { ok = false, error = $"uiautomator_dump_failed: {err1}" });
-                    var (rc2, _, err2) = await _engine.RunAdbAsync(new[] { "-s", serial, "pull", remote, dest }, 8000).ConfigureAwait(false);
-                    _ = await _engine.RunAdbAsync(new[] { "-s", serial, "shell", "rm", "-f", remote }, 3000).ConfigureAwait(false);
-                    if (rc2 != 0 || !File.Exists(dest)) return (false, new { ok = false, error = $"pull_failed: {err2}" });
-                    string xml = await File.ReadAllTextAsync(dest).ConfigureAwait(false);
-                    int nodeCount = Regex.Matches(xml, "<node ").Count;
-                    bool incXml = GetBool(args, "include_xml", true);
-                    return (true, new
+                    if (mode == "ui_xml")
                     {
-                        ok = true,
-                        mode = "ui_xml",
-                        path = dest,
-                        bytes = Encoding.UTF8.GetByteCount(xml),
-                        node_count = nodeCount,
-                        xml = incXml ? (xml.Length > 32768 ? xml[..32768] : xml) : null,
-                        truncated = incXml && xml.Length > 32768
-                    });
+                        // One adb call; the device file has a unique name and is removed in the same command.
+                        string deviceTmp = $"/data/local/tmp/pixel_ui_{Guid.NewGuid():N}.xml";
+                        var (rc1, out1, err1) = await _engine.RunAdbAsync(new[] { "-s", serial, "exec-out", UiDumpScript(deviceTmp) }, 15000).ConfigureAwait(false);
+                        string? xml = rc1 == 0 ? ExtractUiDump(out1) : null;
+                        if (xml == null)
+                        {
+                            string detail = (string.IsNullOrEmpty(err1) ? out1 : err1).Trim();
+                            if (detail.Length == 0) detail = "no output";
+                            if (detail.Length > 300) detail = detail[..300];
+                            return (false, new { ok = false, error = $"uiautomator_dump_failed: {detail}" });
+                        }
+                        byte[] xmlBytes = Encoding.UTF8.GetBytes(xml);
+                        await using (var fs = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            await fs.WriteAsync(xmlBytes).ConfigureAwait(false);
+                        }
+                        File.Move(part, dest, overwrite: true);
+                        part = "";
+                        PruneCaptures(CapturesDir);
+                        int nodeCount = Regex.Matches(xml, "<node ").Count;
+                        bool incXml = GetBool(args, "include_xml", true);
+                        return (true, new
+                        {
+                            ok = true,
+                            mode = "ui_xml",
+                            path = dest,
+                            bytes = xmlBytes.Length,
+                            node_count = nodeCount,
+                            xml = incXml ? (xml.Length > 32768 ? xml[..32768] : xml) : null,
+                            truncated = incXml && xml.Length > 32768
+                        });
+                    }
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    return (false, new { ok = false, error = $"capture_write_failed: {ex.GetType().Name}" });
+                }
+                finally
+                {
+                    if (part.Length > 0)
+                    {
+                        try { File.Delete(part); } catch { }
+                    }
                 }
                 return (false, new { ok = false, error = $"invalid_mode: {mode}" });
             }
@@ -1736,6 +1770,100 @@ public sealed class PixelAgentServer : IDisposable
     }
 
     private static string CapturesDir => Path.Combine(Path.GetTempPath(), "pixel-captures");
+
+    // Captures are scratch files: the server prunes its own captures (names starting "pixel-") in the
+    // captures directory to the newest CaptureKeepFiles and drops any older than 24 hours.
+    private const string CapturePartPrefix = ".pixel-part-";
+    private const int CaptureKeepFiles = 100;
+    private static readonly TimeSpan CaptureRetention = TimeSpan.FromHours(24);
+    private static readonly object CapturePruneLock = new();
+
+    /// <summary>Default capture name: a sortable stamp plus a random suffix, so concurrent captures never collide.</summary>
+    private static string CaptureFileName(string mode)
+    {
+        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        string suffix = Guid.NewGuid().ToString("N")[..8];
+        return mode == "screenshot" ? $"pixel-{stamp}-{suffix}.png" : $"pixel-ui-{stamp}-{suffix}.xml";
+    }
+
+    /// <summary>(width, height) from the first 24 bytes of a PNG, or (0, 0) when it is not a PNG.</summary>
+    private static (int Width, int Height) PngDimensions(ReadOnlySpan<byte> header)
+    {
+        ReadOnlySpan<byte> signature = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        if (header.Length < 24 || !header[..8].SequenceEqual(signature)) return (0, 0);
+        return (BinaryPrimitives.ReadInt32BigEndian(header.Slice(16, 4)), BinaryPrimitives.ReadInt32BigEndian(header.Slice(20, 4)));
+    }
+
+    /// <summary>One device shell command: dump the UI tree to a unique file, print it (or the error), remove it.</summary>
+    private static string UiDumpScript(string devicePath) =>
+        $"p={devicePath}; m=$(uiautomator dump \"$p\" 2>&1); cat \"$p\" 2>/dev/null || echo \"$m\"; rm -f \"$p\"";
+
+    /// <summary>The XML document from <see cref="UiDumpScript"/> output, or null when the dump failed.</summary>
+    private static string? ExtractUiDump(string text)
+    {
+        int start = text.IndexOf("<?xml", StringComparison.Ordinal);
+        if (start < 0) start = text.IndexOf("<hierarchy", StringComparison.Ordinal);
+        int end = text.LastIndexOf("</hierarchy>", StringComparison.Ordinal);
+        if (start < 0 || end < start) return null;
+        return text[start..(end + "</hierarchy>".Length)];
+    }
+
+    /// <summary>
+    /// Deletes the server's own captures in <paramref name="root"/> that are older than the retention
+    /// window, and all but the newest <paramref name="keep"/>. Only regular files named pixel-*.png /
+    /// pixel-*.xml (and stale partial files) directly in that directory are touched; links, folders and
+    /// other files are left alone. Returns how many files were removed.
+    /// </summary>
+    private static int PruneCaptures(string root, int keep = CaptureKeepFiles)
+    {
+        DateTime now = DateTime.UtcNow;
+        int removed = 0;
+        lock (CapturePruneLock)
+        {
+            FileInfo[] files;
+            try { files = new DirectoryInfo(root).GetFiles(); }
+            catch { return 0; }
+            var kept = new List<FileInfo>();
+            foreach (FileInfo f in files)
+            {
+                bool isPart = f.Name.StartsWith(CapturePartPrefix, StringComparison.Ordinal);
+                bool isCapture = f.Name.StartsWith("pixel-", StringComparison.Ordinal)
+                    && (f.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || f.Name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase));
+                if (!isPart && !isCapture) continue;
+                if ((f.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                TimeSpan age = now - f.LastWriteTimeUtc;
+                if (isPart)
+                {
+                    // Left behind by a crash; live captures finish within seconds.
+                    if (age > TimeSpan.FromHours(1)) removed += TryDeleteFile(f);
+                }
+                else if (age > CaptureRetention)
+                {
+                    removed += TryDeleteFile(f);
+                }
+                else
+                {
+                    kept.Add(f);
+                }
+            }
+            foreach (FileInfo f in kept.OrderByDescending(x => x.LastWriteTimeUtc).Skip(Math.Max(0, keep)))
+                removed += TryDeleteFile(f);
+        }
+        return removed;
+    }
+
+    private static int TryDeleteFile(FileInfo f)
+    {
+        try
+        {
+            f.Delete();
+            return 1;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
 
     /// <summary>Directory pixel_files may read from and write to (PIXEL_TRANSFER_DIR > config transfer_dir > default).</summary>
     private static string ResolveTransferDir(PixelBridgeConfig cfg)

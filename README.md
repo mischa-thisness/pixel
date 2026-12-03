@@ -99,7 +99,7 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http
 | `pixel_clipboard` | No | `get` or `set` Android clipboard via Tasker HTTP → Termux SSH → Droidrun Portal |
 | `pixel_apps` | No | `list_installed`, `foreground`, `launch`, `force_stop`, `open_url` |
 | `pixel_input` | No | `tap`, `swipe`, `text`, `keyevent` over ADB (gated by `agent_allow_input`) |
-| `pixel_capture` | Yes | Capture PNG `screenshot` (`screencap`) or accessibility `ui_xml` (`uiautomator dump`) |
+| `pixel_capture` | Yes | Capture PNG `screenshot` (`screencap`) or accessibility `ui_xml` (`uiautomator dump`); one `adb exec-out` call each, saved under `<temp>/pixel-captures` (pruned to 24 h / newest 100) unless `output_path` is given |
 | `pixel_files` | No | Safe `list`, `push`, `pull` strictly inside `/sdcard/` or `/storage/emulated/0/`; local files only inside `~/Pixel/Transfers` (`transfer_dir`) |
 | `pixel_system` | No | `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume` |
 | `pixel_mesh_command` | No | `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts |

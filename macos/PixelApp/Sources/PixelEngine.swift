@@ -849,6 +849,57 @@ final class PixelModel: ObservableObject {
         return runProcess(adb, arguments: arguments, timeoutSec: timeoutSec)
     }
 
+    /// Runs adb with its binary stdout written straight into `output` (no decoding, nothing held in
+    /// memory). Returns the exit code and stderr.
+    func runAdbToFile(_ arguments: [String], output: FileHandle, timeoutSec: Double = 10.0) -> (Int32, String) {
+        let adb = adbPath
+        if adb.isEmpty { return (-1, "adb not found") }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: adb)
+        proc.arguments = arguments
+
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["ADB"] = adb
+        proc.environment = env
+
+        let errPipe = Pipe()
+        proc.standardOutput = output
+        proc.standardError = errPipe
+        // adb forwards stdin to the device; never let it read ours (the stdio MCP stream).
+        proc.standardInput = FileHandle.nullDevice
+
+        let sem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in sem.signal() }
+
+        do {
+            try proc.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+
+        let readGroup = DispatchGroup()
+        var errData = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
+            proc.terminate()
+            usleep(100_000)
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            return (-2, "timed out")
+        }
+
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        return (proc.terminationStatus, Self.trimTrailingNewlines(String(data: errData, encoding: .utf8) ?? ""))
+    }
+
     private func listAdbDevices() -> (online: [String], staleOfflineTcp: [String]) {
         let (rc, devOut, devErr) = runAdb(["devices"], timeoutSec: 4.0)
         recordDeviceProblem(exitCode: rc, stdout: devOut, stderr: devErr)

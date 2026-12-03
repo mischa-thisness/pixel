@@ -510,6 +510,55 @@ public sealed class PixelEngine : IDisposable
         return RunProcessAsync(adb, args, timeoutMs, null, ct);
     }
 
+    /// <summary>
+    /// Runs adb with its binary stdout copied straight into <paramref name="destination"/> (no text
+    /// decoding, nothing held in memory). Returns the exit code and stderr.
+    /// </summary>
+    public async Task<(int ExitCode, string StdErr)> RunAdbToStreamAsync(
+        IEnumerable<string> args,
+        Stream destination,
+        int timeoutMs = 10000,
+        CancellationToken ct = default)
+    {
+        string adb = AdbExecutablePath;
+        if (adb.Length == 0)
+            return (-1, "adb not found");
+        var psi = CreatePinnedStartInfo(adb, args);
+        using var proc = new Process { StartInfo = psi };
+        try
+        {
+            proc.Start();
+        }
+        catch (Exception ex)
+        {
+            return (-1, ex.Message);
+        }
+        // adb forwards stdin to the device; never let it read ours (the --mcp stdio stream).
+        try { proc.StandardInput.Close(); } catch { }
+
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeoutMs);
+        try
+        {
+            await proc.StandardOutput.BaseStream.CopyToAsync(destination, cts.Token).ConfigureAwait(false);
+            await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return (-2, "timed out");
+        }
+        catch (Exception ex)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return (-1, ex.Message);
+        }
+
+        string stderr = await stderrTask.ConfigureAwait(false);
+        return (proc.ExitCode, stderr.Trim());
+    }
+
     public async Task<string?> ResolveOrReconnectAdbAsync(bool allowDiscovery, CancellationToken ct = default)
     {
         // Pick up an adb installed (or removed) since the last look, without a restart.

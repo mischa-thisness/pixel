@@ -243,6 +243,103 @@ def captures_dir_error(dest: Any) -> str:
     return ""
 
 
+# Captures are scratch files: the server prunes its own captures (names starting "pixel-") in the
+# captures directory to the newest CAPTURE_KEEP_FILES and drops any older than 24 hours.
+CAPTURE_RETENTION_SECONDS = 24 * 3600
+CAPTURE_KEEP_FILES = 100
+CAPTURE_PART_PREFIX = ".pixel-part-"
+_CAPTURE_PRUNE_LOCK = threading.Lock()
+
+
+def capture_file_name(mode: str) -> str:
+    """Default capture name: a sortable stamp plus a random suffix, so concurrent captures never collide."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    suffix = secrets.token_hex(4)
+    return f"pixel-{stamp}-{suffix}.png" if mode == "screenshot" else f"pixel-ui-{stamp}-{suffix}.xml"
+
+
+def open_capture_part(dest_dir: Path) -> Tuple[str, Any]:
+    """Create a fresh owner-only temp file next to the destination: exclusive, never through a link."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    path = os.path.join(str(dest_dir), f"{CAPTURE_PART_PREFIX}{secrets.token_hex(8)}.tmp")
+    fd = os.open(path, flags, 0o600)
+    return path, os.fdopen(fd, "wb")
+
+
+def png_dimensions(header: bytes) -> Tuple[int, int]:
+    """(width, height) from the first 24 bytes of a PNG, or (0, 0) when it is not a PNG."""
+    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", header[16:24])
+        return int(w), int(h)
+    return 0, 0
+
+
+def ui_dump_script(device_path: str) -> str:
+    """One device shell command: dump the UI tree to a unique file, print it (or the error), remove it."""
+    return f'p={device_path}; m=$(uiautomator dump "$p" 2>&1); cat "$p" 2>/dev/null || echo "$m"; rm -f "$p"'
+
+
+def extract_ui_dump(text: str) -> Optional[str]:
+    """The XML document from ui_dump_script output, or None when the dump failed."""
+    start = text.find("<?xml")
+    if start < 0:
+        start = text.find("<hierarchy")
+    end = text.rfind("</hierarchy>")
+    if start < 0 or end < start:
+        return None
+    return text[start:end + len("</hierarchy>")]
+
+
+def _remove_file(path: str) -> int:
+    try:
+        os.unlink(path)
+        return 1
+    except OSError:
+        return 0
+
+
+def prune_captures(root: Optional[Path] = None, now: Optional[float] = None,
+                   keep: int = CAPTURE_KEEP_FILES, max_age: float = CAPTURE_RETENTION_SECONDS) -> int:
+    """
+    Delete the server's own captures in the captures directory that are older than max_age, and all
+    but the newest `keep`. Only regular files named pixel-*.png / pixel-*.xml (and stale partial
+    files) directly in that directory are touched; links, folders and other files are left alone.
+    Returns how many files were removed.
+    """
+    base = str(root if root is not None else captures_dir())
+    now = time.time() if now is None else now
+    removed = 0
+    with _CAPTURE_PRUNE_LOCK:
+        try:
+            entries = list(os.scandir(base))
+        except OSError:
+            return 0
+        kept: List[Tuple[float, str]] = []
+        for entry in entries:
+            name = entry.name
+            is_part = name.startswith(CAPTURE_PART_PREFIX)
+            if not is_part and not (name.startswith("pixel-") and name.endswith((".png", ".xml"))):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            age = now - st.st_mtime
+            if is_part:
+                if age > 3600:  # left behind by a crash; live captures finish within seconds
+                    removed += _remove_file(entry.path)
+            elif age > max_age:
+                removed += _remove_file(entry.path)
+            else:
+                kept.append((st.st_mtime, entry.path))
+        kept.sort(reverse=True)
+        for _, path in kept[max(0, keep):]:
+            removed += _remove_file(path)
+    return removed
+
+
 def is_link(path: str) -> bool:
     """True for a symlink or (Windows) junction. Does not follow the final component."""
     try:
@@ -1417,11 +1514,16 @@ def format_doctor_text(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def run_cmd(args: List[str], timeout: float = 8.0, stdin_text: Optional[str] = None) -> Tuple[int, str, str]:
+def _child_env() -> Dict[str, str]:
     env = os.environ.copy()
     adb_bin = resolve_binary("adb")
     if Path(adb_bin).exists():
         env["ADB"] = adb_bin
+    return env
+
+
+def run_cmd(args: List[str], timeout: float = 8.0, stdin_text: Optional[str] = None) -> Tuple[int, str, str]:
+    env = _child_env()
     try:
         res = subprocess.run(
             args,
@@ -1446,6 +1548,22 @@ def run_adb(args: List[str], timeout: float = 7.0) -> Tuple[int, str, str]:
     if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
         return -1, "", "offline self-test mode"
     return run_cmd([resolve_binary("adb"), *args], timeout=timeout)
+
+
+def run_adb_to_file(args: List[str], out: Any, timeout: float = 10.0) -> Tuple[int, str]:
+    """Run adb with its binary stdout streamed into an open file. Returns (exit code, stderr)."""
+    if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+        return -1, "offline self-test mode"
+    try:
+        res = subprocess.run([resolve_binary("adb"), *args], stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.PIPE, timeout=timeout, env=_child_env())
+        return res.returncode, res.stderr.decode("utf-8", errors="replace").strip()
+    except subprocess.TimeoutExpired:
+        return -2, "command timed out"
+    except FileNotFoundError:
+        return -1, "executable not found: adb"
+    except Exception as e:
+        return -1, str(e)
 
 
 def list_adb_devices_detailed() -> Tuple[List[Dict[str, str]], List[str]]:
@@ -2929,8 +3047,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         if mode not in ("screenshot", "ui_xml"):
             return False, {"ok": False, "error": f"invalid_mode: {mode}"}
         out_dir = captures_dir()
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        default_name = f"pixel-{stamp}.png" if mode == "screenshot" else f"pixel-ui-{stamp}.xml"
+        default_name = capture_file_name(mode)
         # Local destination is confined to the captures/transfer directories (checked before any device I/O).
         if args.get("output_path"):
             dest_str, dest_err = resolve_local_destination(args.get("output_path"), "output_path", out_dir, cfg, bool(args.get("overwrite", False)), None)
@@ -2946,37 +3063,49 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         if cap_err:
             return False, _local_path_error("output_path", cap_err, cfg)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "screenshot":
-            remote_tmp = "/data/local/tmp/pixel_mcp_cap.png"
-            rc1, _, err1 = run_adb(["-s", serial, "shell", "screencap", "-p", remote_tmp], timeout=8.0)
-            if rc1 != 0:
-                return False, {"ok": False, "error": f"screencap_failed: {err1}"}
-            rc2, _, err2 = run_adb(["-s", serial, "pull", remote_tmp, str(dest)], timeout=10.0)
-            run_adb(["-s", serial, "shell", "rm", "-f", remote_tmp], timeout=3.0)
-            if rc2 != 0 or not dest.exists():
-                return False, {"ok": False, "error": f"pull_failed: {err2}"}
-            raw_bytes = dest.read_bytes()
-            w, h = 0, 0
-            if len(raw_bytes) >= 24 and raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-                w, h = struct.unpack(">II", raw_bytes[16:24])
-            return True, {"ok": True, "mode": "screenshot", "path": str(dest), "bytes": len(raw_bytes), "width": w, "height": h}
-        if mode == "ui_xml":
-            remote_tmp = "/data/local/tmp/pixel_mcp_ui.xml"
-            rc1, _, err1 = run_adb(["-s", serial, "shell", "uiautomator", "dump", remote_tmp], timeout=12.0)
-            if rc1 != 0:
-                return False, {"ok": False, "error": f"uiautomator_dump_failed: {err1}"}
-            rc2, _, err2 = run_adb(["-s", serial, "pull", remote_tmp, str(dest)], timeout=8.0)
-            run_adb(["-s", serial, "shell", "rm", "-f", remote_tmp], timeout=3.0)
-            if rc2 != 0 or not dest.exists():
-                return False, {"ok": False, "error": f"pull_failed: {err2}"}
-            xml_text = dest.read_text(encoding="utf-8", errors="replace")
-            node_count = xml_text.count("<node ")
-            res_obj: Dict[str, Any] = {"ok": True, "mode": "ui_xml", "path": str(dest), "bytes": len(xml_text.encode("utf-8")), "node_count": node_count}
+        # Output goes to an exclusive temp file next to dest and is renamed into place when complete.
+        try:
+            part, fh = open_capture_part(dest.parent)
+        except OSError as e:
+            return False, {"ok": False, "error": f"capture_write_failed: {e.__class__.__name__}"}
+        try:
+            if mode == "screenshot":
+                # One adb call: the PNG is streamed straight to disk, no device temp file.
+                with fh:
+                    rc, err = run_adb_to_file(["-s", serial, "exec-out", "screencap", "-p"], fh, timeout=10.0)
+                size = os.path.getsize(part)
+                with open(part, "rb") as f:
+                    w, h = png_dimensions(f.read(24))
+                if rc != 0 or w <= 0:
+                    return False, {"ok": False, "error": f"screencap_failed: {err or 'device returned no PNG data'}"}
+                os.replace(part, str(dest))
+                part = ""
+                prune_captures()
+                return True, {"ok": True, "mode": "screenshot", "path": str(dest), "bytes": size, "width": w, "height": h}
+            # ui_xml: one adb call; the device file has a unique name and is removed in the same command.
+            device_tmp = f"/data/local/tmp/pixel_ui_{secrets.token_hex(8)}.xml"
+            rc, out, err = run_adb(["-s", serial, "exec-out", ui_dump_script(device_tmp)], timeout=15.0)
+            xml_doc = extract_ui_dump(out) if rc == 0 else None
+            if xml_doc is None:
+                fh.close()
+                detail = (err or out or "no output").strip()[:300]
+                return False, {"ok": False, "error": f"uiautomator_dump_failed: {detail}"}
+            xml_bytes = xml_doc.encode("utf-8")
+            with fh:
+                fh.write(xml_bytes)
+            os.replace(part, str(dest))
+            part = ""
+            prune_captures()
+            res_obj: Dict[str, Any] = {"ok": True, "mode": "ui_xml", "path": str(dest), "bytes": len(xml_bytes), "node_count": xml_doc.count("<node ")}
             if bool(args.get("include_xml", True)):
-                res_obj["xml"] = xml_text[:32768]
-                res_obj["truncated"] = len(xml_text) > 32768
+                res_obj["xml"] = xml_doc[:32768]
+                res_obj["truncated"] = len(xml_doc) > 32768
             return True, res_obj
-        return False, {"ok": False, "error": f"invalid_mode: {mode}"}
+        finally:
+            if not fh.closed:
+                fh.close()
+            if part:
+                _remove_file(part)
 
     if name == "pixel_files":
         action = str(args.get("action") or "list").lower()
@@ -4407,6 +4536,82 @@ def run_self_test() -> int:
                     assert call_tool("pixel_capture", {"mode": "screenshot", "output_path": str(tmp_transfers / via_link), "overwrite": True})["error"] == "local_path_not_allowed", via_link
             assert outside.read_text(encoding="utf-8") == "secret"
 
+            # 3d. Captures: one exec-out call each, unique names, exclusive temp file, retention (fake adb)
+            cap_root = Path(td) / "captures"
+            fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 1080, 2400) + b"\x08\x06\x00\x00\x00" + b"\x00" * 64
+            fake_xml = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\"><node index=\"0\" /><node index=\"1\" /></hierarchy>"
+            adb_calls: List[List[str]] = []
+            fake_out = {"png": fake_png, "ui": fake_xml}
+
+            def fake_adb_to_file(a: List[str], out: Any, timeout: float = 10.0) -> Tuple[int, str]:
+                adb_calls.append(list(a))
+                out.write(fake_out["png"])
+                return 0, ""
+
+            def fake_adb(a: List[str], timeout: float = 7.0) -> Tuple[int, str, str]:
+                adb_calls.append(list(a))
+                assert re.fullmatch(r"p=/data/local/tmp/pixel_ui_[0-9a-f]{16}\.xml; .*rm -f \"\$p\"", a[-1]), a
+                return 0, fake_out["ui"], ""
+
+            saved_fns = {k: globals()[k] for k in ("run_adb_to_file", "run_adb", "resolve_or_reconnect_adb", "captures_dir")}
+            globals().update(run_adb_to_file=fake_adb_to_file, run_adb=fake_adb, captures_dir=lambda: cap_root,
+                             resolve_or_reconnect_adb=lambda allow_discovery=False: "SERIAL-PLACEHOLDER")
+            try:
+                ok1, shot1 = _execute_tool("pixel_capture", {"mode": "screenshot"})
+                ok2, shot2 = _execute_tool("pixel_capture", {"mode": "screenshot"})
+                assert ok1 and ok2 and shot1["path"] != shot2["path"], (shot1, shot2)
+                assert (shot1["width"], shot1["height"], shot1["bytes"]) == (1080, 2400, len(fake_png))
+                assert adb_calls == [["-s", "SERIAL-PLACEHOLDER", "exec-out", "screencap", "-p"]] * 2, adb_calls
+                assert Path(shot1["path"]).read_bytes() == fake_png and Path(shot1["path"]).parent == cap_root
+                if os.name != "nt":
+                    assert stat.S_IMODE(os.stat(shot1["path"]).st_mode) & 0o077 == 0
+                    assert stat.S_IMODE(os.stat(cap_root).st_mode) & 0o077 == 0
+                adb_calls.clear()
+                ok3, ui1 = _execute_tool("pixel_capture", {"mode": "ui_xml"})
+                assert ok3 and ui1["node_count"] == 2 and ui1["xml"] == fake_xml and len(adb_calls) == 1, ui1
+                assert adb_calls[0][:3] == ["-s", "SERIAL-PLACEHOLDER", "exec-out"]
+                assert Path(ui1["path"]).read_text(encoding="utf-8") == fake_xml and Path(ui1["path"]).name.startswith("pixel-ui-")
+                # Failures leave no partial or empty file behind
+                before = sorted(p.name for p in cap_root.iterdir())
+                fake_out["png"] = b"error: device offline"
+                okf, shotf = _execute_tool("pixel_capture", {"mode": "screenshot"})
+                assert not okf and shotf["error"].startswith("screencap_failed"), shotf
+                fake_out["ui"] = "ERROR: could not get idle state."
+                okf, uif = _execute_tool("pixel_capture", {"mode": "ui_xml"})
+                assert not okf and uif["error"] == "uiautomator_dump_failed: ERROR: could not get idle state.", uif
+                assert sorted(p.name for p in cap_root.iterdir()) == before
+                # An explicit destination is replaced only with overwrite=true, atomically
+                fake_out["png"] = fake_png
+                assert _execute_tool("pixel_capture", {"mode": "screenshot", "output_path": str(inside), "overwrite": True})[0]
+                assert inside.read_bytes() == fake_png
+            finally:
+                globals().update(saved_fns)
+            # Retention: old and surplus server captures go; other names, links and folders stay
+            ret_dir = Path(td) / "retention"
+            ret_dir.mkdir()
+            now_ts = time.time()
+            for i in range(6):
+                f = ret_dir / f"pixel-2026010{i}-000000-0000000{i}.png"
+                f.write_bytes(b"x")
+                os.utime(f, (now_ts - i * 60, now_ts - i * 60))
+            stale = ret_dir / "pixel-ui-old.xml"
+            stale.write_text("x", encoding="utf-8")
+            os.utime(stale, (now_ts - 2 * 86400, now_ts - 2 * 86400))
+            stale_part = ret_dir / (CAPTURE_PART_PREFIX + "crashed.tmp")
+            stale_part.write_bytes(b"x")
+            os.utime(stale_part, (now_ts - 7200, now_ts - 7200))
+            fresh_part = ret_dir / (CAPTURE_PART_PREFIX + "inflight.tmp")
+            fresh_part.write_bytes(b"x")
+            (ret_dir / "user-notes.png").write_bytes(b"x")
+            (ret_dir / "pixel-folder.png").mkdir()
+            assert prune_captures(ret_dir, now=now_ts, keep=3) == 5
+            left = sorted(p.name for p in ret_dir.iterdir())
+            assert left == sorted([CAPTURE_PART_PREFIX + "inflight.tmp", "pixel-20260100-000000-00000000.png", "pixel-20260101-000000-00000001.png",
+                                   "pixel-20260102-000000-00000002.png", "pixel-folder.png", "user-notes.png"]), left
+            assert prune_captures(Path(td) / "missing-dir") == 0
+            assert png_dimensions(fake_png[:24]) == (1080, 2400) and png_dimensions(b"GIF89a" + b"\x00" * 30) == (0, 0)
+            assert extract_ui_dump("junk\n" + fake_xml + "\n") == fake_xml and extract_ui_dump("<hierarchy>") is None
+
             # 4. Mesh hosts are user-only by default, URLs are parsed strictly
             for mesh_args in ({"action": "set_host", "alias": "primary", "url": "http://attacker.example"},
                               {"action": "SET_HOST", "alias": "evil", "url": "https://attacker.example"},
@@ -4933,6 +5138,7 @@ def run_self_test() -> int:
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
+            print("[PASS] captures: one exec-out call each, unique names, no partial files on failure, retention pruning")
             print("[PASS] device target keys, connect_wireless and pin_serial restricted to user-configured addresses")
             print("[PASS] auth: bearer token required on every route for loopback callers; generated owner-only token file")
             print("[PASS] mesh: hosts user-only by default, strict URL parsing, token only to listed https origins, no redirects")
