@@ -26,6 +26,16 @@
         "agent_allow_input"
       ]
     },
+    "pixel_config set token and transfer_dir (user-only)": {
+      "applied": [],
+      "has_hint": true,
+      "isError": false,
+      "ok": true,
+      "rejected": [
+        "agent_remote_token",
+        "transfer_dir"
+      ]
+    },
     "pixel_files list (agent_allow_file_transfer=false)": {
       "error": "agent_file_transfer_disabled",
       "isError": true,
@@ -45,6 +55,67 @@
       "error": "agent_camera_disabled",
       "isError": true,
       "ok": false
+    }
+  },
+  "invalid_config_file": {
+    "initialize": {
+      "capabilities": {
+        "prompts": {
+          "listChanged": false
+        },
+        "resources": {
+          "listChanged": false,
+          "subscribe": false
+        },
+        "tools": {
+          "listChanged": false
+        }
+      },
+      "has_instructions": true,
+      "protocolVersion": "2025-06-18",
+      "serverInfo.name": "pixel"
+    },
+    "pixel_status (invalid config file)": {
+      "error": "agent_config_invalid",
+      "isError": true,
+      "ok": false
+    },
+    "resources/read pixel://status (invalid config file)": {
+      "error.code": -32000,
+      "error.message": "agent_config_invalid"
+    }
+  },
+  "kill_switch": {
+    "initialize": {
+      "capabilities": {
+        "prompts": {
+          "listChanged": false
+        },
+        "resources": {
+          "listChanged": false,
+          "subscribe": false
+        },
+        "tools": {
+          "listChanged": false
+        }
+      },
+      "has_instructions": true,
+      "protocolVersion": "2025-06-18",
+      "serverInfo.name": "pixel"
+    },
+    "pixel_config set agent_mcp_enabled (agent_mcp_enabled=false)": {
+      "error": "agent_mcp_disabled",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_status (agent_mcp_enabled=false)": {
+      "error": "agent_mcp_disabled",
+      "isError": true,
+      "ok": false
+    },
+    "resources/read pixel://config (agent_mcp_enabled=false)": {
+      "error.code": -32000,
+      "error.message": "agent_mcp_disabled"
     }
   },
   "read_only_default": {

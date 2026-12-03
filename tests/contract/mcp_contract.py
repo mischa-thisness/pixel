@@ -106,6 +106,11 @@ def p_rpc_error(resp: Dict[str, Any]) -> Any:
     return {"error.code": (resp.get("error") or {}).get("code")}
 
 
+def p_rpc_error_message(resp: Dict[str, Any]) -> Any:
+    err = resp.get("error") or {}
+    return {"error.code": err.get("code"), "error.message": err.get("message")}
+
+
 def p_tool_error(resp: Dict[str, Any]) -> Any:
     r = _result(resp)
     sc = r.get("structuredContent") or {}
@@ -193,19 +198,39 @@ FULL_PROFILE_PHASE: List[Step] = [
     ("pixel_sessions start webcam (camera off by default)", call(4, "pixel_sessions", {"action": "start", "session": "webcam"}), p_tool_error),
     ("pixel_mesh_command set_host (user-only)", call(5, "pixel_mesh_command", {"action": "set_host", "alias": "peer", "url": "https://peer.example:8443"}), p_tool_error),
     ("pixel_config set guardrail key", call(6, "pixel_config", {"action": "set", "updates": {"agent_allow_input": True}}), p_config_set),
+    ("pixel_config set token and transfer_dir (user-only)",
+     call(7, "pixel_config", {"action": "set", "updates": {"agent_remote_token": "x" * 40, "transfer_dir": "/tmp"}}), p_config_set),
 ]
 
-PHASES: List[Tuple[str, Dict[str, Any], List[Step]]] = [
+# SECURITY.md "Master Kill Switch": the stdio servers refuse tools and resources when they run standalone.
+KILL_SWITCH_PHASE: List[Step] = [
+    ("initialize", rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}), p_initialize),
+    ("pixel_status (agent_mcp_enabled=false)", call(2, "pixel_status", {"refresh": False}), p_tool_error),
+    ("pixel_config set agent_mcp_enabled (agent_mcp_enabled=false)", call(3, "pixel_config", {"action": "set", "updates": {"agent_mcp_enabled": True}}), p_tool_error),
+    ("resources/read pixel://config (agent_mcp_enabled=false)", rpc(4, "resources/read", {"uri": "pixel://config"}), p_rpc_error_message),
+]
+
+# SECURITY.md "Fail Closed on a Broken Config File": an unparsable file disables the agent API.
+INVALID_CONFIG_PHASE: List[Step] = [
+    ("initialize", rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}), p_initialize),
+    ("pixel_status (invalid config file)", call(2, "pixel_status", {"refresh": False}), p_tool_error),
+    ("resources/read pixel://status (invalid config file)", rpc(3, "resources/read", {"uri": "pixel://status"}), p_rpc_error_message),
+]
+
+# A phase config is the JSON object written to the config file, or (str) the raw file text.
+PHASES: List[Tuple[str, Any, List[Step]]] = [
     ("read_only_default", {}, READ_ONLY_PHASE),
     ("full_profile_guardrails", {"agent_tool_profile": "full", "agent_allow_input": False, "agent_allow_file_transfer": False}, FULL_PROFILE_PHASE),
+    ("kill_switch", {"agent_mcp_enabled": False, "agent_tool_profile": "full"}, KILL_SWITCH_PHASE),
+    ("invalid_config_file", "{ this is not json", INVALID_CONFIG_PHASE),
 ]
 
 
-def run_phase(cmd: List[str], config: Dict[str, Any], steps: List[Step]) -> Dict[str, Any]:
+def run_phase(cmd: List[str], config: Any, steps: List[Step]) -> Dict[str, Any]:
     tmp = tempfile.mkdtemp(prefix="pixel-contract-")
     try:
         cfg_path = Path(tmp) / "config.json"
-        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        cfg_path.write_text(config if isinstance(config, str) else json.dumps(config), encoding="utf-8")
         transfer = Path(tmp) / "transfers"
         transfer.mkdir()
         env = dict(os.environ)
