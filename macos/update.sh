@@ -99,10 +99,16 @@ acquire_lock() {
     echo $$ > "${LOCK_DIR}/pid"
     return 0
   fi
-  if [[ -f "${LOCK_DIR}/pid" ]]; then
+  # The lock no longer sits in /tmp, so it survives reboots: a lock older than an hour (left by a
+  # run killed at shutdown, whose pid may since belong to an unrelated process) is stale too.
+  local old_lock=0
+  if [[ -n "$(find "$LOCK_DIR" -maxdepth 0 -type d -mmin +60 2>/dev/null)" ]]; then
+    old_lock=1
+  fi
+  if [[ -f "${LOCK_DIR}/pid" || "$old_lock" == "1" ]]; then
     local old_pid
     old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-    if [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+    if [[ "$old_lock" == "1" ]] || { [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; }; then
       rm -rf "$LOCK_DIR"
       if mkdir "$LOCK_DIR" 2>/dev/null; then
         echo $$ > "${LOCK_DIR}/pid"
