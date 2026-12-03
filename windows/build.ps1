@@ -44,10 +44,18 @@ else {
         # Compression roughly halves the bundled runtime's size; it applies only to self-contained bundles.
         $selfContainedArgs = @('--self-contained', 'true', '-p:EnableCompressionInSingleFile=true')
     }
-    & dotnet publish (Join-Path $projectDir 'PixelWin.csproj') `
-        -c Release -r win-x64 @selfContainedArgs `
-        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-        -o $stageDir
+    # update.ps1 captures this script's output, and under 'Stop' Windows PowerShell 5.1 then turns any stderr
+    # line from dotnet into a terminating error even when the publish succeeds: the exit code decides instead.
+    $ErrorActionPreference = 'Continue'
+    try {
+        & dotnet publish (Join-Path $projectDir 'PixelWin.csproj') `
+            -c Release -r win-x64 @selfContainedArgs `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o $stageDir
+    }
+    finally {
+        $ErrorActionPreference = 'Stop'
+    }
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path $stagedExe)) { throw "Staged executable missing: $stagedExe" }
     # Console front end: waits for each CLI command and passes on its exit code (PixelWin.exe is a GUI-subsystem exe).
