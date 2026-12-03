@@ -43,6 +43,8 @@ if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 524288)) {
     Move-Item -Force $logFile "$logFile.1" -ErrorAction SilentlyContinue
 }
 
+# Everything appended to update.log is UTF-8: build output goes through Out-File -Encoding utf8, because in
+# Windows PowerShell 5.1 `*>> $logFile` appends UTF-16LE between Write-Log's UTF-8 lines.
 function Write-Log([string]$Message) {
     $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     $line = "[$ts] $Message"
@@ -444,7 +446,7 @@ try {
             }
             Write-Log "scrcpy is active - staging build for $($localSha.Substring(0,7)) and deferring restart"
             try {
-                & $buildScript -StageOnly *>> $logFile
+                & $buildScript -StageOnly *>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
                 Write-State 'deferred_mirror_active' $localSha $remoteSha $deployedSha $true '' "Staged $($localSha.Substring(0,7)); waiting for mirror window to close" '' $localSha
                 Write-Output "Update $($localSha.Substring(0,7)) staged (deferred while scrcpy is active)."
                 exit 0
@@ -459,7 +461,7 @@ try {
         if ($reuseStaged) {
             Write-Log "deploying the PixelWin staged for $($localSha.Substring(0,7))..."
             try {
-                & $buildScript -DeployStaged -RestartTray -KeepBackup *>> $logFile
+                & $buildScript -DeployStaged -RestartTray -KeepBackup *>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
             }
             catch {
                 Write-Log "staged build for $($localSha.Substring(0,7)) could not be deployed ($($_.Exception.Message)); rebuilding"
@@ -469,7 +471,7 @@ try {
         if (-not $reuseStaged) {
             Write-Log "building & deploying PixelWin for $($localSha.Substring(0,7))..."
             try {
-                & $buildScript -RestartTray -KeepBackup *>> $logFile
+                & $buildScript -RestartTray -KeepBackup *>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
             }
             catch {
                 Write-Log "build.ps1 failed for $($localSha.Substring(0,7)): $($_.Exception.Message)"
