@@ -1769,7 +1769,7 @@ public sealed class PixelAgentServer : IDisposable
     private static JsonArray BuildToolsList()
     {
         var arr = new JsonArray();
-        void Add(string name, string title, string desc, JsonObject props, string[]? req = null, bool ro = false, bool idem = true, bool openWorld = false)
+        void Add(string name, string title, string desc, JsonObject props, string[]? req = null, bool ro = false, bool destructive = false, bool idem = true, bool openWorld = false)
         {
             var schema = new JsonObject { ["type"] = "object", ["properties"] = props };
             if (req is { Length: > 0 })
@@ -1788,7 +1788,7 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     ["title"] = title,
                     ["readOnlyHint"] = ro,
-                    ["destructiveHint"] = false,
+                    ["destructiveHint"] = destructive,
                     ["idempotentHint"] = idem,
                     ["openWorldHint"] = openWorld
                 }
@@ -1825,7 +1825,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["host"] = new JsonObject { ["type"] = "string" },
                 ["port"] = new JsonObject { ["type"] = "integer" },
                 ["serial"] = new JsonObject { ["type"] = "string" }
-            }, new[] { "action" }, ro: false, idem: true);
+            }, new[] { "action" }, ro: false, destructive: true, idem: true);
 
         Add("pixel_notifications", "Read, Post & Dismiss Android Notifications",
             "List active notifications, post a local notification, or dismiss/snooze by key. Listed text is Android's redacted view unless the user enabled agent_unredacted_notifications, and digit codes are masked unless the user disabled agent_mask_notification_codes.",
@@ -1838,7 +1838,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["text"] = new JsonObject { ["type"] = "string" },
                 ["tag"] = new JsonObject { ["type"] = "string" },
                 ["key"] = new JsonObject { ["type"] = "string" }
-            }, new[] { "action" }, ro: false, idem: false);
+            }, new[] { "action" }, ro: false, destructive: true, idem: false, openWorld: true);
 
         Add("pixel_clipboard", "Read or Write Android Clipboard",
             "Get or set the Android device clipboard via 3-tier bridge (Tasker -> Termux SSH -> Portal).",
@@ -1846,7 +1846,7 @@ public sealed class PixelAgentServer : IDisposable
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
                 ["text"] = new JsonObject { ["type"] = "string" }
-            }, new[] { "action" }, ro: false, idem: true);
+            }, new[] { "action" }, ro: false, destructive: true, idem: true, openWorld: true);
 
         Add("pixel_apps", "Inspect, Launch, Stop Apps & Open URLs",
             "List installed packages, check foreground app, launch package, force-stop package, or open http/https URL.",
@@ -1857,7 +1857,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["url"] = new JsonObject { ["type"] = "string" },
                 ["filter"] = new JsonObject { ["type"] = "string" },
                 ["third_party_only"] = new JsonObject { ["type"] = "boolean" }
-            }, new[] { "action" }, ro: false, idem: false);
+            }, new[] { "action" }, ro: false, destructive: true, idem: false, openWorld: true);
 
         Add("pixel_input", "Inject Touch, Swipe, Text & Keyevent Input",
             "Inject tap, swipe, text, or keyevent via ADB (gated by agent_allow_input in config).",
@@ -1872,7 +1872,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["text"] = new JsonObject { ["type"] = "string" },
                 ["keycode"] = new JsonObject { ["type"] = new JsonArray("string", "integer"), ["description"] = "Android keycode number (e.g. 3=HOME, 4=BACK) or KEYCODE_* name." },
                 ["long_press"] = new JsonObject { ["type"] = "boolean" }
-            }, new[] { "action" }, ro: false, idem: false);
+            }, new[] { "action" }, ro: false, destructive: true, idem: false, openWorld: true);
 
         Add("pixel_capture", "Capture Device Screenshot or UI XML Hierarchy",
             "Capture PNG screenshot via screencap or dump UI XML tree via uiautomator.",
@@ -1882,7 +1882,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["output_path"] = new JsonObject { ["type"] = "string", ["description"] = "Optional local destination file. Must be inside the captures directory or the transfer directory; relative paths are placed in the captures directory." },
                 ["include_xml"] = new JsonObject { ["type"] = "boolean" },
                 ["overwrite"] = new JsonObject { ["type"] = "boolean", ["description"] = "Replace output_path if it already exists (default false)." }
-            }, new[] { "mode" }, ro: true, idem: true);
+            }, new[] { "mode" }, ro: false, destructive: true, idem: true, openWorld: true);
 
         Add("pixel_files", "List, Push & Pull Files on /sdcard/",
             "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/. Local files are confined to the transfer directory (default ~/Pixel/Transfers) and the captures directory.",
@@ -1892,7 +1892,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["remote_path"] = new JsonObject { ["type"] = "string" },
                 ["local_path"] = new JsonObject { ["type"] = "string", ["description"] = "Local file inside the transfer or captures directory (required for push; optional for pull). Relative paths are placed in the transfer directory. Symlinks are rejected." },
                 ["overwrite"] = new JsonObject { ["type"] = "boolean", ["description"] = "pull: replace local_path if it already exists (default false)." }
-            }, new[] { "action" }, ro: false, idem: false);
+            }, new[] { "action" }, ro: false, destructive: true, idem: false);
 
         Add("pixel_system", "Control Device System Toggles, Brightness, Power & Volume",
             "Control Wi-Fi, Bluetooth, DND, brightness, stay_awake, wake, sleep, and volume streams.",
@@ -1903,7 +1903,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["value"] = new JsonObject { ["type"] = "integer" },
                 ["mode"] = new JsonObject { ["type"] = "string" },
                 ["stream"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("media", "ring", "alarm", "notification") }
-            }, new[] { "action" }, ro: false, idem: true);
+            }, new[] { "action" }, ro: false, destructive: true, idem: true);
 
         Add("pixel_mesh_command", "Inspect & Configure Termux Mesh Hosts and Probe Status",
             "List, set, or remove configured peer mesh endpoints and run non-destructive /v1/status health checks.",
@@ -1912,7 +1912,7 @@ public sealed class PixelAgentServer : IDisposable
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list_hosts", "set_host", "remove_host", "probe_status") },
                 ["alias"] = new JsonObject { ["type"] = "string" },
                 ["url"] = new JsonObject { ["type"] = "string" }
-            }, new[] { "action" }, ro: false, idem: true, openWorld: true);
+            }, new[] { "action" }, ro: false, destructive: true, idem: true, openWorld: true);
 
         Add("pixel_config", "Read ~/.config/pixel/config.json or Update Device Endpoint Settings",
             "Get configuration (tokens redacted) or update device endpoint settings (ports, Termux user, codec, audio device names). Guardrails (agent_*), tokens, unredacted_notifications, transfer_dir and mesh_hosts are user-only and cannot be changed here.",
@@ -1920,7 +1920,7 @@ public sealed class PixelAgentServer : IDisposable
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
                 ["updates"] = new JsonObject { ["type"] = "object" }
-            }, new[] { "action" }, ro: false, idem: true);
+            }, new[] { "action" }, ro: false, destructive: true, idem: true);
 
         return arr;
     }

@@ -1766,6 +1766,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
         idempotent=True,
     ),
     _tool(
@@ -1783,6 +1784,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
+        open_world=True,
         idempotent=False,
     ),
     _tool(
@@ -1795,6 +1798,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
+        open_world=True,
         idempotent=True,
     ),
     _tool(
@@ -1810,6 +1815,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
+        open_world=True,
         idempotent=False,
     ),
     _tool(
@@ -1829,6 +1836,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
+        open_world=True,
         idempotent=False,
     ),
     _tool(
@@ -1842,7 +1851,9 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "overwrite": {"type": "boolean", "description": "Replace output_path if it already exists (default false)."},
         },
         required=["mode"],
-        read_only=True,
+        read_only=False,
+        destructive=True,
+        open_world=True,
         idempotent=True,
     ),
     _tool(
@@ -1857,6 +1868,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
         idempotent=False,
     ),
     _tool(
@@ -1872,6 +1884,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
         idempotent=True,
     ),
     _tool(
@@ -1885,8 +1898,9 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
-        idempotent=True,
+        destructive=True,
         open_world=True,
+        idempotent=True,
     ),
     _tool(
         "pixel_config",
@@ -1898,6 +1912,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
+        destructive=True,
         idempotent=True,
     ),
 ]

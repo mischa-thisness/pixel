@@ -1577,7 +1577,7 @@ final class PixelAgentServer: @unchecked Sendable {
     private static func toolSpec(
         _ name: String, _ title: String, _ desc: String,
         _ props: [String: Any], required: [String] = [],
-        readOnly: Bool = false, idempotent: Bool = true, openWorld: Bool = false
+        readOnly: Bool = false, destructive: Bool = false, idempotent: Bool = true, openWorld: Bool = false
     ) -> [String: Any] {
         var schema: [String: Any] = ["type": "object", "properties": props]
         if !required.isEmpty { schema["required"] = required }
@@ -1589,7 +1589,7 @@ final class PixelAgentServer: @unchecked Sendable {
             "annotations": [
                 "title": title,
                 "readOnlyHint": readOnly,
-                "destructiveHint": false,
+                "destructiveHint": destructive,
                 "idempotentHint": idempotent,
                 "openWorldHint": openWorld
             ]
@@ -1623,7 +1623,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "host": ["type": "string"],
                         "port": ["type": "integer"],
                         "serial": ["type": "string"]
-                     ], required: ["action"]),
+                     ], required: ["action"], destructive: true),
             toolSpec("pixel_notifications", "Read, Post & Dismiss Android Notifications",
                      "List active notifications, post a local notification, or dismiss/snooze by key. Listed text is Android's redacted view unless the user enabled agent_unredacted_notifications, and digit codes are masked unless the user disabled agent_mask_notification_codes.",
                      [
@@ -1634,10 +1634,10 @@ final class PixelAgentServer: @unchecked Sendable {
                         "text": ["type": "string"],
                         "tag": ["type": "string"],
                         "key": ["type": "string"]
-                     ], required: ["action"], idempotent: false),
+                     ], required: ["action"], destructive: true, idempotent: false, openWorld: true),
             toolSpec("pixel_clipboard", "Read or Write Android Clipboard",
                      "Get or set Android clipboard via 3-tier bridge (Tasker -> Termux SSH -> Portal).",
-                     ["action": ["type": "string", "enum": ["get", "set"]], "text": ["type": "string"]], required: ["action"]),
+                     ["action": ["type": "string", "enum": ["get", "set"]], "text": ["type": "string"]], required: ["action"], destructive: true, openWorld: true),
             toolSpec("pixel_apps", "Inspect, Launch, Stop Apps & Open URLs",
                      "List installed packages, check foreground app, launch package, force-stop package, or open http/https URL.",
                      [
@@ -1646,7 +1646,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "url": ["type": "string"],
                         "filter": ["type": "string"],
                         "third_party_only": ["type": "boolean"]
-                     ], required: ["action"], idempotent: false),
+                     ], required: ["action"], destructive: true, idempotent: false, openWorld: true),
             toolSpec("pixel_input", "Inject Touch, Swipe, Text & Keyevent Input",
                      "Inject tap, swipe, text, or keyevent via ADB (gated by agent_allow_input in config).",
                      [
@@ -1657,7 +1657,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "text": ["type": "string"],
                         "keycode": ["type": ["string", "integer"], "description": "Android keycode number (e.g. 3=HOME, 4=BACK) or KEYCODE_* name."],
                         "long_press": ["type": "boolean"]
-                     ], required: ["action"], idempotent: false),
+                     ], required: ["action"], destructive: true, idempotent: false, openWorld: true),
             toolSpec("pixel_capture", "Capture Device Screenshot or UI XML Hierarchy",
                      "Capture PNG screenshot via screencap or dump UI XML tree via uiautomator.",
                      [
@@ -1665,7 +1665,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "output_path": ["type": "string", "description": "Optional local destination file. Must be inside the captures directory or the transfer directory; relative paths are placed in the captures directory."],
                         "include_xml": ["type": "boolean"],
                         "overwrite": ["type": "boolean", "description": "Replace output_path if it already exists (default false)."]
-                     ], required: ["mode"], readOnly: true),
+                     ], required: ["mode"], destructive: true, openWorld: true),
             toolSpec("pixel_files", "List, Push & Pull Files on /sdcard/",
                      "Safely list, push, or pull files strictly under /sdcard/ or /storage/emulated/0/. Local files are confined to the transfer directory (default ~/Pixel/Transfers) and the captures directory.",
                      [
@@ -1673,7 +1673,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         "remote_path": ["type": "string"],
                         "local_path": ["type": "string", "description": "Local file inside the transfer or captures directory (required for push; optional for pull). Relative paths are placed in the transfer directory. Symlinks are rejected."],
                         "overwrite": ["type": "boolean", "description": "pull: replace local_path if it already exists (default false)."]
-                     ], required: ["action"], idempotent: false),
+                     ], required: ["action"], destructive: true, idempotent: false),
             toolSpec("pixel_system", "Control Device System Toggles, Brightness, Power & Volume",
                      "Control Wi-Fi, Bluetooth, DND, brightness, stay_awake, wake, sleep, and volume streams.",
                      [
@@ -1682,20 +1682,20 @@ final class PixelAgentServer: @unchecked Sendable {
                         "value": ["type": "integer"],
                         "mode": ["type": "string"],
                         "stream": ["type": "string", "enum": ["media", "ring", "alarm", "notification"]]
-                     ], required: ["action"]),
+                     ], required: ["action"], destructive: true),
             toolSpec("pixel_mesh_command", "Inspect & Configure Termux Mesh Hosts and Probe Status",
                      "List, set, or remove configured peer mesh endpoints and run non-destructive /v1/status health checks.",
                      [
                         "action": ["type": "string", "enum": ["list_hosts", "set_host", "remove_host", "probe_status"]],
                         "alias": ["type": "string"],
                         "url": ["type": "string"]
-                     ], required: ["action"], openWorld: true),
+                     ], required: ["action"], destructive: true, openWorld: true),
             toolSpec("pixel_config", "Read ~/.config/pixel/config.json or Update Device Endpoint Settings",
                      "Get configuration (tokens redacted) or update device endpoint settings (ports, Termux user, codec, audio device names). Guardrails (agent_*), tokens, unredacted_notifications, transfer_dir and mesh_hosts are user-only and cannot be changed here.",
                      [
                         "action": ["type": "string", "enum": ["get", "set"]],
                         "updates": ["type": "object"]
-                     ], required: ["action"])
+                     ], required: ["action"], destructive: true)
         ]
     }
 
