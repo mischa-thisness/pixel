@@ -222,6 +222,17 @@
         "uri": "pixel://status"
       }
     ],
+    "resources/read pixel://devices": {
+      "devices": "array",
+      "keys": [
+        "devices",
+        "ok",
+        "preferred",
+        "stale_offline"
+      ],
+      "ok": true,
+      "stale_offline": "array"
+    },
     "resources/read pixel://sessions": {
       "active_mirror": null,
       "beam_audio": {

@@ -157,6 +157,17 @@ def p_status_resource(resp: Dict[str, Any]) -> Any:
     }
 
 
+def p_devices_resource(resp: Dict[str, Any]) -> Any:
+    # No phone in CI: the lists are empty and preferred is null or a serial, so only keys and list types count.
+    dv = _resource_json(resp)
+    return {
+        "keys": sorted(dv),
+        "ok": dv.get("ok"),
+        "devices": _type(dv.get("devices")),
+        "stale_offline": _type(dv.get("stale_offline")),
+    }
+
+
 def p_config_set(resp: Dict[str, Any]) -> Any:
     r = _result(resp)
     sc = r.get("structuredContent") or {}
@@ -189,6 +200,7 @@ READ_ONLY_PHASE: List[Step] = [
     ("pixel_sessions status", call(11, "pixel_sessions", {"action": "status"}), p_sessions_tool),
     ("resources/read pixel://sessions", rpc(12, "resources/read", {"uri": "pixel://sessions"}), p_sessions_resource),
     ("resources/read pixel://status", rpc(13, "resources/read", {"uri": "pixel://status"}), p_status_resource),
+    ("resources/read pixel://devices", rpc(14, "resources/read", {"uri": "pixel://devices"}), p_devices_resource),
 ]
 
 FULL_PROFILE_PHASE: List[Step] = [
