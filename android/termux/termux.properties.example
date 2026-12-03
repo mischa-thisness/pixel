@@ -1,1 +1,8 @@
+# Optional, NOT installed automatically. Copy to ~/.termux/termux.properties and run
+# termux-reload-settings only if another app (for example a Tasker "Run Command" action instead of
+# the Termux:Tasker plugin) must start commands in Termux.
+#
+# allow-external-apps=true lets every app that holds the com.termux.permission.RUN_COMMAND
+# permission run arbitrary commands as Termux, including the mesh CLI and its exec-capable token.
+# Termux:Widget shortcuts and Termux:Tasker scripts in ~/.termux/tasker do not need it.
 allow-external-apps=true

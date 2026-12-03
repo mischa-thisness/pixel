@@ -70,6 +70,10 @@ def load_settings() -> dict:
     bookcast_url = get_val("PIXEL_BOOKCAST_URL", "bookcast")
     apollo_url = get_val("PIXEL_APOLLO_URL", "apollo")
     tok_file = Path(get_val("PIXEL_MESH_TOKEN_FILE", default=str(Path.home() / ".config" / "antigravity-mesh" / "token")))
+    # BookCast gets its own token: the mesh token also authorises /v1/exec on the peers.
+    bookcast_tok_file = Path(get_val("PIXEL_BOOKCAST_TOKEN_FILE",
+                                     default=str(Path.home() / ".config" / "pixel-mesh" / "bookcast-token")))
+    allow_http = get_val("PIXEL_MESH_ALLOW_HTTP").lower() in ("1", "true", "yes", "on")
 
     peers = {}
     for k, v in cfg_hosts.items():
@@ -91,6 +95,8 @@ def load_settings() -> dict:
         "bookcast_url": bookcast_url,
         "apollo_url": apollo_url,
         "token_file": tok_file,
+        "bookcast_token_file": bookcast_tok_file,
+        "allow_http": allow_http,
         "peers": peers,
     }
 
@@ -102,15 +108,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Set from PIXEL_MESH_ALLOW_HTTP in main(); plain http:// would send bearer tokens in cleartext.
+ALLOW_HTTP = False
+
+
 def call(url, path, token, payload=None, timeout=30, verify_tls=True):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if data is not None:
         headers["Content-Type"] = "application/json"
     target = url.rstrip("/") + path
     parts = urllib.parse.urlsplit(target)
     if parts.scheme.lower() not in ("http", "https") or not parts.hostname or parts.username or parts.password:
-        raise ValueError("peer URL must be http(s)://host[:port] without credentials")
+        raise ValueError("peer URL must be https://host[:port] without credentials")
+    if parts.scheme.lower() != "https" and not ALLOW_HTTP:
+        raise ValueError(f"refusing plain http:// for {parts.hostname} (use https, or set PIXEL_MESH_ALLOW_HTTP=1)")
     ctx = ssl.create_default_context() if verify_tls else ssl._create_unverified_context()
     req = urllib.request.Request(target, data=data, headers=headers, method="POST" if data is not None else "GET")
     opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
@@ -173,7 +187,7 @@ USAGE = (
     "  mesh ask <primary|secondary|alias> <prompt>     # Run agent prompt on peer host\n"
     "  mesh exec <primary|secondary|alias> <cmd>       # Run shell command on peer host\n"
     "  mesh display <phone|desk|virtual|wake|status>   # Switch primary host display preset or wake\n"
-    "  mesh bookcast                                   # Open BookCast remote desktop PWA in Chrome\n"
+    "  mesh bookcast                                   # Open BookCast remote desktop PWA in Chrome (no token in the URL)\n"
     "  mesh apollo                                     # Open Apollo Web UI in Chrome\n"
     "\nConfigure host URLs in ~/.config/pixel-mesh/config.env (see config/pixel-mesh.env.example).\n"
     "\nThis repository ships only the phone side. status, ask, exec and remote updates talk to a separate\n"
@@ -181,10 +195,12 @@ USAGE = (
     "POST /v1/exec {\"command\"}, POST /v1/agy {\"prompt\"}); display and bookcast need a BookCast\n"
     "server (/api/status, /api/display-preset, /api/wake, /api/virtual-display). Neither is part of\n"
     "Pixel. help, doctor, apollo and 'update phone' work without them and without a token.\n"
+    "BookCast uses its own token (PIXEL_BOOKCAST_TOKEN_FILE, default ~/.config/pixel-mesh/bookcast-token);\n"
+    "peer URLs must be https:// (PIXEL_MESH_ALLOW_HTTP=1 allows http://, which sends tokens in cleartext).\n"
 )
 
-# Commands that send the mesh bearer token to a peer.
-TOKEN_COMMANDS = ("status", "ask", "exec", "display")
+# Commands that send the mesh bearer token to a peer (display uses the separate BookCast token).
+TOKEN_COMMANDS = ("status", "ask", "exec")
 
 
 def usage(error=True):
@@ -195,16 +211,45 @@ def usage(error=True):
     sys.exit(2)
 
 
+def tighten_permissions(path):
+    """Resets a token file readable by group or others to 0600 (own regular files only) and says so."""
+    try:
+        st = os.lstat(path)
+        if (st.st_mode & 0o077) and os.path.isfile(path) and not os.path.islink(path) \
+                and os.name == "posix" and st.st_uid == os.getuid():
+            os.chmod(path, 0o600)
+            print(f"mesh: {path} was readable by other users; reset to 0600", file=sys.stderr)
+    except OSError:
+        pass
+
+
+def read_token_file(path):
+    """Token in path, or "" when it is missing or empty. Checks the file mode first."""
+    if not path.exists():
+        return ""
+    tighten_permissions(path)
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def load_token(cfg):
     """Reads the mesh token only for commands that call peers, so help/doctor/apollo work without one."""
     tok_file = cfg["token_file"]
-    try:
-        tok = tok_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        sys.exit(f"Missing mesh token {tok_file}: create it or set PIXEL_MESH_TOKEN_FILE in {ENV_FILE} "
-                 "(run 'mesh doctor' to see what is configured)")
+    tok = read_token_file(tok_file)
     if not tok:
-        sys.exit(f"Mesh token file {tok_file} is empty")
+        sys.exit(f"Missing or empty mesh token {tok_file}: create it or set PIXEL_MESH_TOKEN_FILE in {ENV_FILE} "
+                 "(run 'mesh doctor' to see what is configured)")
+    return tok
+
+
+def load_bookcast_token(cfg, required=True):
+    """BookCast's own token (PIXEL_BOOKCAST_TOKEN_FILE). Never falls back to the exec-capable mesh token."""
+    tok = read_token_file(cfg["bookcast_token_file"])
+    if not tok and required:
+        sys.exit(f"Missing BookCast token {cfg['bookcast_token_file']}: put a BookCast-only token there or set "
+                 f"PIXEL_BOOKCAST_TOKEN_FILE in {ENV_FILE}. The mesh token is not sent to BookCast.")
     return tok
 
 
@@ -232,7 +277,12 @@ def doctor(cfg):
         except OSError as e:
             line("mesh token", f"{tok_file} (unreadable: {e})")
     else:
-        line("mesh token", f"{tok_file} (missing: needed by status, ask, exec, display and remote updates)")
+        line("mesh token", f"{tok_file} (missing: needed by status, ask, exec and remote updates)")
+    bc_file = cfg["bookcast_token_file"]
+    line("bookcast token", f"{bc_file} ({'present' if bc_file.exists() else 'missing: needed by display'})")
+    for label, url in (("primary", cfg["primary_url"]), ("secondary", cfg["secondary_url"]), ("bookcast", cfg["bookcast_url"])):
+        if url and not url.lower().startswith("https://"):
+            line(f"{label} url", "not https: refused" + (" (allowed by PIXEL_MESH_ALLOW_HTTP)" if cfg["allow_http"] else ""))
     print("Helpers")
     script = Path(os.environ.get("PIXEL_REPO_DIR", str(Path.home() / "pixel"))) / "android" / "termux" / "update.sh"
     line("update.sh", f"{script} ({'found' if script.exists() else 'missing: run install-autoupdate.sh'})")
@@ -245,9 +295,11 @@ def main():
     cmd = args[0] if args else "status"
     if cmd in ("help", "-h", "--help", "usage"):
         usage(error=False)
-    if cmd not in ("doctor", "update", "bookcast", "apollo") + TOKEN_COMMANDS:
+    if cmd not in ("doctor", "update", "display", "bookcast", "apollo") + TOKEN_COMMANDS:
         usage()
     cfg = load_settings()
+    global ALLOW_HTTP
+    ALLOW_HTTP = cfg["allow_http"]
     if cmd == "doctor":
         doctor(cfg)
         return
@@ -270,7 +322,7 @@ def main():
                 print(f"=== {name} === ERROR: {e}")
         if cfg["bookcast_url"]:
             try:
-                bc = call(cfg["bookcast_url"], "/api/status", tok, timeout=6)
+                bc = call(cfg["bookcast_url"], "/api/status", load_bookcast_token(cfg, required=False), timeout=6)
                 print(f"=== BookCast ({cfg['primary_name']}) ===\n" + json.dumps({
                     "ok": bc.get("ok"),
                     "activePreset": bc.get("activePreset"),
@@ -327,6 +379,7 @@ def main():
         if not bookcast_url:
             sys.exit(f"PIXEL_BOOKCAST_URL not configured in {ENV_FILE}")
         sub = (sys.argv[2] if len(sys.argv) > 2 else "status").lower()
+        tok = load_bookcast_token(cfg)
         if sub in ("phone", "desk"):
             res = call(bookcast_url, "/api/display-preset", tok, {"preset": sub}, timeout=10)
             print(json.dumps(res, indent=2))
@@ -350,7 +403,9 @@ def main():
         bookcast_url = cfg["bookcast_url"]
         if not bookcast_url:
             sys.exit(f"PIXEL_BOOKCAST_URL not configured in {ENV_FILE}")
-        url = f"{bookcast_url}/?token={tok}"
+        # Never put a token in the URL: it would end up in browser history, sync and server logs.
+        # Sign in to the BookCast PWA in the browser once instead.
+        url = bookcast_url.rstrip("/") + "/"
         rc = subprocess.run(["termux-open-url", url]).returncode
         if rc != 0:
             print(f"Open in Chrome: {bookcast_url}")

@@ -555,9 +555,15 @@ for old_name in "02 Mac Phone Res" "03 Mac Desk Res" "04 Mac Virtual 20x9" "05 M
   fi
 done
 
-# Seed termux.properties only if absent (never clobber user overrides)
-if [[ ! -f "${HOME}/.termux/termux.properties" && -f "${SRC_BASE}/termux.properties.example" ]]; then
-  cp "${SRC_BASE}/termux.properties.example" "${HOME}/.termux/termux.properties"
+# termux.properties is no longer seeded: allow-external-apps=true lets any app holding the Termux
+# RUN_COMMAND permission run commands (and the mesh CLI) here, so it is a manual opt-in (see
+# termux.properties.example). Earlier versions copied it into place; point that out once.
+EXT_MARKER="${STATE_DIR}/external-apps-notice-shown"
+if [[ ! -f "$EXT_MARKER" ]]; then
+  if grep -qE '^[[:space:]]*allow-external-apps[[:space:]]*=[[:space:]]*true' "${HOME}/.termux/termux.properties" 2>/dev/null; then
+    log "note: ~/.termux/termux.properties has allow-external-apps=true (earlier versions seeded it); remove that line and run termux-reload-settings unless an app needs RUN_COMMAND"
+  fi
+  : > "$EXT_MARKER"
 fi
 
 NOW_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"

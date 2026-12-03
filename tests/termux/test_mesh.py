@@ -113,5 +113,84 @@ class HelpWithoutToken(MeshTestCase):
         self.assertIn("Skipped: no mesh token", out)
 
 
+class TokenHandling(MeshTestCase):
+    def setUp(self):
+        super().setUp()
+        self.token_file.write_text("placeholder-mesh-token\n", encoding="utf-8")
+        self.bookcast_file = self.home / "bookcast-token"
+        self.env["PIXEL_BOOKCAST_TOKEN_FILE"] = str(self.bookcast_file)
+        self.env["PIXEL_BOOKCAST_URL"] = "https://bookcast.example.invalid:8444"
+
+    def test_bookcast_url_carries_no_token(self):
+        self.bookcast_file.write_text("placeholder-bookcast-token\n", encoding="utf-8")
+        with mock.patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            code, _, _ = self.run_mesh("bookcast")
+        self.assertEqual(code, 0)
+        opened = run.call_args[0][0]
+        self.assertEqual(opened, ["termux-open-url", "https://bookcast.example.invalid:8444/"])
+        self.assertNotIn("token", " ".join(opened))
+
+    def test_display_uses_bookcast_token_not_mesh_token(self):
+        self.bookcast_file.write_text("placeholder-bookcast-token\n", encoding="utf-8")
+        mod_calls = []
+
+        def fake_call(url, path, token, payload=None, timeout=30, verify_tls=True):
+            mod_calls.append(token)
+            return {"ok": True}
+
+        env = dict(self.env)
+        mod = load_mesh(env)
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(sys, "argv", ["mesh", "display", "wake"]), \
+                mock.patch.object(mod, "call", fake_call), contextlib.redirect_stdout(io.StringIO()):
+            mod.main()
+        self.assertEqual(mod_calls, ["placeholder-bookcast-token"])
+
+    def test_display_without_bookcast_token_refuses_instead_of_using_mesh_token(self):
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
+            code, _, err = self.run_mesh("display", "wake")
+        self.assertEqual(code, 1)
+        self.assertIn("BookCast token", err)
+        opener.assert_not_called()
+
+    def test_plain_http_peer_is_refused(self):
+        mod = load_mesh(self.env)
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
+            with self.assertRaises(ValueError):
+                mod.call("http://peer.example.invalid:8443", "/v1/status", "placeholder-mesh-token")
+        opener.assert_not_called()
+
+    def test_plain_http_allowed_only_by_opt_in(self):
+        mod = load_mesh(self.env)
+        mod.ALLOW_HTTP = True
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("offline")) as opener:
+            with self.assertRaises(OSError):
+                mod.call("http://peer.example.invalid:8443", "/v1/status", "placeholder-mesh-token")
+        opener.assert_called_once()
+
+    def test_no_authorization_header_without_token(self):
+        mod = load_mesh(self.env)
+        seen = {}
+
+        def fake_open(self_, req, timeout=None):
+            seen.update(req.header_items())
+            raise OSError("offline")
+
+        with mock.patch("urllib.request.OpenerDirector.open", fake_open):
+            with self.assertRaises(OSError):
+                mod.call("https://bookcast.example.invalid", "/api/status", "")
+        self.assertNotIn("Authorization", seen)
+
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX-only")
+    def test_token_file_mode_is_tightened(self):
+        os.chmod(self.token_file, 0o644)
+        mod = load_mesh(self.env)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(mod.read_token_file(self.token_file), "placeholder-mesh-token")
+        self.assertEqual(self.token_file.stat().st_mode & 0o777, 0o600)
+        self.assertIn("reset to 0600", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
