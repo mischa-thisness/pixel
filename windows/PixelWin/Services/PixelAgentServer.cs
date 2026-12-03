@@ -1108,6 +1108,13 @@ public sealed class PixelAgentServer : IDisposable
                 string action = (GetString(args, "action") ?? "status").ToLowerInvariant();
                 string session = (GetString(args, "session") ?? "screen_off_mirror").ToLowerInvariant();
 
+                // Validate both enums up front (same as Python and Swift) so a typo never falls
+                // through to starting a screen-off mirror.
+                if (action is not ("status" or "start" or "stop" or "toggle"))
+                    return (false, new { ok = false, error = $"invalid_action: {action}" });
+                if (session is not ("mirror" or "screen_off_mirror" or "flex_display" or "webcam" or "audio_bridge"))
+                    return (false, new { ok = false, error = $"unsupported_session: {session}" });
+
                 if (action == "status")
                     return (true, await BuildSessionsSnapshotAsync().ConfigureAwait(false));
 
@@ -1128,7 +1135,7 @@ public sealed class PixelAgentServer : IDisposable
                     "mirror" => MirrorMode.ScreenOn,
                     "flex_display" => MirrorMode.FlexDisplay,
                     "webcam" => MirrorMode.Webcam,
-                    _ => MirrorMode.ScreenOff
+                    _ => MirrorMode.ScreenOff // "screen_off_mirror"; other values were rejected above
                 };
 
                 if (action == "toggle" && _engine.ActiveMirrorMode == targetMode)
@@ -1273,7 +1280,8 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     string? text = GetString(args, "text");
                     if (text == null) return (false, new { ok = false, error = "text is required" });
-                    string msg = await _engine.PushClipboardToPixelAsync(text).ConfigureAwait(false);
+                    // An empty string is a valid way to clear the Android clipboard (Python and Swift accept it too).
+                    string msg = await _engine.PushClipboardToPixelAsync(text, allowEmpty: true).ConfigureAwait(false);
                     bool ok = msg.StartsWith("Sent ", StringComparison.OrdinalIgnoreCase);
                     return (ok, new { ok, chars = text.Length, message = msg });
                 }

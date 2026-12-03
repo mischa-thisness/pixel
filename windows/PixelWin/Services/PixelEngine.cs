@@ -2008,9 +2008,11 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         return rc == 0 ? "Toggled Pixel media play/pause" : $"Media toggle failed: {err}";
     }
 
-    public async Task<string> PushClipboardToPixelAsync(string text)
+    public async Task<string> PushClipboardToPixelAsync(string text, bool allowEmpty = false)
     {
-        if (string.IsNullOrEmpty(text))
+        // The tray button refuses to push an empty Windows clipboard; agents may clear the phone's.
+        text ??= "";
+        if (text.Length == 0 && !allowEmpty)
             return "Windows clipboard is empty.";
 
         // Tier 1: Tasker HTTP (:1821)

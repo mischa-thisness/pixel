@@ -55,6 +55,16 @@
       "error": "agent_camera_disabled",
       "isError": true,
       "ok": false
+    },
+    "pixel_sessions unknown action": {
+      "error": "invalid_action",
+      "isError": true,
+      "ok": false
+    },
+    "pixel_sessions unknown session": {
+      "error": "unsupported_session",
+      "isError": true,
+      "ok": false
     }
   },
   "invalid_config_file": {

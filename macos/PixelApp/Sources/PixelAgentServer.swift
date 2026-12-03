@@ -963,6 +963,14 @@ final class PixelAgentServer: @unchecked Sendable {
         case "pixel_sessions":
             let action = ((args["action"] as? String) ?? "status").lowercased()
             let session = ((args["session"] as? String) ?? "screen_off_mirror").lowercased()
+            // Validate both enums up front (same as Python and C#) so a typo never falls
+            // through to starting a screen-off mirror.
+            guard ["status", "start", "stop", "toggle"].contains(action) else {
+                return (false, ["ok": false, "error": "invalid_action: \(action)"])
+            }
+            guard ["mirror", "screen_off_mirror", "flex_display", "webcam", "audio_bridge"].contains(session) else {
+                return (false, ["ok": false, "error": "unsupported_session: \(session)"])
+            }
             if action == "status" {
                 return (true, buildSessionsSnapshot())
             }
@@ -983,7 +991,7 @@ final class PixelAgentServer: @unchecked Sendable {
             case "mirror": mode = .screenOn
             case "flex_display": mode = .flexDisplay
             case "webcam": mode = .webcam
-            default: mode = .screenOff
+            default: mode = .screenOff // "screen_off_mirror"; other values were rejected above
             }
             if action == "toggle" && m.currentMirrorMode() == mode {
                 let (stopped, msg) = m.stopMirrorSync(killExternal: true)

@@ -200,6 +200,8 @@ FULL_PROFILE_PHASE: List[Step] = [
     ("pixel_config set guardrail key", call(6, "pixel_config", {"action": "set", "updates": {"agent_allow_input": True}}), p_config_set),
     ("pixel_config set token and transfer_dir (user-only)",
      call(7, "pixel_config", {"action": "set", "updates": {"agent_remote_token": "x" * 40, "transfer_dir": "/tmp"}}), p_config_set),
+    ("pixel_sessions unknown action", call(8, "pixel_sessions", {"action": "restart"}), p_tool_error),
+    ("pixel_sessions unknown session", call(9, "pixel_sessions", {"action": "start", "session": "mirorr"}), p_tool_error),
 ]
 
 # SECURITY.md "Master Kill Switch": the stdio servers refuse tools and resources when they run standalone.

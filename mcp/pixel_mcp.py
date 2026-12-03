@@ -3041,6 +3041,10 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
     return ok, wrap_untrusted_content(name, payload)
 
 
+SESSION_ACTIONS = ("status", "start", "stop", "toggle")
+SESSION_KINDS = ("mirror", "screen_off_mirror", "flex_display", "webcam", "audio_bridge")
+
+
 def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     if not isinstance(args, dict):
@@ -3060,6 +3064,12 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
     if name == "pixel_sessions":
         action = str(args.get("action") or "status").lower()
         session = str(args.get("session") or "screen_off_mirror").lower()
+        # Validate both enums up front, exactly as the Swift and C# servers do, so a typo can
+        # never fall through to starting a (screen-off) mirror.
+        if action not in SESSION_ACTIONS:
+            return False, {"ok": False, "error": f"invalid_action: {action}"}
+        if session not in SESSION_KINDS:
+            return False, {"ok": False, "error": f"unsupported_session: {session}"}
         if action == "status":
             return True, build_sessions_snapshot()
         if session == "audio_bridge":
@@ -3074,9 +3084,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
                 stopped, msg = _stop_standalone_scrcpy()
                 return True, {"ok": True, "stopped": stopped, "message": msg}
             return _start_standalone_scrcpy(session, args)
-        if action == "start":
-            return _start_standalone_scrcpy(session, args)
-        return False, {"ok": False, "error": f"invalid_action: {action}"}
+        return _start_standalone_scrcpy(session, args)
 
     if name == "pixel_adb_connection":
         action = str(args.get("action") or "list_devices").lower()
@@ -4624,6 +4632,11 @@ def run_self_test() -> int:
             assert call_tool("pixel_sessions", {"action": "status", "session": "webcam"})["ok"] is True
             assert call_tool("pixel_sessions", {"action": "stop", "session": "webcam"})["ok"] is True
             assert call_tool("pixel_sessions", {"action": "start", "session": "flex_display"}).get("error") != "agent_camera_disabled"
+            # Unknown enum values are errors, never a silent screen-off mirror start
+            assert call_tool("pixel_sessions", {"action": "restart"})["error"] == "invalid_action: restart"
+            assert call_tool("pixel_sessions", {"action": "restart", "session": "audio_bridge"})["error"] == "invalid_action: restart"
+            assert call_tool("pixel_sessions", {"action": "start", "session": "mirorr"})["error"] == "unsupported_session: mirorr"
+            assert call_tool("pixel_sessions", {"action": "toggle", "session": "mirorr"})["error"] == "unsupported_session: mirorr"
             edit_cfg(agent_allow_camera=True)
             assert call_tool("pixel_sessions", {"action": "start", "session": "webcam"}).get("error") != "agent_camera_disabled"
             edit_cfg(agent_allow_camera=False)
