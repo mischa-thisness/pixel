@@ -435,6 +435,27 @@ final class PixelModel: ObservableObject {
         return cachedActiveMirrorMode
     }
 
+    private static let tightenLock = NSLock()
+    private static var tightenReported = Set<String>()
+
+    /// Config, secrets and token files hold bearer tokens: make a group/world-readable one owner-only
+    /// (0600). Links and other users' files are left alone. Same rule as tighten_secret_file in
+    /// mcp/pixel_mcp.py.
+    static func tightenSecretFile(_ path: String) {
+        let fm = FileManager.default
+        // attributesOfItem does not follow a final symlink, so a link is seen as a link and skipped.
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+              perms & 0o077 != 0 else { return }
+        guard (try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)) != nil else { return }
+        tightenLock.lock()
+        let first = tightenReported.insert(path).inserted
+        tightenLock.unlock()
+        if first { log("[config] \(path) was readable by other accounts; set it to owner-only (0600)") }
+    }
+
     static func resolvePrimaryConfigPath() -> String {
         if let envOverride = ProcessInfo.processInfo.environment["PIXEL_CONFIG_PATH"],
            !envOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -454,6 +475,7 @@ final class PixelModel: ObservableObject {
         var configError: String? = nil
         var parsedObj: [String: Any]? = nil
         if fm.fileExists(atPath: cfgPath) {
+            Self.tightenSecretFile(cfgPath)
             // A file that exists but is unreadable, not a JSON object, or holds a known key with the
             // wrong JSON type is not trusted at all.
             if let data = fm.contents(atPath: cfgPath),
@@ -554,6 +576,7 @@ final class PixelModel: ObservableObject {
             NSHomeDirectory() + "/.config/pixel/secrets.json",
             NSHomeDirectory() + "/.config/pixel-bridge/secrets.json"
         ] {
+            Self.tightenSecretFile(secPath)
             if let data = FileManager.default.contents(atPath: secPath),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let tok = obj["tasker_token"] as? String, !tok.isEmpty {

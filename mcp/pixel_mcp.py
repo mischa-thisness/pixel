@@ -532,8 +532,30 @@ def _config_value_has_type(value: Any, expected: type) -> bool:
     return isinstance(value, expected)
 
 
+_TIGHTENED_REPORTED: set = set()
+
+
+def tighten_secret_file(path: Path) -> None:
+    """Config, secrets and token files hold bearer tokens: make a group/world-readable one owner-only.
+    POSIX only (on Windows the files inherit the user profile's ACL). Links and other users' files are
+    left alone. Same rule as PixelModel.tightenSecretFile in the Swift app."""
+    if os.name == "nt":
+        return
+    try:
+        st = os.lstat(str(path))
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or not stat.S_IMODE(st.st_mode) & 0o077:
+            return
+        os.chmod(str(path), 0o600)
+    except OSError:
+        return
+    if str(path) not in _TIGHTENED_REPORTED:
+        _TIGHTENED_REPORTED.add(str(path))
+        print(f"[pixel-mcp] {path} was readable by other accounts; set it to owner-only (0600).", file=sys.stderr, flush=True)
+
+
 def read_config_file(path: Path) -> Tuple[Optional[Dict[str, Any]], str]:
     """Parse and type-check one config file. Returns (dict, '') or (None, reason)."""
+    tighten_secret_file(path)
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as e:
@@ -605,7 +627,12 @@ def save_config(cfg: Dict[str, Any]) -> Path:
     path = primary_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Owner-only from the first byte: the file can hold agent_remote_token.
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+    if os.name != "nt":
+        os.chmod(str(tmp), 0o600)
     os.replace(tmp, path)
     return path
 
@@ -852,6 +879,7 @@ def load_tasker_token() -> str:
         Path.home() / ".config" / "pixel-bridge" / "secrets.json",
     ):
         if p.exists():
+            tighten_secret_file(p)
             try:
                 doc = json.loads(p.read_text(encoding="utf-8"))
                 tok = str(doc.get("tasker_token", "")).strip()
@@ -870,8 +898,10 @@ def mesh_token_path() -> Path:
 
 
 def read_mesh_token() -> str:
+    path = mesh_token_path()
+    tighten_secret_file(path)
     try:
-        return mesh_token_path().read_text(encoding="utf-8").strip()
+        return path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
         return ""
 
@@ -4219,6 +4249,25 @@ def run_self_test() -> int:
                 tok_file.write_text("short\n", encoding="utf-8")
                 assert read_agent_token_file() == "" and http_status("/api/v1/status?refresh=false", {"Authorization": "Bearer short"}) == 401
                 assert load_or_create_agent_token() not in ("", "short", gen_tok), "a malformed token file is replaced"
+                # Config and secret files are written and kept owner-only (POSIX)
+                saved_cfg_env = os.environ.get("PIXEL_CONFIG_PATH", "")
+                os.environ["PIXEL_CONFIG_PATH"] = str(Path(td) / "perm-check" / "config.json")
+                try:
+                    written = save_config({"agent_remote_token": "x" * 40})
+                    assert json.loads(written.read_text(encoding="utf-8"))["agent_remote_token"] == "x" * 40
+                    if os.name != "nt":
+                        assert stat.S_IMODE(os.stat(written).st_mode) == 0o600, "save_config must write owner-only"
+                        os.chmod(written, 0o644)
+                        _stderr_perm = sys.stderr
+                        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+                        try:
+                            read_config_file(written)
+                        finally:
+                            sys.stderr.close()
+                            sys.stderr = _stderr_perm
+                        assert stat.S_IMODE(os.stat(written).st_mode) == 0o600, "a group/world-readable config is tightened"
+                finally:
+                    os.environ["PIXEL_CONFIG_PATH"] = saved_cfg_env
                 os.environ["PIXEL_MCP_TOKEN"] = "env-token-for-selftest"
                 assert configured_token() == "env-token-for-selftest"
                 assert http_status("/api/v1/status?refresh=false", {"Authorization": "Bearer env-token-for-selftest"}) == 200

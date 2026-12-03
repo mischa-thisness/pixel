@@ -722,6 +722,7 @@ final class PixelAgentServer: @unchecked Sendable {
     private static func readMeshToken() -> String {
         let override = (ProcessInfo.processInfo.environment["PIXEL_MESH_TOKEN_FILE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let path = override.isEmpty ? NSHomeDirectory() + "/.config/antigravity-mesh/token" : override
+        PixelModel.tightenSecretFile(path)
         return (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
@@ -1576,7 +1577,10 @@ final class PixelAgentServer: @unchecked Sendable {
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            // The file can hold agent_remote_token: keep it owner-only.
+            if (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            }
         }
         model?.loadConfig()
     }
