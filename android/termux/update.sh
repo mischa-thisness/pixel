@@ -546,6 +546,15 @@ for i in "${!MANIFEST_SRC[@]}"; do
   fi
 done
 
+# Widgets renamed from "Mac ..." to "Host ...": drop the old copies an earlier version installed
+# (recognised by their `mesh display` call) so they do not show up twice.
+for old_name in "02 Mac Phone Res" "03 Mac Desk Res" "04 Mac Virtual 20x9" "05 Mac Wake"; do
+  old_path="${HOME}/.shortcuts/tasks/${old_name}"
+  if [[ -f "$old_path" && ! -L "$old_path" ]] && grep -q 'mesh display' "$old_path" 2>/dev/null; then
+    rm -f "$old_path"
+  fi
+done
+
 # Seed termux.properties only if absent (never clobber user overrides)
 if [[ ! -f "${HOME}/.termux/termux.properties" && -f "${SRC_BASE}/termux.properties.example" ]]; then
   cp "${SRC_BASE}/termux.properties.example" "${HOME}/.termux/termux.properties"

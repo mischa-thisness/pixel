@@ -1,4 +1,4 @@
 #!/data/data/com.termux/files/usr/bin/bash
 [ -f "$HOME/.config/pixel-mesh/config.env" ] && . "$HOME/.config/pixel-mesh/config.env"
-HOST_LABEL="${PIXEL_PRIMARY_NAME:-Mac}"
+HOST_LABEL="${PIXEL_PRIMARY_NAME:-Primary Host}"
 mesh display wake >/dev/null 2>&1 && termux-toast -g bottom "${HOST_LABEL} awake!" || termux-toast -g bottom "${HOST_LABEL} wake failed"

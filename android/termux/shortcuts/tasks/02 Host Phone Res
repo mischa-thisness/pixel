@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
 [ -f "$HOME/.config/pixel-mesh/config.env" ] && . "$HOME/.config/pixel-mesh/config.env"
-HOST_LABEL="${PIXEL_PRIMARY_NAME:-Mac}"
+HOST_LABEL="${PIXEL_PRIMARY_NAME:-Primary Host}"
 out=$(mesh display phone 2>&1)
 echo "$out" | grep -q '"ok": true' && termux-toast -g bottom "${HOST_LABEL} -> Phone HiDPI (120Hz)" || termux-toast -g bottom "${HOST_LABEL} Phone Res failed"

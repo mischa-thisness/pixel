@@ -93,6 +93,9 @@ jobs:
       - name: MCP contract test (Python stdio server vs tests/contract/golden.json)
         run: python3 tests/contract/mcp_contract.py -- python3 mcp/pixel_mcp.py
 
+      - name: Termux mesh CLI tests (offline, temporary HOME)
+        run: python3 tests/termux/test_mesh.py
+
       - name: Assert 1:1 macOS <-> Windows CLI & JSON schema parity
         run: |
           python3 - <<'PY'

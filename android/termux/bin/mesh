@@ -7,6 +7,7 @@ Reads peer URLs from ~/.config/pixel-mesh/config.env (or ~/.config/pixel/config.
 import concurrent.futures
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -118,6 +119,8 @@ def call(url, path, token, payload=None, timeout=30, verify_tls=True):
 
 
 def run_update_node(role, cfg, tok, check_only=False):
+    if role in ("primary", "secondary") and not tok:
+        return f"=== {cfg[role + '_name']} ===\nSkipped: no mesh token ({cfg['token_file']})"
     if role == "phone":
         label = cfg["device_name"]
         script = Path(os.environ.get("PIXEL_REPO_DIR", str(Path.home() / "pixel"))) / "android" / "termux" / "update.sh"
@@ -160,28 +163,95 @@ def run_update_node(role, cfg, tok, check_only=False):
     return f"=== {role} ===\nUnknown target"
 
 
-def usage():
-    sys.exit(
-        "Usage:\n"
-        "  mesh status                                     # Peer Mesh + BookCast + Apollo health\n"
-        "  mesh update [all|phone|primary|secondary] [--check]\n"
-        "                                                  # Trigger auto-update across devices in parallel\n"
-        "  mesh ask <primary|secondary|alias> <prompt>     # Run agent prompt on peer host\n"
-        "  mesh exec <primary|secondary|alias> <cmd>       # Run shell command on peer host\n"
-        "  mesh display <phone|desk|virtual|wake|status>   # Switch primary host display preset or wake\n"
-        "  mesh bookcast                                   # Open BookCast remote desktop PWA in Chrome\n"
-        "  mesh apollo                                     # Open Apollo Web UI in Chrome\n"
-        "\nConfigure host URLs in ~/.config/pixel-mesh/config.env (see config/pixel-mesh.env.example).\n"
-    )
+USAGE = (
+    "Usage:\n"
+    "  mesh help                                       # This text (no token needed)\n"
+    "  mesh doctor                                     # Show which hosts, tokens and helpers are set up\n"
+    "  mesh status                                     # Peer Mesh + BookCast + Apollo health (default)\n"
+    "  mesh update [all|phone|primary|secondary] [--check]\n"
+    "                                                  # Trigger auto-update across devices in parallel\n"
+    "  mesh ask <primary|secondary|alias> <prompt>     # Run agent prompt on peer host\n"
+    "  mesh exec <primary|secondary|alias> <cmd>       # Run shell command on peer host\n"
+    "  mesh display <phone|desk|virtual|wake|status>   # Switch primary host display preset or wake\n"
+    "  mesh bookcast                                   # Open BookCast remote desktop PWA in Chrome\n"
+    "  mesh apollo                                     # Open Apollo Web UI in Chrome\n"
+    "\nConfigure host URLs in ~/.config/pixel-mesh/config.env (see config/pixel-mesh.env.example).\n"
+    "\nThis repository ships only the phone side. status, ask, exec and remote updates talk to a separate\n"
+    "peer server on each host (HTTPS, Authorization: Bearer <mesh token>; GET /v1/status,\n"
+    "POST /v1/exec {\"command\"}, POST /v1/agy {\"prompt\"}); display and bookcast need a BookCast\n"
+    "server (/api/status, /api/display-preset, /api/wake, /api/virtual-display). Neither is part of\n"
+    "Pixel. help, doctor, apollo and 'update phone' work without them and without a token.\n"
+)
+
+# Commands that send the mesh bearer token to a peer.
+TOKEN_COMMANDS = ("status", "ask", "exec", "display")
+
+
+def usage(error=True):
+    if not error:
+        sys.stdout.write(USAGE)
+        sys.exit(0)
+    sys.stderr.write(USAGE)
+    sys.exit(2)
+
+
+def load_token(cfg):
+    """Reads the mesh token only for commands that call peers, so help/doctor/apollo work without one."""
+    tok_file = cfg["token_file"]
+    try:
+        tok = tok_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        sys.exit(f"Missing mesh token {tok_file}: create it or set PIXEL_MESH_TOKEN_FILE in {ENV_FILE} "
+                 "(run 'mesh doctor' to see what is configured)")
+    if not tok:
+        sys.exit(f"Mesh token file {tok_file} is empty")
+    return tok
+
+
+def doctor(cfg):
+    """Offline report of the configuration; never prints token values."""
+    def line(label, value):
+        print(f"  {label:<22} {value}")
+
+    print("Configuration")
+    line("config.env", f"{ENV_FILE} ({'found' if ENV_FILE.exists() else 'missing: copy config/pixel-mesh.env.example'})")
+    line("config.json", f"{CFG_FILE} ({'found' if CFG_FILE.exists() else 'not used'})")
+    print("Hosts")
+    line(f"primary ({cfg['primary_name']})", cfg["primary_url"] or "not configured (PIXEL_PRIMARY_URL)")
+    line(f"secondary ({cfg['secondary_name']})", cfg["secondary_url"] or "not configured (PIXEL_SECONDARY_URL)")
+    line("bookcast", cfg["bookcast_url"] or "not configured (PIXEL_BOOKCAST_URL)")
+    line("apollo", cfg["apollo_url"] or "not configured (PIXEL_APOLLO_URL)")
+    extra = sorted(k for k, v in cfg["peers"].items() if v not in (cfg["primary_url"], cfg["secondary_url"]))
+    if extra:
+        line("other peers", ", ".join(extra))
+    print("Tokens")
+    tok_file = cfg["token_file"]
+    if tok_file.exists():
+        try:
+            line("mesh token", f"{tok_file} (present, mode {tok_file.stat().st_mode & 0o777:o})")
+        except OSError as e:
+            line("mesh token", f"{tok_file} (unreadable: {e})")
+    else:
+        line("mesh token", f"{tok_file} (missing: needed by status, ask, exec, display and remote updates)")
+    print("Helpers")
+    script = Path(os.environ.get("PIXEL_REPO_DIR", str(Path.home() / "pixel"))) / "android" / "termux" / "update.sh"
+    line("update.sh", f"{script} ({'found' if script.exists() else 'missing: run install-autoupdate.sh'})")
+    line("termux-open-url", shutil.which("termux-open-url") or "missing (pkg install termux-tools)")
+    print("Peer services (status, ask, exec, display) need the separate peer and BookCast servers; see 'mesh help'.")
 
 
 def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    if cmd in ("help", "-h", "--help", "usage"):
+        usage(error=False)
+    if cmd not in ("doctor", "update", "bookcast", "apollo") + TOKEN_COMMANDS:
+        usage()
     cfg = load_settings()
-    tok_file = cfg["token_file"]
-    if not tok_file.exists():
-        sys.exit(f"Missing {tok_file} (configure PIXEL_MESH_TOKEN_FILE or create your mesh token file)")
-    tok = tok_file.read_text(encoding="utf-8").strip()
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "doctor":
+        doctor(cfg)
+        return
+    tok = load_token(cfg) if cmd in TOKEN_COMMANDS else None
 
     if cmd == "status":
         named_targets = []
@@ -230,6 +300,9 @@ def main():
         roles = target_map.get(target)
         if not roles:
             usage()
+        # Only peer updates need the token; 'update all' still updates the phone without one.
+        if roles != ["phone"] and (cfg["token_file"].exists() or roles != ["phone", "primary", "secondary"]):
+            tok = load_token(cfg)
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(roles)) as pool:
             futs = [pool.submit(run_update_node, r, cfg, tok, check_only) for r in roles]
             for fut in futs:

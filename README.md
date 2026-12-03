@@ -181,7 +181,7 @@ pixel/
 │   └── build.ps1                 # Atomic publish, verification, rollback & tray restart
 ├── android/
 │   ├── termux/
-│   │   ├── bin/mesh              # Config-driven Termux CLI (status, update, ask, exec, display, bookcast, apollo)
+│   │   ├── bin/mesh              # Config-driven Termux CLI (help, doctor, status, update, ask, exec, display, bookcast, apollo)
 │   │   ├── boot/                 # Termux:Boot sshd launcher (PIXEL_SSHD_LISTEN, wake lock opt-in)
 │   │   ├── shortcuts/            # Termux:Widget home-screen actions
 │   │   ├── tasker/               # Termux:Tasker automation entrypoints
@@ -296,6 +296,8 @@ The phone side is built to let Android deep-sleep:
 - **Updates are on demand** (`mesh update`, the *10 Update All Devices* widget, or Termux:Tasker `update-mesh.sh`). For a background check, run `install-autoupdate.sh --periodic` (every 6 h, or `--periodic=HOURS`): it uses `termux-job-scheduler` (Termux:API app required) and only runs on an unmetered network while charging.
 - **The Termux wake lock is opt-in.** Without it sshd may not answer while the phone dozes (this affects the Termux SSH clipboard tier). Set `PIXEL_WAKE_LOCK=1` in `~/.config/pixel-mesh/config.env` to hold it from boot, or hold it only while charging with a Tasker *Power: Any* profile that runs `~/.termux/tasker/wake-lock.sh` (exit task `wake-unlock.sh`).
 - **`android/setup/finish_pixel_install.sh` exempts only Termux, Tasker and Tailscale from Doze.** List more apps with `PIXEL_DOZE_EXEMPT_PACKAGES="pkg1 pkg2"`.
+- **Check the setup with `mesh doctor`** (hosts, token file, helpers; offline, never prints the token) and `mesh help`. Neither needs the mesh token, nor do `mesh apollo` and `mesh update phone`. `status`, `ask`, `exec` and remote updates talk to a separate peer server on each host (`GET /v1/status`, `POST /v1/exec`, `POST /v1/agy` over HTTPS with `Authorization: Bearer <mesh token>`), and `display` / `bookcast` to a BookCast server; neither server is part of this repository.
+- **Widgets:** `shortcuts/` holds 07-10 and `shortcuts/tasks/` 01-06, numbered as one list across both folders. The display widgets are now named *02 Host Phone Res*, *03 Host Desk Res*, *04 Host Virtual 20x9* and *05 Host Wake* (formerly *Mac ...*); the next update removes the old copies.
 - **Limit sshd.** The Termux:Boot script starts `sshd` on port 8022 on every interface. Set `PIXEL_SSHD_LISTEN=<phone's Tailscale IP>` (comma-separated for several) in `config.env` to listen only there (retried for about five minutes at boot while Tailscale comes up), and `PIXEL_SSHD_PASSWORD_AUTH=no` for key-only logins once your public key is in `~/.ssh/authorized_keys`.
 - **No GitHub key is needed.** The repository is public, so the installer clones it and the updater fetches it over HTTPS. For a fork set `PIXEL_REPO_SLUG=owner/repo` (environment or `config.env`). Only for a private fork set `PIXEL_REPO_SSH=1`: the installer then creates a read-only deploy key for you to add to that repository, and SSH checks GitHub's host key strictly against [`android/termux/github_known_hosts`](android/termux/github_known_hosts) instead of trusting whatever answers the first connection.
 

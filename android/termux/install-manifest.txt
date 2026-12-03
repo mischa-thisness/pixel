@@ -9,10 +9,10 @@ shortcuts/08 Ask Primary Host (AGY)
 shortcuts/09 Ask Secondary Host (AGY)
 shortcuts/10 Update All Devices
 shortcuts/tasks/01 BookCast (Primary)
-shortcuts/tasks/02 Mac Phone Res
-shortcuts/tasks/03 Mac Desk Res
-shortcuts/tasks/04 Mac Virtual 20x9
-shortcuts/tasks/05 Mac Wake
+shortcuts/tasks/02 Host Phone Res
+shortcuts/tasks/03 Host Desk Res
+shortcuts/tasks/04 Host Virtual 20x9
+shortcuts/tasks/05 Host Wake
 shortcuts/tasks/06 Apollo Web (Secondary)
 tasker/ask-primary.sh
 tasker/ask-secondary.sh
