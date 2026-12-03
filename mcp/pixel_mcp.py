@@ -4185,7 +4185,21 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     return 200, json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": message}})
 
 
+def use_utf8_stdio() -> None:
+    """MCP stdio is UTF-8. Without UTF-8 mode Python decodes a Windows pipe with the ANSI code page (cp1252),
+    which garbles non-ASCII text and raises on bytes such as 0x81; force UTF-8 both ways."""
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue  # replaced by a StringIO (self-test) or a non-text stream
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def serve_stdio() -> int:
+    use_utf8_stdio()
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -5461,6 +5475,16 @@ def run_self_test() -> int:
                 else:
                     os.environ["PIXEL_NO_PROXY"] = no_proxy_before
 
+            # 8. Stdio is UTF-8 even where the locale is not (Windows pipes default to cp1252, where 0x81 is undefined)
+            utf8_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+            utf8_env.update({"PYTHONUTF8": "0", "PIXEL_NO_PROXY": "1", "PIXEL_SELFTEST_OFFLINE": "1"})
+            utf8_id = "Áé中\U0001f600"
+            utf8_proc = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve())], env=utf8_env, timeout=60,
+                                       input=(json.dumps({"jsonrpc": "2.0", "id": utf8_id, "method": "ping"}, ensure_ascii=False) + "\n").encode("utf-8"),
+                                       capture_output=True)
+            utf8_out = [json.loads(x) for x in utf8_proc.stdout.decode("utf-8").splitlines() if x.strip()]
+            assert utf8_proc.returncode == 0 and len(utf8_out) == 1 and utf8_out[0]["id"] == utf8_id, (utf8_proc.returncode, utf8_out, utf8_proc.stderr[-500:])
+
             print("[PASS] initialize (2026-01-26), notifications/initialized, ping")
             print("[PASS] tools/list (12 tools with annotations & inputSchemas)")
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
@@ -5475,6 +5499,7 @@ def run_self_test() -> int:
             print("[PASS] untrusted content: notification/clipboard/UI XML/command/mesh text returned in a labelled envelope")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
             print("[PASS] tool arguments: wrong types and ranges are invalid_arguments tool errors; a failing request never ends the stdio loop")
+            print("[PASS] stdio: UTF-8 in and out regardless of the locale code page")
             print("[PASS] Tasker bridge: tailnet IP only by default, LAN opt-in with hmac, signed requests never carry the token")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
