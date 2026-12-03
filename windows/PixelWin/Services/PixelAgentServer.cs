@@ -1229,12 +1229,15 @@ public sealed class PixelAgentServer : IDisposable
                 {
                     int limit = Math.Clamp(GetInt(args, "limit") ?? 25, 1, 100);
                     string pkgFilter = (GetString(args, "package") ?? "").Trim().ToLowerInvariant();
-                    var (listOk, items, listErr) = await ListAgentNotificationsAsync(serial, cfg, limit).ConfigureAwait(false);
+                    // Parse up to the 100-item cap, filter by package, then apply the limit, so the
+                    // limit never hides matching notifications that come later in the list.
+                    var (listOk, items, listErr) = await ListAgentNotificationsAsync(serial, cfg, 100).ConfigureAwait(false);
                     if (!listOk)
                         return (false, new { ok = false, error = $"dumpsys_failed: {listErr}" });
                     if (!string.IsNullOrEmpty(pkgFilter))
                         items = items.Where(n => n.Package.Contains(pkgFilter, StringComparison.OrdinalIgnoreCase)
                                               || n.App.Contains(pkgFilter, StringComparison.OrdinalIgnoreCase)).ToList();
+                    items = items.Take(limit).ToList();
                     return (true, new
                     {
                         ok = true,

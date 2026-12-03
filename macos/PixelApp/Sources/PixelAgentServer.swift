@@ -1081,7 +1081,9 @@ final class PixelAgentServer: @unchecked Sendable {
             case "list":
                 let limit = max(1, min(100, (args["limit"] as? Int) ?? 25))
                 let pkgFilter = ((args["package"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let listed = listAgentNotifications(serial: serial, cfg: cfg, limit: limit)
+                // Parse up to the 100-item cap, filter by package, then apply the limit, so the
+                // limit never hides matching notifications that come later in the list.
+                let listed = listAgentNotifications(serial: serial, cfg: cfg, limit: 100)
                 if !listed.ok {
                     return (false, ["ok": false, "error": "dumpsys_failed: \(listed.error)"])
                 }
@@ -1091,6 +1093,7 @@ final class PixelAgentServer: @unchecked Sendable {
                         $0.package.lowercased().contains(pkgFilter) || $0.app.lowercased().contains(pkgFilter)
                     }
                 }
+                items = Array(items.prefix(limit))
                 let arr = items.map { ["id": $0.id, "key": $0.key, "package": $0.package, "app": $0.app, "title": $0.title, "text": $0.text] }
                 return (true, ["ok": true, "count": arr.count, "unredacted": cfg.agentUnredactedNotifications,
                                "codes_masked": cfg.agentMaskNotificationCodes, "notifications": arr])

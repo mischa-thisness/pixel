@@ -2063,6 +2063,17 @@ def mask_notification_codes(text: str) -> str:
     return NOTIFICATION_CODE_RE.sub(NOTIFICATION_CODE_MASK, text or "")
 
 
+NOTIFICATION_LIST_CAP = 100  # pixel_notifications list: parse up to this many, filter, then apply `limit`
+
+
+def filter_notifications(items: List[Dict[str, str]], pkg_filter: str, limit: int) -> List[Dict[str, str]]:
+    """Package/app substring filter first, then the caller's limit (so the limit never hides matches)."""
+    pkg = (pkg_filter or "").strip().lower()
+    if pkg:
+        items = [it for it in items if pkg in it["package"].lower() or pkg in it["app"].lower()]
+    return items[:max(0, limit)]
+
+
 def agent_notification_items(items: List[Dict[str, str]], cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     """Notification items as agents see them: digit codes masked unless the user turned that off."""
     if not bool(cfg.get("agent_mask_notification_codes", True)):
@@ -3146,9 +3157,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             rc, out, err = run_adb(["-s", serial, "shell", f"dumpsys notification{flag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"], timeout=7.0)
             if rc != 0 and not out:
                 return False, {"ok": False, "error": f"dumpsys_failed: {err}"}
-            items = parse_notifications(out.splitlines(), max_items=limit)
-            if pkg_filter:
-                items = [it for it in items if pkg_filter in it["package"].lower() or pkg_filter in it["app"].lower()]
+            items = filter_notifications(parse_notifications(out.splitlines(), max_items=NOTIFICATION_LIST_CAP), pkg_filter, limit)
             items = agent_notification_items(items, cfg)
             return True, {
                 "ok": True,
@@ -4732,6 +4741,12 @@ def run_self_test() -> int:
             edit_cfg(agent_mask_notification_codes=False)
             assert agent_notification_items(sample_items, load_config())[0]["text"] == "Your login code is 908172"
             edit_cfg(agent_mask_notification_codes=True)
+            # The package filter runs before the limit: matches past the first `limit` items are still found
+            many = [{"id": str(i), "key": str(i), "package": "com.example.chat", "app": "Chat", "title": f"t{i}", "text": "x"} for i in range(6)]
+            many += [{"id": "m1", "key": "m1", "package": "com.example.mail", "app": "Mail", "title": "Inbox", "text": "y"}]
+            assert [it["id"] for it in filter_notifications(many, "mail", 5)] == ["m1"]
+            assert [it["id"] for it in filter_notifications(many, " MAIL ", 5)] == ["m1"]
+            assert len(filter_notifications(many, "", 5)) == 5 and filter_notifications(many, "chat", 2)[-1]["id"] == "1"
 
             # 2a-v. Default tool profile is read_only: reads work, anything that acts is refused before it runs
             assert DEFAULT_CONFIG["agent_tool_profile"] == "read_only" and FAIL_CLOSED_CONFIG["agent_tool_profile"] == "read_only"
