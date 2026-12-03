@@ -33,7 +33,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import signal
 import socket
 import socketserver
@@ -1323,9 +1322,32 @@ def binary_override_problem(name: str, cfg: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def resolve_binary(name: str) -> str:
-    """find_binary(), or the bare name when nothing is installed (the launch then fails cleanly)."""
-    return find_binary(name) or _exe_name(name)
+def binary_missing_error(name: str) -> str:
+    """Error returned instead of launching adb / scrcpy by bare name (which would search the current directory)."""
+    return f"{name} not found. {install_hint(name)}"
+
+
+def find_on_absolute_path(name: str) -> Optional[str]:
+    """
+    Absolute path of a helper program (ssh) found on the absolute PATH entries only. Unlike shutil.which,
+    this never consults the current directory (Windows) or relative PATH entries, which may be writable
+    by someone else when an MCP client starts the server inside a cloned repository.
+    """
+    exe = name + ".exe" if os.name == "nt" and not name.lower().endswith(".exe") else name
+    dirs: List[str] = []
+    if os.name == "nt":
+        dirs.append(os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "OpenSSH"))
+    dirs.extend(d.strip().strip('"') for d in os.environ.get("PATH", "").split(os.pathsep))
+    for d in dirs:
+        if not d or not os.path.isabs(d):
+            continue
+        cand = os.path.join(d, exe)
+        try:
+            if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return os.path.abspath(cand)
+        except OSError:
+            continue
+    return None
 
 
 def redact_home(path: str) -> str:
@@ -1602,8 +1624,8 @@ def format_doctor_text(report: Dict[str, Any]) -> str:
 
 def _child_env() -> Dict[str, str]:
     env = os.environ.copy()
-    adb_bin = resolve_binary("adb")
-    if Path(adb_bin).exists():
+    adb_bin = find_binary("adb")
+    if adb_bin:
         env["ADB"] = adb_bin
     return env
 
@@ -1633,15 +1655,21 @@ def run_cmd(args: List[str], timeout: float = 8.0, stdin_text: Optional[str] = N
 def run_adb(args: List[str], timeout: float = 7.0) -> Tuple[int, str, str]:
     if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
         return -1, "", "offline self-test mode"
-    return run_cmd([resolve_binary("adb"), *args], timeout=timeout)
+    adb_bin = find_binary("adb")
+    if not adb_bin:
+        return -1, "", binary_missing_error("adb")
+    return run_cmd([adb_bin, *args], timeout=timeout)
 
 
 def run_adb_to_file(args: List[str], out: Any, timeout: float = 10.0) -> Tuple[int, str]:
     """Run adb with its binary stdout streamed into an open file. Returns (exit code, stderr)."""
     if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
         return -1, "offline self-test mode"
+    adb_bin = find_binary("adb")
+    if not adb_bin:
+        return -1, binary_missing_error("adb")
     try:
-        res = subprocess.run([resolve_binary("adb"), *args], stdin=subprocess.DEVNULL, stdout=out,
+        res = subprocess.run([adb_bin, *args], stdin=subprocess.DEVNULL, stdout=out,
                              stderr=subprocess.PIPE, timeout=timeout, env=_child_env())
         return res.returncode, res.stderr.decode("utf-8", errors="replace").strip()
     except subprocess.TimeoutExpired:
@@ -2586,7 +2614,10 @@ def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, 
     beam = probe_beam_audio()
     include_audio = bool(args.get("include_audio", False)) and not beam.get("streaming")
 
-    cmd = [resolve_binary("scrcpy"), "-s", serial]
+    scrcpy_bin = find_binary("scrcpy")
+    if not scrcpy_bin:
+        return False, {"ok": False, "error": "scrcpy_not_found", "message": binary_missing_error("scrcpy")}
+    cmd = [scrcpy_bin, "-s", serial]
     if os.name == "nt":
         cmd.append("--hwdec=auto")
     elif sys.platform == "darwin":
@@ -2625,10 +2656,7 @@ def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, 
     if not include_audio:
         cmd.append("--no-audio")
 
-    env = os.environ.copy()
-    adb_bin = resolve_binary("adb")
-    if Path(adb_bin).exists():
-        env["ADB"] = adb_bin
+    env = _child_env()
 
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env)
@@ -2679,7 +2707,7 @@ def _termux_ssh(remote_cmd: str, stdin_text: Optional[str] = None, timeout: floa
     """Clipboard tier 2 (Termux sshd :8022), tried on lan_ip then tailscale_ip. Text goes over stdin."""
     if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
         return False, ""
-    ssh_bin = shutil.which("ssh")
+    ssh_bin = find_on_absolute_path("ssh")
     if not ssh_bin:
         return False, ""
     cfg = load_config()
@@ -4312,6 +4340,24 @@ def run_self_test() -> int:
                 os.environ.pop("ADB", None)
                 assert binary_override_problem("adb", {"adb_path": str(fake_adb) + ".cmd"})
                 assert binary_override_problem("adb", {"adb_path": str(fake_adb)}) is None
+                # The current directory and relative PATH entries are never searched: a same-named
+                # adb / ssh planted in the working directory (a cloned repository) must not be found.
+                prev_path, prev_cwd = os.environ.get("PATH", ""), os.getcwd()
+                fake_ssh = fake_bin_dir / _exe_name("ssh")
+                fake_ssh.write_text("", encoding="utf-8")
+                fake_ssh.chmod(0o755)
+                try:
+                    os.chdir(str(fake_bin_dir))
+                    os.environ["PATH"] = "." + os.pathsep + "fake-bin"
+                    _BINARY_CACHE.clear()
+                    assert find_binary("adb", {}) != os.path.abspath(str(fake_adb))
+                    assert find_on_absolute_path("ssh") != os.path.abspath(str(fake_ssh))
+                    os.environ["PATH"] = str(fake_bin_dir)
+                    assert find_on_absolute_path("ssh") is not None
+                finally:
+                    os.environ["PATH"] = prev_path
+                    os.chdir(prev_cwd)
+                    _BINARY_CACHE.clear()
             finally:
                 if prev_adb_env is None:
                     os.environ.pop("ADB", None)
@@ -5341,7 +5387,13 @@ def main() -> None:
         sys.exit(0 if report["ok"] else 1)
     if args.self_test:
         sys.exit(run_self_test())
-    # Long-running modes: a terminated server still stops the scrcpy window it started (atexit hook).
+    # Long-running modes: leave the client's working directory (often a cloned repository) so that
+    # nothing started later can be resolved against it. Every path the server uses is absolute.
+    try:
+        os.chdir(str(Path.home()))
+    except OSError:
+        pass
+    # A terminated server still stops the scrcpy window it started (atexit hook).
     install_termination_handlers()
     if args.http:
         sys.exit(serve_http(args.host, args.port))

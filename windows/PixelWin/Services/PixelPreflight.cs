@@ -147,6 +147,43 @@ public static class PixelPreflight
         }
     }
 
+    /// <summary>
+    /// Absolute path of a helper program (ssh.exe, wt.exe) from the given fixed directories, then the
+    /// absolute PATH entries, or null. Never a bare name: with UseShellExecute=false, CreateProcess
+    /// would search the application directory and the current directory before System32.
+    /// </summary>
+    public static string? FindOnAbsolutePath(string exe, params string[] preferredDirs)
+    {
+        var dirs = new List<string>(preferredDirs);
+        dirs.AddRange((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+        foreach (string dir in dirs)
+        {
+            string d = (dir ?? "").Trim().Trim('"');
+            if (d.Length == 0) continue;
+            try
+            {
+                if (!Path.IsPathFullyQualified(d)) continue;
+                string candidate = Path.Combine(d, exe);
+                if (File.Exists(candidate)) return Path.GetFullPath(candidate);
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    /// <summary>True for a fully qualified path to an existing .exe (the only thing PixelWin starts directly).</summary>
+    public static bool IsLaunchableExe(string path)
+    {
+        try
+        {
+            return !string.IsNullOrWhiteSpace(path)
+                && Path.IsPathFullyQualified(path)
+                && path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(path);
+        }
+        catch { return false; }
+    }
+
     /// <summary>Expands %VARS% and a leading ~ so config values like "~/platform-tools/adb.exe" work.</summary>
     public static string ExpandUserPath(string value)
     {

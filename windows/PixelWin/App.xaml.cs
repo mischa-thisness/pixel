@@ -42,6 +42,11 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // Every mode (CLI, --mcp stdio, tray) leaves the caller's working directory, often a cloned
+        // repository opened in an editor, so nothing can ever be resolved against it. All paths the
+        // app uses are absolute; relative capture paths resolve against the captures root.
+        try { Environment.CurrentDirectory = Environment.SystemDirectory; } catch { }
+
         bool startHidden = e.Args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase)
                                         || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase)
                                         || a.Equals("--background", StringComparison.OrdinalIgnoreCase));

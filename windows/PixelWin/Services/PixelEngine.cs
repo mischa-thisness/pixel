@@ -35,6 +35,10 @@ public sealed class PixelEngine : IDisposable
     private static readonly string MeshSshKeyPath = Path.Combine(UserHome, ".ssh", "id_ed25519_mesh");
     private static readonly string SshExePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
 
+    /// <summary>The inbox OpenSSH client, else ssh.exe from an absolute PATH entry; never a bare name.</summary>
+    private static string? ResolveSshExe() =>
+        File.Exists(SshExePath) ? SshExePath : PixelPreflight.FindOnAbsolutePath("ssh.exe");
+
     /// <summary>
     /// Per-user state lives in %LOCALAPPDATA%\PixelWin (prefs, status) and %LOCALAPPDATA%\PixelWin\Logs,
     /// never next to the executable: the exe usually sits inside the git checkout (publish\), where
@@ -419,10 +423,15 @@ public sealed class PixelEngine : IDisposable
     // Process & ADB Execution (Single Pinned ADB Binary)
     // -------------------------------------------------------------------------
 
-    private ProcessStartInfo CreatePinnedStartInfo(string exeOrCmd, IEnumerable<string> args)
+    /// <summary>
+    /// Start info for a fully qualified .exe. Batch shims (.cmd / .bat) are never run: cmd.exe does
+    /// not honour the C-runtime argument quoting, so notification or clipboard text could become
+    /// shell syntax. Bare names are refused too, since CreateProcess would search the current directory.
+    /// </summary>
+    private ProcessStartInfo CreatePinnedStartInfo(string exe, IEnumerable<string> args)
     {
-        bool isCmd = exeOrCmd.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
-                  || exeOrCmd.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
+        if (!PixelPreflight.IsLaunchableExe(exe))
+            throw new InvalidOperationException($"refusing to start '{Path.GetFileName(exe)}': not an absolute path to an existing .exe");
 
         var psi = new ProcessStartInfo
         {
@@ -435,18 +444,8 @@ public sealed class PixelEngine : IDisposable
             StandardErrorEncoding = Encoding.UTF8
         };
 
-        if (isCmd)
-        {
-            psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
-            psi.ArgumentList.Add("/c");
-            psi.ArgumentList.Add(exeOrCmd);
-            foreach (string a in args) psi.ArgumentList.Add(a);
-        }
-        else
-        {
-            psi.FileName = exeOrCmd;
-            foreach (string a in args) psi.ArgumentList.Add(a);
-        }
+        psi.FileName = exe;
+        foreach (string a in args) psi.ArgumentList.Add(a);
 
         // Pin ADB env var so scrcpy/sub-tools NEVER spawn a conflicting adb daemon
         string adbPath = AdbExecutablePath;
@@ -463,10 +462,10 @@ public sealed class PixelEngine : IDisposable
         string? stdinText = null,
         CancellationToken ct = default)
     {
-        var psi = CreatePinnedStartInfo(exeOrCmd, args);
-        using var proc = new Process { StartInfo = psi };
+        using var proc = new Process();
         try
         {
+            proc.StartInfo = CreatePinnedStartInfo(exeOrCmd, args);
             proc.Start();
         }
         catch (Exception ex)
@@ -529,10 +528,10 @@ public sealed class PixelEngine : IDisposable
         string adb = AdbExecutablePath;
         if (adb.Length == 0)
             return (-1, "adb not found");
-        var psi = CreatePinnedStartInfo(adb, args);
-        using var proc = new Process { StartInfo = psi };
+        using var proc = new Process();
         try
         {
+            proc.StartInfo = CreatePinnedStartInfo(adb, args);
             proc.Start();
         }
         catch (Exception ex)
@@ -1110,7 +1109,18 @@ public sealed class PixelEngine : IDisposable
                 break;
         }
 
-        var psi = CreatePinnedStartInfo(ScrcpyExecutablePath, args);
+        ProcessStartInfo psi;
+        try
+        {
+            psi = CreatePinnedStartInfo(ScrcpyExecutablePath, args);
+        }
+        catch (Exception ex)
+        {
+            string msg = $"scrcpy launch failed: {ex.Message}. {PixelPreflight.ScrcpyInstallHint}";
+            Log($"[scrcpy] {msg}");
+            BannerMessage?.Invoke(msg);
+            return (false, msg);
+        }
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var stderrLock = new object();
         var stderrBuf = new StringBuilder();
@@ -1277,7 +1287,7 @@ public sealed class PixelEngine : IDisposable
         if (st == null)
         {
             // Try starting BeamWin tray silently via its Scheduled Task if not running
-            _ = await RunProcessAsync("schtasks.exe", new[] { "/Run", "/TN", "BeamWin-Tray" }, timeoutMs: 3000, ct: ct).ConfigureAwait(false);
+            _ = await RunProcessAsync(SchtasksExePath, new[] { "/Run", "/TN", "BeamWin-Tray" }, timeoutMs: 3000, ct: ct).ConfigureAwait(false);
             for (int i = 0; i < 12; i++)
             {
                 await Task.Delay(200, ct).ConfigureAwait(false);
@@ -1631,8 +1641,9 @@ Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger 
                 // running them elevated would hand admin rights to anything that can edit them.
                 const string runLevel = "Limited";
                 string escaped = script.Replace("'", "''");
+                string psExe = PowerShellExePath.Replace("'", "''");
                 string ps = $@"
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{escaped}""'
+$action = New-ScheduledTaskAction -Execute '{psExe}' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{escaped}""'
 $t1 = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
 $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
 $principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel {runLevel}
@@ -1987,14 +1998,20 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         if (sshArgs == null)
             return "Termux SSH not opened: tailscale_ip/lan_ip or termux_user in the config is not a valid host or login name.";
 
-        string sshBin = File.Exists(SshExePath) ? SshExePath : "ssh.exe";
+        string? sshBin = ResolveSshExe();
+        if (sshBin == null)
+            return "Termux SSH not opened: ssh.exe was not found. Install the Windows OpenSSH client (Settings > Optional features).";
         string user = (Config.TermuxUser ?? "").Trim();
         string target = user.Length == 0 ? host : $"{user}@{host}";
 
         try
         {
+            // wt.exe is an app execution alias under %LOCALAPPDATA%\Microsoft\WindowsApps; never start it by bare name.
+            string? wtExe = PixelPreflight.FindOnAbsolutePath("wt.exe",
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps"));
+            if (wtExe == null) throw new FileNotFoundException("wt.exe not found");
             // `--` prevents Windows Terminal from interpreting `-p <port>` as `wt new-tab --profile`
-            var wt = new ProcessStartInfo { FileName = "wt.exe", UseShellExecute = false };
+            var wt = new ProcessStartInfo { FileName = wtExe, UseShellExecute = false };
             foreach (string a in new[] { "new-tab", "--title", "Pixel Termux", "--", sshBin }) wt.ArgumentList.Add(a);
             foreach (string a in sshArgs) wt.ArgumentList.Add(a);
             using var wtProc = Process.Start(wt);
@@ -2152,7 +2169,9 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
 
     private async Task<(bool Ok, string Output)> TryTermuxSshAsync(string remoteCmd, string? stdinText, int timeoutMs)
     {
-        string sshBin = File.Exists(SshExePath) ? SshExePath : "ssh.exe";
+        string? sshBin = ResolveSshExe();
+        if (sshBin == null)
+            return (false, "ssh.exe not found");
         var hosts = new List<string>();
         AddUnique(hosts, Config.LanIp);
         AddUnique(hosts, Config.TailscaleIp);
