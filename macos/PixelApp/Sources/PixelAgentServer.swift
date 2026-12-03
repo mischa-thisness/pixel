@@ -1054,7 +1054,7 @@ final class PixelAgentServer: @unchecked Sendable {
                 if !serial.isEmpty, serial.hasPrefix("-") || serial.range(of: #"^[a-zA-Z0-9._:-]{1,253}\z"#, options: .regularExpression) == nil {
                     return (false, ["ok": false, "error": "invalid_serial"])
                 }
-                if serial.contains(":") && !cfg.agentAllowDeviceConfig && !Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(serial), cfg) {
+                if PixelValidation.isNetworkSerial(serial) && !cfg.agentAllowDeviceConfig && !Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(serial), cfg) {
                     return (false, ["ok": false, "error": "serial_host_not_configured", "hint": "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.deviceConfigHint])
                 }
                 _ = updateConfigOnDisk(["device_serial": serial, "usb_serial": serial], allowDeviceKeys: true)

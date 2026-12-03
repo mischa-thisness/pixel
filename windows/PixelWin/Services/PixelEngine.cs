@@ -600,24 +600,23 @@ public sealed class PixelEngine : IDisposable
             string serviceName = parts[0];
             string endpoint = parts[^1];
             string pinnedSerial = Config.EffectiveSerial;
-            bool matchesPixel = !string.IsNullOrWhiteSpace(pinnedSerial)
-                             && serviceName.Contains(pinnedSerial, StringComparison.OrdinalIgnoreCase);
+            bool matchesPixel = PixelValidation.MdnsInstanceMatchesPinned(serviceName, pinnedSerial);
 
             int colon = endpoint.LastIndexOf(':');
             if (colon > 0 && int.TryParse(endpoint[(colon + 1)..], out int port))
             {
+                // Only connect to an advertised endpoint that is the pinned phone or a configured
+                // device host; other services just lend their port to those hosts.
                 if (matchesPixel)
                 {
-                    targets.Insert(0, endpoint);
-                    if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{port}");
-                    if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{port}");
+                    if (!targets.Contains(endpoint, StringComparer.OrdinalIgnoreCase)) targets.Insert(0, endpoint);
                 }
-                else
+                else if (IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(endpoint)))
                 {
                     AddUnique(targets, endpoint);
-                    if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{port}");
-                    if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{port}");
                 }
+                if (!string.IsNullOrWhiteSpace(Config.LanIp)) AddUnique(targets, $"{Config.LanIp}:{port}");
+                if (!string.IsNullOrWhiteSpace(Config.TailscaleIp)) AddUnique(targets, $"{Config.TailscaleIp}:{port}");
             }
         }
 
@@ -658,7 +657,7 @@ public sealed class PixelEngine : IDisposable
             if (PixelPreflight.ParseDeviceLine(rawLine) is not { } entry) continue;
             if (entry.State == "device")
                 online.Add(entry.Serial);
-            else if (entry.State == "offline" && entry.Serial.Contains(':'))
+            else if (entry.State == "offline" && PixelValidation.IsNetworkSerial(entry.Serial))
                 staleOfflineTcp.Add(entry.Serial);
         }
         return (online, staleOfflineTcp);
@@ -670,7 +669,7 @@ public sealed class PixelEngine : IDisposable
         string pinned = Config.EffectiveSerial;
         if (!string.IsNullOrWhiteSpace(pinned) && online.Contains(pinned, StringComparer.OrdinalIgnoreCase))
             return online.First(s => s.Equals(pinned, StringComparison.OrdinalIgnoreCase));
-        string? firstUsb = online.FirstOrDefault(s => !s.Contains(':'));
+        string? firstUsb = online.FirstOrDefault(s => !PixelValidation.IsNetworkSerial(s));
         if (firstUsb != null) return firstUsb;
         if (!string.IsNullOrWhiteSpace(Config.LanIp))
         {
@@ -682,7 +681,24 @@ public sealed class PixelEngine : IDisposable
             string? ts = online.FirstOrDefault(s => s.StartsWith(Config.TailscaleIp + ":", StringComparison.OrdinalIgnoreCase));
             if (ts != null) return ts;
         }
+        if (!string.IsNullOrWhiteSpace(pinned))
+        {
+            // A pinned phone is never swapped for some other network device.
+            return online.FirstOrDefault(s => PixelValidation.MdnsInstanceMatchesPinned(s, pinned));
+        }
         return online[0];
+    }
+
+    private bool IsConfiguredDeviceHost(string host)
+    {
+        string wanted = host.Trim();
+        if (wanted.Length == 0) return false;
+        foreach (string? configured in new[] { Config.LanIp, Config.TailscaleIp, Config.TailscaleDns })
+        {
+            if (!string.IsNullOrWhiteSpace(configured) && string.Equals(wanted, configured.Trim(), StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static void AddUnique(List<string> list, string val)
@@ -694,9 +710,7 @@ public sealed class PixelEngine : IDisposable
     public string ClassifyTransport(string serial)
     {
         if (string.IsNullOrWhiteSpace(serial)) return "Offline";
-        string pinned = Config.EffectiveSerial;
-        if ((!string.IsNullOrWhiteSpace(pinned) && serial.Equals(pinned, StringComparison.OrdinalIgnoreCase) && !serial.Contains(':'))
-            || !serial.Contains(':'))
+        if (!PixelValidation.IsNetworkSerial(serial))
             return "USB";
         if ((!string.IsNullOrWhiteSpace(Config.TailscaleIp) && serial.StartsWith(Config.TailscaleIp + ":", StringComparison.OrdinalIgnoreCase))
             || serial.StartsWith("100.", StringComparison.Ordinal))
@@ -724,7 +738,7 @@ public sealed class PixelEngine : IDisposable
                 if (idx > 0) meta[parts[i][..idx]] = parts[i][(idx + 1)..];
             }
             if (state == "device") online.Add(serial);
-            else if (state == "offline" && serial.Contains(':')) stale.Add(serial);
+            else if (state == "offline" && PixelValidation.IsNetworkSerial(serial)) stale.Add(serial);
             devices.Add(new Dictionary<string, string>
             {
                 ["serial"] = serial,

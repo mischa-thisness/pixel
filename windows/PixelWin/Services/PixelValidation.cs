@@ -340,6 +340,27 @@ internal static class PixelValidation
         return first >= 0 && first == endpoint.LastIndexOf(':') ? endpoint[..first] : endpoint;
     }
 
+    /// <summary>True for adb TCP transports: 'host:port' and mDNS auto-connect serials such as
+    /// 'adb-&lt;serial&gt;-&lt;id&gt;._adb-tls-connect._tcp' (which contain no colon).</summary>
+    public static bool IsNetworkSerial(string serial)
+    {
+        string s = serial.Trim().TrimEnd('.');
+        return s.Contains(':') || s.EndsWith("._tcp", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>An mDNS service instance (or mDNS serial) belongs to the pinned phone when it is
+    /// 'adb-&lt;pinned serial&gt;-&lt;id&gt;' (Android's Wireless debugging naming).</summary>
+    public static bool MdnsInstanceMatchesPinned(string instance, string pinned)
+    {
+        string p = pinned.Trim();
+        if (p.Length == 0 || IsNetworkSerial(p)) return false;
+        string inst = instance.Trim();
+        int dot = inst.IndexOf("._", StringComparison.Ordinal);
+        if (dot >= 0) inst = inst[..dot];
+        return inst.Equals(p, StringComparison.OrdinalIgnoreCase)
+            || inst.StartsWith("adb-" + p + "-", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Config keys that decide which device the tools talk to (user-only unless opted in).</summary>
     public static bool IsDeviceTargetConfigKey(string key) =>
         key is "device_serial" or "usb_serial" or "lan_ip" or "tailscale_ip" or "tailscale_dns";

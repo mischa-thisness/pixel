@@ -1200,7 +1200,7 @@ public sealed class PixelAgentServer : IDisposable
                     string serial = (GetString(args, "serial") ?? "").Trim();
                     if (!string.IsNullOrEmpty(serial) && (!SafeHostRegex.IsMatch(serial) || serial.StartsWith('-')))
                         return (false, new { ok = false, error = "invalid_serial" });
-                    if (serial.Contains(':') && !cfg.AgentAllowDeviceConfig && !IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(serial), cfg))
+                    if (PixelValidation.IsNetworkSerial(serial) && !cfg.AgentAllowDeviceConfig && !IsConfiguredDeviceHost(PixelValidation.HostOfEndpoint(serial), cfg))
                         return (false, new { ok = false, error = "serial_host_not_configured", hint = "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + PixelValidation.DeviceConfigHint });
                     UpdateConfigOnDisk(new JsonObject { ["device_serial"] = serial, ["usb_serial"] = serial }, allowDeviceKeys: true);
                     return (true, new { ok = true, device_serial = serial });

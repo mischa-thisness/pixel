@@ -1668,7 +1668,7 @@ def list_adb_devices_detailed() -> Tuple[List[Dict[str, str]], List[str]]:
             if ":" in token:
                 k, v = token.split(":", 1)
                 meta[k] = v
-        if state == "offline" and ":" in serial:
+        if state == "offline" and is_network_serial(serial):
             stale_offline.append(serial)
         devices.append({
             "serial": serial,
@@ -1681,13 +1681,29 @@ def list_adb_devices_detailed() -> Tuple[List[Dict[str, str]], List[str]]:
     return devices, stale_offline
 
 
+def is_network_serial(serial: str) -> bool:
+    """True for adb TCP transports: 'host:port' and mDNS auto-connect serials such as
+    'adb-<serial>-<id>._adb-tls-connect._tcp' (which contain no colon)."""
+    s = serial.strip().lower().rstrip(".")
+    return ":" in s or s.endswith("._tcp")
+
+
+def mdns_instance_matches_pinned(instance: str, pinned: str) -> bool:
+    """An mDNS service instance (or mDNS serial) belongs to the pinned phone when it is
+    'adb-<pinned serial>-<id>' (Android's Wireless debugging naming)."""
+    p = pinned.strip().lower()
+    if not p or is_network_serial(p):
+        return False
+    inst = instance.strip().lower().split("._", 1)[0]
+    return inst == p or inst.startswith(f"adb-{p}-")
+
+
 def classify_transport(serial: str, cfg: Optional[Dict[str, Any]] = None) -> str:
     if not serial:
         return "Offline"
     c = cfg if cfg is not None else load_config()
-    pinned = str(c.get("device_serial") or c.get("usb_serial") or "").strip()
     ts_ip = str(c.get("tailscale_ip") or "").strip()
-    if (pinned and serial.lower() == pinned.lower() and ":" not in serial) or ":" not in serial:
+    if not is_network_serial(serial):
         return "USB"
     if (ts_ip and serial.startswith(ts_ip + ":")) or serial.startswith("100."):
         return "Tailscale"
@@ -1707,7 +1723,7 @@ def pick_preferred_serial(devices: List[Dict[str, str]], cfg: Optional[Dict[str,
             if s.lower() == pinned.lower():
                 return s
     for s in online:
-        if ":" not in s:
+        if not is_network_serial(s):
             return s
     if lan_ip:
         for s in online:
@@ -1717,6 +1733,12 @@ def pick_preferred_serial(devices: List[Dict[str, str]], cfg: Optional[Dict[str,
         for s in online:
             if s.startswith(ts_ip + ":"):
                 return s
+    if pinned:
+        for s in online:
+            if mdns_instance_matches_pinned(s, pinned):
+                return s
+        # A pinned phone is never swapped for some other network device.
+        return None
     return online[0]
 
 
@@ -1751,10 +1773,12 @@ def resolve_or_reconnect_adb(allow_discovery: bool = False) -> Optional[str]:
         if ":" in endpoint:
             port_s = endpoint.rsplit(":", 1)[1]
             if port_s.isdigit():
-                if pinned and pinned.lower() in svc.lower():
+                # Only connect to an advertised endpoint that is the pinned phone or a
+                # configured device host; other services just lend their port to those hosts.
+                if pinned and mdns_instance_matches_pinned(svc, pinned):
                     if endpoint not in targets:
                         targets.insert(0, endpoint)
-                else:
+                elif is_configured_device_host(host_of_endpoint(endpoint), cfg):
                     add_unique(endpoint)
                 if lan_ip:
                     add_unique(f"{lan_ip}:{port_s}")
@@ -2975,7 +2999,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             serial = str(args.get("serial") or "").strip()
             if serial and (not SAFE_HOST_RE.fullmatch(serial) or serial.startswith("-")):
                 return False, {"ok": False, "error": "invalid_serial"}
-            if ":" in serial and not bool(cfg.get("agent_allow_device_config", False)) and not is_configured_device_host(host_of_endpoint(serial), cfg):
+            if is_network_serial(serial) and not bool(cfg.get("agent_allow_device_config", False)) and not is_configured_device_host(host_of_endpoint(serial), cfg):
                 return False, {"ok": False, "error": "serial_host_not_configured", "hint": "A network serial can only be pinned when its host is the lan_ip, tailscale_ip or tailscale_dns set in the config file. " + DEVICE_CONFIG_HINT}
             cfg["device_serial"] = serial
             cfg["usb_serial"] = serial
@@ -4250,6 +4274,21 @@ def run_self_test() -> int:
             assert diagnose_adb_devices(True, 0, hdr + "SERIAL0001\tunauthorized\nSERIAL0002\tdevice product:x model:Pixel\n", "") is None
             assert diagnose_adb_devices(False, -1, "", "")["code"] == "adb_not_found"
             assert diagnose_adb_devices(True, -2, "", "")["code"] == "adb_failed"
+            # Device selection: mDNS serials are network transports and a pinned phone is never swapped
+            mdns_pin = "adb-PINNED01-a1b2c3._adb-tls-connect._tcp"
+            mdns_other = "adb-OTHER01-d4e5f6._adb-tls-connect._tcp"
+            sel_cfg = {"device_serial": "PINNED01", "lan_ip": "192.168.1.20", "tailscale_ip": "100.64.0.20"}
+            assert is_network_serial(mdns_pin) and is_network_serial("adb-X-1._adb._tcp.") and is_network_serial("192.168.1.20:5555")
+            assert not is_network_serial("PINNED01")
+            assert classify_transport(mdns_pin, sel_cfg) == "Wi-Fi LAN" and classify_transport("PINNED01", sel_cfg) == "USB"
+            assert classify_transport("100.64.0.20:5555", sel_cfg) == "Tailscale"
+            assert mdns_instance_matches_pinned("adb-PINNED01-a1b2c3", "pinned01") and not mdns_instance_matches_pinned("adb-PINNED012-x", "PINNED01")
+            dev = lambda *ss: [{"serial": s, "state": "device"} for s in ss]
+            assert pick_preferred_serial(dev(mdns_other, mdns_pin), sel_cfg) == mdns_pin
+            assert pick_preferred_serial(dev(mdns_pin, "USBOTHER02"), sel_cfg) == "USBOTHER02"
+            assert pick_preferred_serial(dev(mdns_other, "203.0.113.5:5555"), sel_cfg) is None
+            assert pick_preferred_serial(dev(mdns_other, "192.168.1.20:41234"), sel_cfg) == "192.168.1.20:41234"
+            assert pick_preferred_serial(dev(mdns_other), {}) == mdns_other
             assert "cannot connect" in diagnose_adb_devices(True, 1, "", "error: cannot connect to daemon\n")["message"]
             assert parse_adb_device_line("SERIAL0001\tno permissions (udev); see [x]") == ("SERIAL0001", "no permissions")
             assert parse_adb_device_line("* daemon started successfully") is None
@@ -4559,6 +4598,7 @@ def run_self_test() -> int:
             assert "error" not in call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "192.168.1.20:5555"}) or \
                 call_tool("pixel_adb_connection", {"action": "connect_wireless", "host": "192.168.1.20:5555"}).get("error") != "host_not_configured"
             assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "203.0.113.5:5555"})["error"] == "serial_host_not_configured"
+            assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "adb-OTHER01-a1b2c3._adb-tls-connect._tcp"})["error"] == "serial_host_not_configured"
             assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "USBSERIAL01"})["ok"] is True
             assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": "100.64.0.20:5555"})["ok"] is True
             assert call_tool("pixel_adb_connection", {"action": "pin_serial", "serial": ""})["ok"] is True

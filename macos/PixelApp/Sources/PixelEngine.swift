@@ -916,7 +916,7 @@ final class PixelModel: ObservableObject {
             guard let entry = PixelPreflight.parseDeviceLine(String(line)) else { continue }
             if entry.state == "device" {
                 online.append(entry.serial)
-            } else if entry.state == "offline" && entry.serial.contains(":") {
+            } else if entry.state == "offline" && PixelValidation.isNetworkSerial(entry.serial) {
                 staleOfflineTcp.append(entry.serial)
             }
         }
@@ -942,7 +942,7 @@ final class PixelModel: ObservableObject {
                 }
             }
             if state == "device" { online.append(serial) }
-            else if state == "offline" && serial.contains(":") { stale.append(serial) }
+            else if state == "offline" && PixelValidation.isNetworkSerial(serial) { stale.append(serial) }
             devices.append([
                 "serial": serial,
                 "state": state,
@@ -961,7 +961,7 @@ final class PixelModel: ObservableObject {
         if !pinned.isEmpty, let usb = online.first(where: { $0.caseInsensitiveCompare(pinned) == .orderedSame }) {
             return usb
         }
-        if let firstUsb = online.first(where: { !$0.contains(":") }) {
+        if let firstUsb = online.first(where: { !PixelValidation.isNetworkSerial($0) }) {
             return firstUsb
         }
         if !cfg.lanIP.isEmpty, let lan = online.first(where: { $0.hasPrefix("\(cfg.lanIP):") }) {
@@ -970,7 +970,20 @@ final class PixelModel: ObservableObject {
         if !cfg.tailscaleIP.isEmpty, let ts = online.first(where: { $0.hasPrefix("\(cfg.tailscaleIP):") }) {
             return ts
         }
+        if !pinned.isEmpty {
+            // A pinned phone is never swapped for some other network device.
+            return online.first(where: { PixelValidation.mdnsInstanceMatchesPinned($0, pinned) })
+        }
         return online.first
+    }
+
+    private static func isConfiguredDeviceHost(_ host: String, _ cfg: PixelBridgeConfig) -> Bool {
+        let wanted = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if wanted.isEmpty { return false }
+        return [cfg.lanIP, cfg.tailscaleIP, cfg.tailscaleDNS].contains { configured in
+            let c = configured.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !c.isEmpty && c == wanted
+        }
     }
 
     private static func addUnique(_ list: inout [String], _ val: String) {
@@ -984,8 +997,7 @@ final class PixelModel: ObservableObject {
     func classifyTransport(_ serial: String) -> String {
         let cfg = currentConfig()
         if serial.isEmpty { return "Offline" }
-        let pinned = cfg.effectiveSerial
-        if (!pinned.isEmpty && serial.caseInsensitiveCompare(pinned) == .orderedSame && !serial.contains(":")) || !serial.contains(":") {
+        if !PixelValidation.isNetworkSerial(serial) {
             return "USB"
         }
         if (!cfg.tailscaleIP.isEmpty && serial.hasPrefix("\(cfg.tailscaleIP):")) || serial.hasPrefix("100.") {
@@ -1025,21 +1037,21 @@ final class PixelModel: ObservableObject {
             let serviceName = parts[0]
             let endpoint = parts[parts.count - 1]
             let pinned = cfg.effectiveSerial
-            let matchesPixel = !pinned.isEmpty && serviceName.localizedCaseInsensitiveContains(pinned)
+            let matchesPixel = PixelValidation.mdnsInstanceMatchesPinned(serviceName, pinned)
 
             if let colon = endpoint.lastIndex(of: ":"),
                let port = Int(endpoint[endpoint.index(after: colon)...]) {
+                // Only connect to an advertised endpoint that is the pinned phone or a configured
+                // device host; other services just lend their port to those hosts.
                 if matchesPixel {
                     if !targets.contains(where: { $0.caseInsensitiveCompare(endpoint) == .orderedSame }) {
                         targets.insert(endpoint, at: 0)
                     }
-                    if !cfg.lanIP.isEmpty { Self.addUnique(&targets, "\(cfg.lanIP):\(port)") }
-                    if !cfg.tailscaleIP.isEmpty { Self.addUnique(&targets, "\(cfg.tailscaleIP):\(port)") }
-                } else {
+                } else if Self.isConfiguredDeviceHost(PixelValidation.hostOfEndpoint(endpoint), cfg) {
                     Self.addUnique(&targets, endpoint)
-                    if !cfg.lanIP.isEmpty { Self.addUnique(&targets, "\(cfg.lanIP):\(port)") }
-                    if !cfg.tailscaleIP.isEmpty { Self.addUnique(&targets, "\(cfg.tailscaleIP):\(port)") }
                 }
+                if !cfg.lanIP.isEmpty { Self.addUnique(&targets, "\(cfg.lanIP):\(port)") }
+                if !cfg.tailscaleIP.isEmpty { Self.addUnique(&targets, "\(cfg.tailscaleIP):\(port)") }
             }
         }
 

@@ -316,6 +316,24 @@ enum PixelValidation {
         return parts.count == 2 ? parts[0] : endpoint
     }
 
+    /// True for adb TCP transports: 'host:port' and mDNS auto-connect serials such as
+    /// 'adb-<serial>-<id>._adb-tls-connect._tcp' (which contain no colon).
+    static func isNetworkSerial(_ serial: String) -> Bool {
+        var s = serial.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.hasSuffix(".") { s.removeLast() }
+        return s.contains(":") || s.hasSuffix("._tcp")
+    }
+
+    /// An mDNS service instance (or mDNS serial) belongs to the pinned phone when it is
+    /// 'adb-<pinned serial>-<id>' (Android's Wireless debugging naming).
+    static func mdnsInstanceMatchesPinned(_ instance: String, _ pinned: String) -> Bool {
+        let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p.isEmpty || isNetworkSerial(p) { return false }
+        var inst = instance.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let r = inst.range(of: "._") { inst = String(inst[..<r.lowerBound]) }
+        return inst == p || inst.hasPrefix("adb-\(p)-")
+    }
+
     /// Config keys that decide which device the tools talk to (user-only unless opted in).
     static func isDeviceTargetConfigKey(_ key: String) -> Bool {
         key == "device_serial" || key == "usb_serial" || key == "lan_ip" || key == "tailscale_ip" || key == "tailscale_dns"
