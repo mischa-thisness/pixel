@@ -3207,7 +3207,11 @@ def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if method == "tools/call":
         tname = str(params.get("name") or "")
         targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        ok, payload = execute_tool(tname, targs)
+        try:
+            ok, payload = execute_tool(tname, targs)
+        except Exception as e:
+            # Arguments of the wrong type must not take down the stdio loop or an HTTP worker (as in the C# server).
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"[:300]}}
         return {
             "jsonrpc": "2.0",
             "id": rid,
@@ -3239,17 +3243,55 @@ REST_POST_MAP = {
 }
 
 
+# Connection limits, the same as MaxConnections / MaxSseStreams / RequestReadTimeoutMs in the C# and Swift servers.
+MAX_HTTP_CONNECTIONS = 32
+MAX_SSE_STREAMS = 4
+REQUEST_READ_TIMEOUT_S = 10.0    # whole request (request line, headers, body), and idle keep-alive time
+RESPONSE_WRITE_TIMEOUT_S = 15.0  # each socket send, so a reader that stops reading is dropped
+MAX_BODY_BYTES = 2_097_152
+
+
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     # On Windows SO_REUSEADDR lets a second process bind a port that is already being served, so
     # the bind is made exclusive there. A taken port must fail the start, never be shared.
     allow_reuse_address = os.name != "nt"
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # One thread per connection, but never more than MAX_HTTP_CONNECTIONS at a time.
+        self.connection_slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+        self.sse_slots = threading.BoundedSemaphore(MAX_SSE_STREAMS)
+        super().__init__(*args, **kwargs)
+
     def server_bind(self) -> None:
         exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if os.name == "nt" and exclusive is not None:
             self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
         super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.connection_slots.acquire(blocking=False):
+            body = b'{"ok":false,"error":"too_many_connections"}'
+            try:
+                request.settimeout(1.0)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
+                                b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\nRetry-After: 1\r\n"
+                                b"Cache-Control: no-store\r\nConnection: close\r\n\r\n" + body)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
 
 
 UNAUTHORIZED_HINT = (
@@ -3265,9 +3307,55 @@ JSON_CONTENT_TYPE_HINT = "POST bodies must be sent with 'Content-Type: applicati
 
 class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Per socket operation (StreamRequestHandler applies it); the whole-request deadline is the timer below.
+    timeout = RESPONSE_WRITE_TIMEOUT_S
 
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
+
+    def handle_one_request(self) -> None:
+        # Waiting for the next request on a keep-alive connection and reading that request share one deadline,
+        # so a client that trickles bytes or idles cannot hold a connection slot.
+        self._read_aborted = False
+        self._read_timer: Optional[threading.Timer] = threading.Timer(REQUEST_READ_TIMEOUT_S, self._abort_slow_request)
+        self._read_timer.daemon = True
+        self._read_timer.start()
+        try:
+            super().handle_one_request()
+        except OSError:
+            # The deadline shut the socket down mid-read (Windows raises instead of returning EOF), or the
+            # client vanished: either way this connection is finished.
+            self.close_connection = True
+            if not getattr(self, "_read_aborted", False):
+                raise
+        finally:
+            self._request_read_done()
+
+    def _abort_slow_request(self) -> None:
+        self._read_aborted = True
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _request_read_done(self) -> bool:
+        """Stop the read deadline once the request is in (a tool may then run for longer). False when it fired."""
+        timer = getattr(self, "_read_timer", None)
+        if timer is not None:
+            timer.cancel()
+            self._read_timer = None
+        return not getattr(self, "_read_aborted", False)
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if getattr(self, "_read_aborted", False):
+            return False
+        # POST bodies are read by do_POST, which ends the read deadline itself.
+        if self.command != "POST":
+            return self._request_read_done()
+        return True
 
     def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -3277,6 +3365,8 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if code == 401:
             self.send_header("WWW-Authenticate", 'Bearer realm="pixel"')
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -3387,12 +3477,25 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "path": str(primary_config_path()), "config": redact_secrets(load_config())})
             return
         if path == "/api/v1/events":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
+            # The stream has no length and ends by closing the connection.
+            self.close_connection = True
+            if self.command == "HEAD":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            sse_slots = getattr(self.server, "sse_slots", None)
+            if sse_slots is not None and not sse_slots.acquire(blocking=False):
+                self._send_json(503, {"ok": False, "error": "too_many_event_streams", "max_streams": MAX_SSE_STREAMS}, {"Retry-After": "5"})
+                return
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
                 snap = json.dumps(build_status_snapshot(refresh=False), separators=(",", ":"))
                 self.wfile.write(f"event: status\ndata: {snap}\n\n".encode("utf-8"))
                 self.wfile.flush()
@@ -3403,6 +3506,9 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
             except Exception:
                 pass
+            finally:
+                if sse_slots is not None:
+                    sse_slots.release()
             return
         self._send_json(404, {"ok": False, "error": "not_found", "path": path})
 
@@ -3410,14 +3516,28 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         denied = self._check_security(path)
         if denied:
+            self.close_connection = True  # the body was not read, so the connection cannot carry another request
             self._send_json(*denied)
             return
 
-        length = int(self.headers.get("Content-Length") or "0")
-        if length < 0 or length > 2_097_152:
-            self._send_json(413, {"ok": False, "error": "payload_too_large"})
+        cl_hdr = (self.headers.get("Content-Length") or "0").strip()
+        if not cl_hdr.isdigit() or not cl_hdr.isascii():
+            self.close_connection = True
+            self._send_json(400, {"ok": False, "error": "bad_request", "detail": "invalid Content-Length"})
             return
-        raw_body = self.rfile.read(length) if length > 0 else b""
+        length = int(cl_hdr)
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(413, {"ok": False, "error": "payload_too_large", "max_bytes": MAX_BODY_BYTES})
+            return
+        try:
+            raw_body = self.rfile.read(length) if length > 0 else b""
+        except OSError:
+            self.close_connection = True
+            return
+        if not self._request_read_done() or len(raw_body) != length:
+            self.close_connection = True  # deadline hit or the client went away mid-body: never run a partial request
+            return
         if raw_body and not is_json_content_type(self.headers.get("Content-Type")):
             self._send_json(415, {"ok": False, "error": "unsupported_media_type", "hint": JSON_CONTENT_TYPE_HINT})
             return
@@ -3454,7 +3574,15 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(400, {"ok": False, "error": "invalid_json", "detail": str(e)})
                 return
-            ok, payload = execute_tool(tool_name, args)
+            try:
+                ok, payload = execute_tool(tool_name, args)
+            except (TypeError, ValueError, KeyError, AttributeError) as e:
+                # Arguments of the wrong JSON type (for example a string where a number is expected).
+                self._send_json(400, {"ok": False, "error": "invalid_arguments", "detail": f"{type(e).__name__}: {e}"[:300]})
+                return
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": "internal_error", "detail": type(e).__name__})
+                return
             self._send_json(200 if ok else 400, payload)
             return
 
@@ -4365,6 +4493,100 @@ def run_self_test() -> int:
                 assert http_status("/mcp", {**auth, "Content-Type": "application/json; charset=utf-8"}, mcp_body) == 200
                 assert is_json_content_type("application/vnd.api+json") and not is_json_content_type("text/json")
 
+                # Connection limits and deadlines (SEC-27): raw sockets, so malformed requests can be sent
+                def raw_http(payload: bytes, wait_s: float = 3.0) -> bytes:
+                    with socket.create_connection(("127.0.0.1", port), timeout=wait_s) as s:
+                        s.sendall(payload)
+                        got = b""
+                        try:
+                            while True:
+                                chunk = s.recv(65536)
+                                if not chunk:
+                                    break
+                                got += chunk
+                        except (socket.timeout, OSError):
+                            pass
+                        return got
+
+                tok_hdr = b"Authorization: Bearer super-secret-test-token\r\nHost: 127.0.0.1\r\n"
+                head_ev = raw_http(b"HEAD /api/v1/events HTTP/1.1\r\n" + tok_hdr + b"\r\n")
+                assert head_ev.startswith(b"HTTP/1.1 200") and b"text/event-stream" in head_ev and head_ev.endswith(b"\r\n\r\n"), \
+                    "HEAD on the event stream returns headers only and closes"
+                bad_len = raw_http(b"POST /mcp HTTP/1.1\r\n" + tok_hdr + b"Content-Type: application/json\r\nContent-Length: 12x\r\n\r\n{}")
+                assert bad_len.startswith(b"HTTP/1.1 400") and b"invalid Content-Length" in bad_len, bad_len[:200]
+                big_len = raw_http(b"POST /mcp HTTP/1.1\r\n" + tok_hdr + b"Content-Type: application/json\r\nContent-Length: 99999999\r\n\r\n")
+                assert big_len.startswith(b"HTTP/1.1 413") and b"payload_too_large" in big_len, big_len[:200]
+                saved_read_timeout = REQUEST_READ_TIMEOUT_S
+                globals()["REQUEST_READ_TIMEOUT_S"] = 0.5
+                try:
+                    t_slow = time.monotonic()
+                    slow_got = raw_http(b"GET /api/v1/status?refresh=false HTTP/1.1\r\nHost: 127.0.0.1\r\n", wait_s=5.0)
+                    assert slow_got == b"" and time.monotonic() - t_slow < 3.0, "a client that never finishes its headers is dropped"
+                    t_slow = time.monotonic()
+                    part_body = raw_http(b"POST /api/v1/tool/pixel_status HTTP/1.1\r\n" + tok_hdr +
+                                         b"Content-Type: application/json\r\nContent-Length: 50\r\n\r\n{", wait_s=5.0)
+                    assert part_body == b"" and time.monotonic() - t_slow < 3.0, "a body that never arrives is dropped, not run"
+                finally:
+                    globals()["REQUEST_READ_TIMEOUT_S"] = saved_read_timeout
+                # Wrong argument types answer 400 (REST) or a JSON-RPC error instead of killing the worker
+                real_exec = _execute_tool
+
+                def _raising_exec(name: str, a: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+                    raise TypeError("int() argument must be a string or a number")
+
+                globals()["_execute_tool"] = _raising_exec
+                try:
+                    assert http_status("/api/v1/tool/pixel_status", {**auth, "Content-Type": "application/json"}, b'{"refresh":[]}') == 400
+                    rpc_err = handle_jsonrpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "pixel_status", "arguments": {}}})
+                    assert rpc_err["error"]["code"] == -32603 and "TypeError" in rpc_err["error"]["message"], rpc_err
+                finally:
+                    globals()["_execute_tool"] = real_exec
+                # Connection cap: idle sockets fill the slots, the next client gets an immediate 503
+                held = 0  # take every slot (waiting for earlier connections to finish), then free exactly two
+                while held < MAX_HTTP_CONNECTIONS and httpd.connection_slots.acquire(timeout=5.0):
+                    held += 1
+                assert held == MAX_HTTP_CONNECTIONS, "earlier connections must have released their slots"
+                for _ in range(2):
+                    httpd.connection_slots.release()
+                    held -= 1
+                idle_socks = [socket.create_connection(("127.0.0.1", port), timeout=3) for _ in range(2)]
+                try:
+                    time.sleep(0.3)
+                    over = raw_http(b"GET /api/v1/status?refresh=false HTTP/1.1\r\n" + tok_hdr + b"\r\n")
+                    assert over.startswith(b"HTTP/1.1 503") and b"too_many_connections" in over, over[:200]
+                finally:
+                    for s_idle in idle_socks:
+                        s_idle.close()
+                    for _ in range(held):
+                        httpd.connection_slots.release()
+                deadline_slots = time.monotonic() + 5.0
+                while time.monotonic() < deadline_slots and http_status("/api/v1/status?refresh=false", auth) != 200:
+                    time.sleep(0.1)
+                assert http_status("/api/v1/status?refresh=false", auth) == 200, "slots are released when clients leave"
+                # Event-stream cap: the second concurrent stream is refused with 503
+                sse_held = 0
+                while sse_held < MAX_SSE_STREAMS and httpd.sse_slots.acquire(timeout=5.0):
+                    sse_held += 1
+                assert sse_held == MAX_SSE_STREAMS
+                httpd.sse_slots.release()
+                sse_held -= 1
+                sse_sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+                try:
+                    sse_sock.sendall(b"GET /api/v1/events HTTP/1.1\r\n" + tok_hdr + b"\r\n")
+                    first = b""
+                    while b"event: status" not in first:
+                        chunk = sse_sock.recv(65536)
+                        if not chunk:
+                            break
+                        first += chunk
+                    assert first.startswith(b"HTTP/1.1 200") and b"Connection: close" in first, first[:200]
+                    second = raw_http(b"GET /api/v1/events HTTP/1.1\r\n" + tok_hdr + b"\r\n")
+                    assert second.startswith(b"HTTP/1.1 503") and b"too_many_event_streams" in second, second[:200]
+                finally:
+                    sse_sock.close()
+                    for _ in range(sse_held):
+                        httpd.sse_slots.release()
+
                 # Remote mode: strong explicit token required, failed attempts from remote peers throttled
                 saved_env_tok = os.environ.pop("PIXEL_MCP_TOKEN", None)
                 os.environ["PIXEL_MCP_TOKEN"] = "x" * (MIN_REMOTE_TOKEN_LENGTH - 1)
@@ -4512,6 +4734,7 @@ def run_self_test() -> int:
             print("[PASS] auth: bearer token required on every route for loopback callers; generated owner-only token file")
             print("[PASS] mesh: hosts user-only by default, strict URL parsing, token only to listed https origins, no redirects")
             print("[PASS] HTTP endpoints: /.well-known/agent.json, /openapi.json, /api/v1/status, /mcp, Host allow-list, JSON-only POST (isolated temp config)")
+            print("[PASS] HTTP limits: connection and event-stream caps (503), read deadline, 400/413 on bad Content-Length, HEAD never streams")
             print("[PASS] stdio proxy: local fallback only when the desktop is unreachable; a slow desktop call returns an error, never runs twice")
             return 0
         finally:

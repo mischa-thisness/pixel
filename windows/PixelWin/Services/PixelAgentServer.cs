@@ -168,6 +168,19 @@ public sealed class PixelAgentServer : IDisposable
 
     private readonly PixelAuthThrottle _authThrottle = new();
 
+    /// <summary>
+    /// Connection limits, the same as MAX_HTTP_CONNECTIONS / MAX_SSE_STREAMS / REQUEST_READ_TIMEOUT_S in
+    /// mcp/pixel_mcp.py and the Swift server. Socket ReceiveTimeout/SendTimeout do not apply to the async
+    /// stream calls, so every read and write runs under its own cancellation deadline instead.
+    /// </summary>
+    internal const int MaxConnections = 32;
+    internal const int MaxSseStreams = 4;
+    internal const int RequestReadTimeoutMs = 10_000;
+    internal const int ResponseWriteTimeoutMs = 15_000;
+    internal const int MaxBodyBytes = 2_097_152;
+    private readonly SemaphoreSlim _connectionSlots = new(MaxConnections, MaxConnections);
+    private int _activeSseStreams;
+
     public void Start()
     {
         if (_listener != null || _disposed) return;
@@ -240,7 +253,17 @@ public sealed class PixelAgentServer : IDisposable
             try
             {
                 var client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                _ = Task.Run(() => HandleTcpClientAsync(client, ct), ct);
+                if (!_connectionSlots.Wait(0))
+                {
+                    _ = Task.Run(() => RejectBusyClientAsync(client));
+                    continue;
+                }
+                // No token on Task.Run: the task must always start so it releases its slot and disposes the client.
+                _ = Task.Run(async () =>
+                {
+                    try { await HandleTcpClientAsync(client, ct).ConfigureAwait(false); }
+                    finally { _connectionSlots.Release(); }
+                });
             }
             catch (OperationCanceledException)
             {
@@ -258,17 +281,73 @@ public sealed class PixelAgentServer : IDisposable
         }
     }
 
+    /// <summary>Over MaxConnections: a short 503 under a one-second write deadline, then close.</summary>
+    private static async Task RejectBusyClientAsync(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(1000);
+                var stream = client.GetStream();
+                await WriteJsonAsync(stream, 503, new { ok = false, error = "too_many_connections" },
+                    new Dictionary<string, string> { ["Retry-After"] = "1" }, false, cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }
+    }
+
     private async Task HandleTcpClientAsync(TcpClient client, CancellationToken ct)
     {
         using (client)
         {
-            client.ReceiveTimeout = 10000;
-            client.SendTimeout = 15000;
-            await using var stream = client.GetStream();
-            var parsed = await ReadHttpRequestAsync(stream, ct).ConfigureAwait(false);
-            if (parsed == null) return;
+            // Every await on the stream runs under connCts: a read deadline for the request, a write deadline
+            // for each response, and no deadline while a tool runs (tools carry their own budgets).
+            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
+            {
+                await HandleTcpClientCoreAsync(client, connCts, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                PixelEngine.Log($"[mcp] request failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+    }
 
-            var (method, rawPath, headers, body) = parsed.Value;
+    private async Task HandleTcpClientCoreAsync(TcpClient client, CancellationTokenSource connCts, CancellationToken serverCt)
+    {
+        {
+            await using var stream = client.GetStream();
+            connCts.CancelAfter(RequestReadTimeoutMs);
+            HttpReadResult parsed;
+            try
+            {
+                parsed = await ReadHttpRequestAsync(stream, connCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!serverCt.IsCancellationRequested)
+            {
+                return; // the client did not send a complete request in time
+            }
+            // From here on each write gets ResponseWriteTimeoutMs.
+            connCts.CancelAfter(ResponseWriteTimeoutMs);
+            var ct = connCts.Token;
+            if (parsed.RejectStatus == 413)
+            {
+                await WriteJsonAsync(stream, 413, new { ok = false, error = "payload_too_large", max_bytes = MaxBodyBytes }, null, false, ct).ConfigureAwait(false);
+                return;
+            }
+            if (parsed.RejectStatus == 400)
+            {
+                await WriteJsonAsync(stream, 400, new { ok = false, error = "bad_request" }, null, false, ct).ConfigureAwait(false);
+                return;
+            }
+            if (parsed.Request == null) return;
+
+            var (method, rawPath, headers, body) = parsed.Request.Value;
             int qIdx = rawPath.IndexOf('?');
             string path = (qIdx >= 0 ? rawPath[..qIdx] : rawPath).TrimEnd('/');
             if (string.IsNullOrEmpty(path)) path = "/";
@@ -369,35 +448,74 @@ public sealed class PixelAgentServer : IDisposable
             // Real-Time SSE stream
             if (path == "/api/v1/events" && method == "GET")
             {
-                await ServeSseStreamAsync(stream, ct).ConfigureAwait(false);
+                if (Interlocked.Increment(ref _activeSseStreams) > MaxSseStreams)
+                {
+                    Interlocked.Decrement(ref _activeSseStreams);
+                    await WriteJsonAsync(stream, 503, new { ok = false, error = "too_many_event_streams", max_streams = MaxSseStreams },
+                        new Dictionary<string, string> { ["Retry-After"] = "5" }, false, ct).ConfigureAwait(false);
+                    return;
+                }
+                try
+                {
+                    await ServeSseStreamAsync(stream, connCts, serverCt).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeSseStreams);
+                }
                 return;
             }
 
-            var (status, contentType, respBody, extra) = await RouteHttpAsync(method, path, query, body).ConfigureAwait(false);
-            await WriteHttpResponseAsync(stream, status, contentType, method == "HEAD" ? Array.Empty<byte>() : respBody, extra, ct, contentLengthOverride: respBody.Length).ConfigureAwait(false);
+            // A tool may run longer than the write deadline: suspend it while routing, then re-arm it for the reply.
+            connCts.CancelAfter(Timeout.Infinite);
+            int status;
+            string contentType;
+            byte[] respBody;
+            Dictionary<string, string>? extra;
+            try
+            {
+                (status, contentType, respBody, extra) = await RouteHttpAsync(method, path, query, body).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or FormatException or ArgumentException or JsonException or OverflowException)
+            {
+                // Arguments of the wrong JSON type (for example a number where a string is expected).
+                (status, contentType, respBody, extra) = JsonResp(400, new { ok = false, error = "invalid_arguments", detail = ex.Message });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                PixelEngine.Log($"[mcp] {method} {path} failed: {ex.GetType().Name}: {ex.Message}");
+                (status, contentType, respBody, extra) = JsonResp(500, new { ok = false, error = "internal_error" });
+            }
+            connCts.CancelAfter(ResponseWriteTimeoutMs);
+            await WriteHttpResponseAsync(stream, status, contentType, method == "HEAD" ? Array.Empty<byte>() : respBody, extra, connCts.Token, contentLengthOverride: respBody.Length).ConfigureAwait(false);
         }
     }
 
-    private async Task ServeSseStreamAsync(NetworkStream stream, CancellationToken ct)
+    private async Task ServeSseStreamAsync(NetworkStream stream, CancellationTokenSource connCts, CancellationToken serverCt)
     {
         byte[] hdr = Encoding.ASCII.GetBytes(
             "HTTP/1.1 200 OK\r\n" +
             "Content-Type: text/event-stream; charset=utf-8\r\n" +
             "Cache-Control: no-store\r\n" +
-            "Connection: keep-alive\r\n\r\n");
-        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+            "Connection: close\r\n\r\n");
+        connCts.CancelAfter(ResponseWriteTimeoutMs);
+        await stream.WriteAsync(hdr, connCts.Token).ConfigureAwait(false);
+        await stream.FlushAsync(connCts.Token).ConfigureAwait(false);
 
-        for (int i = 0; i < 60 && !ct.IsCancellationRequested; i++)
+        for (int i = 0; i < 60 && !serverCt.IsCancellationRequested; i++)
         {
-            var statusObj = await BuildStatusSnapshotAsync(refresh: i == 0, includeNotifications: false, ct).ConfigureAwait(false);
-            string json = JsonSerializer.Serialize(statusObj, CompactJson);
-            byte[] frame = Utf8NoBom.GetBytes($"event: status\ndata: {json}\n\n");
             try
             {
-                await stream.WriteAsync(frame, ct).ConfigureAwait(false);
-                await stream.FlushAsync(ct).ConfigureAwait(false);
-                await Task.Delay(5000, ct).ConfigureAwait(false);
+                connCts.CancelAfter(Timeout.Infinite);
+                var statusObj = await BuildStatusSnapshotAsync(refresh: i == 0, includeNotifications: false, serverCt).ConfigureAwait(false);
+                string json = JsonSerializer.Serialize(statusObj, CompactJson);
+                byte[] frame = Utf8NoBom.GetBytes($"event: status\ndata: {json}\n\n");
+                // A reader that stops reading is dropped after the write deadline instead of holding the stream.
+                connCts.CancelAfter(ResponseWriteTimeoutMs);
+                await stream.WriteAsync(frame, connCts.Token).ConfigureAwait(false);
+                await stream.FlushAsync(connCts.Token).ConfigureAwait(false);
+                connCts.CancelAfter(Timeout.Infinite);
+                await Task.Delay(5000, connCts.Token).ConfigureAwait(false);
             }
             catch
             {
@@ -2376,8 +2494,12 @@ public sealed class PixelAgentServer : IDisposable
     // HTTP Framing & Parsing Helpers
     // -------------------------------------------------------------------------
 
-    private static async Task<(string Method, string Path, Dictionary<string, string> Headers, byte[] Body)?> ReadHttpRequestAsync(
-        NetworkStream stream, CancellationToken ct)
+    /// <summary>A parsed request, or the status to answer instead (400, 413), or neither when the client went away.</summary>
+    private readonly record struct HttpReadResult(
+        (string Method, string Path, Dictionary<string, string> Headers, byte[] Body)? Request, int RejectStatus = 0);
+
+    /// <summary>Reads one request; the caller's token carries the read deadline (async reads ignore ReceiveTimeout).</summary>
+    private static async Task<HttpReadResult> ReadHttpRequestAsync(NetworkStream stream, CancellationToken ct)
     {
         var raw = new MemoryStream();
         var buf = new byte[4096];
@@ -2385,20 +2507,20 @@ public sealed class PixelAgentServer : IDisposable
         while (raw.Length < 65536)
         {
             int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
-            if (n <= 0) return null;
+            if (n <= 0) return default;
             raw.Write(buf, 0, n);
             var arr = raw.ToArray();
             headerEnd = FindHeaderEnd(arr);
             if (headerEnd >= 0) break;
         }
-        if (headerEnd < 0) return null;
+        if (headerEnd < 0) return default;
 
         byte[] all = raw.ToArray();
         string headerBlock = Encoding.ASCII.GetString(all, 0, headerEnd);
         string[] lines = headerBlock.Split("\r\n", StringSplitOptions.None);
-        if (lines.Length == 0) return null;
+        if (lines.Length == 0) return new HttpReadResult(null, 400);
         string[] reqLine = lines[0].Split(' ', 3);
-        if (reqLine.Length < 2) return null;
+        if (reqLine.Length < 2) return new HttpReadResult(null, 400);
         string method = reqLine[0].ToUpperInvariant();
         string path = reqLine[1];
 
@@ -2410,8 +2532,13 @@ public sealed class PixelAgentServer : IDisposable
                 headers[lines[i][..col].Trim().ToLowerInvariant()] = lines[i][(col + 1)..].Trim();
         }
 
-        int contentLen = headers.TryGetValue("content-length", out string? clStr) && int.TryParse(clStr, out int cl) ? cl : 0;
-        if (contentLen < 0 || contentLen > 2_097_152) return null;
+        int contentLen = 0;
+        if (headers.TryGetValue("content-length", out string? clStr))
+        {
+            if (!long.TryParse(clStr, NumberStyles.None, CultureInfo.InvariantCulture, out long cl)) return new HttpReadResult(null, 400);
+            if (cl > MaxBodyBytes) return new HttpReadResult(null, 413);
+            contentLen = (int)cl;
+        }
 
         int bodyStart = headerEnd + 4;
         var bodyMs = new MemoryStream(contentLen);
@@ -2422,11 +2549,11 @@ public sealed class PixelAgentServer : IDisposable
         {
             int need = (int)Math.Min(buf.Length, contentLen - bodyMs.Length);
             int n = await stream.ReadAsync(buf.AsMemory(0, need), ct).ConfigureAwait(false);
-            if (n <= 0) break;
+            if (n <= 0) return default; // the client closed before sending the whole body
             bodyMs.Write(buf, 0, n);
         }
 
-        return (method, path, headers, bodyMs.ToArray());
+        return new HttpReadResult((method, path, headers, bodyMs.ToArray()));
     }
 
     private static int FindHeaderEnd(byte[] data)
@@ -2454,6 +2581,7 @@ public sealed class PixelAgentServer : IDisposable
             200 => "OK", 202 => "Accepted", 204 => "No Content",
             400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
             404 => "Not Found", 405 => "Method Not Allowed", 413 => "Payload Too Large",
+            415 => "Unsupported Media Type", 429 => "Too Many Requests", 500 => "Internal Server Error",
             503 => "Service Unavailable", _ => "OK"
         };
         var sb = new StringBuilder();

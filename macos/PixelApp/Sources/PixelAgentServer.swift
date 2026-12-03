@@ -106,6 +106,16 @@ final class PixelAgentServer: @unchecked Sendable {
 
     private let authThrottle = PixelAuthThrottle()
 
+    /// Connection limits, the same as MAX_HTTP_CONNECTIONS / MAX_SSE_STREAMS / REQUEST_READ_TIMEOUT_S in
+    /// mcp/pixel_mcp.py and the C# server. Clients run on their own threads, never on the GCD global pool that
+    /// also drains adb/scrcpy pipes, so a stalled or streaming client cannot starve the app's own work.
+    static let maxConnections = 32
+    static let maxSseStreams = 4
+    static let requestReadTimeout: TimeInterval = 10
+    static let maxBodyBytes = 2_097_152
+    private var activeClients = 0
+    private var activeSseStreams = 0
+
     // MARK: - POSIX Loopback HTTP/1.1 + SSE Listener
 
     func start() {
@@ -245,22 +255,59 @@ final class PixelAgentServer: @unchecked Sendable {
             var addrCopy = clientAddr.sin_addr
             let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? "127.0.0.1"
 
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(fd: clientFd, remoteIP: remoteIP)
+            var one: Int32 = 1
+            _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var stv = timeval(tv_sec: 15, tv_usec: 0)
+            _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
+
+            stateLock.lock()
+            let admitted = activeClients < Self.maxConnections
+            if admitted { activeClients += 1 }
+            stateLock.unlock()
+            if !admitted {
+                // Over the limit: a short 503 from the accept loop (fits the socket buffer, never blocks long).
+                var shortTv = timeval(tv_sec: 1, tv_usec: 0)
+                _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &shortTv, socklen_t(MemoryLayout<timeval>.size))
+                writeJsonResponse(fd: clientFd, status: 503, obj: ["ok": false, "error": "too_many_connections"], extraHeaders: ["Retry-After": "1"])
+                Darwin.close(clientFd)
+                continue
             }
+
+            // A dedicated thread per admitted client (bounded by maxConnections), not a GCD global-queue worker.
+            let worker = Thread { [weak self] in
+                guard let self = self else {
+                    Darwin.close(clientFd)
+                    return
+                }
+                defer {
+                    self.stateLock.lock()
+                    self.activeClients -= 1
+                    self.stateLock.unlock()
+                }
+                self.handleClient(fd: clientFd, remoteIP: remoteIP)
+            }
+            worker.name = "us.thisness.pixelapp.mcp.client"
+            worker.qualityOfService = .userInitiated
+            worker.start()
         }
     }
 
     private func handleClient(fd: Int32, remoteIP: String) {
         defer { Darwin.close(fd) }
-        var one: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var rtv = timeval(tv_sec: 10, tv_usec: 0)
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
-        var stv = timeval(tv_sec: 15, tv_usec: 0)
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
 
-        guard let req = readHttpRequest(fd: fd) else { return }
+        let req: HttpReq
+        switch readHttpRequest(fd: fd) {
+        case .request(let r):
+            req = r
+        case .tooLarge:
+            writeJsonResponse(fd: fd, status: 413, obj: ["ok": false, "error": "payload_too_large", "max_bytes": Self.maxBodyBytes])
+            return
+        case .badRequest:
+            writeJsonResponse(fd: fd, status: 400, obj: ["ok": false, "error": "bad_request"])
+            return
+        case .closed:
+            return
+        }
         let method = req.method
         let rawPath = req.path
         let headers = req.headers
@@ -341,6 +388,20 @@ final class PixelAgentServer: @unchecked Sendable {
         }
 
         if path == "/api/v1/events" && method == "GET" {
+            stateLock.lock()
+            let admitted = activeSseStreams < Self.maxSseStreams
+            if admitted { activeSseStreams += 1 }
+            stateLock.unlock()
+            guard admitted else {
+                writeJsonResponse(fd: fd, status: 503, obj: ["ok": false, "error": "too_many_event_streams", "max_streams": Self.maxSseStreams],
+                                  extraHeaders: ["Retry-After": "5"])
+                return
+            }
+            defer {
+                stateLock.lock()
+                activeSseStreams -= 1
+                stateLock.unlock()
+            }
             serveSseStream(fd: fd)
             return
         }
@@ -441,7 +502,7 @@ final class PixelAgentServer: @unchecked Sendable {
     }
 
     private func serveSseStream(fd: Int32) {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n"
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         guard let hdrData = hdr.data(using: .utf8), Self.writeAll(fd: fd, data: hdrData) else { return }
 
         for i in 0..<60 {
@@ -2087,27 +2148,48 @@ final class PixelAgentServer: @unchecked Sendable {
         let body: Data
     }
 
-    private func readHttpRequest(fd: Int32) -> HttpReq? {
+    private enum HttpReadResult {
+        case request(HttpReq)
+        case tooLarge
+        case badRequest
+        case closed
+    }
+
+    /// Arms SO_RCVTIMEO with what is left of the request deadline; false once it has passed.
+    private static func armReadDeadline(fd: Int32, deadline: Date) -> Bool {
+        let left = deadline.timeIntervalSinceNow
+        if left <= 0 { return false }
+        let usec = max(Int(left * 1_000_000), 1_000)
+        var tv = timeval(tv_sec: usec / 1_000_000, tv_usec: Int32(usec % 1_000_000))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        return true
+    }
+
+    /// Reads one request. Every read is bounded by what is left of one deadline for the whole request, so a
+    /// client that idles or trickles bytes cannot hold its connection (and thread) open.
+    private func readHttpRequest(fd: Int32) -> HttpReadResult {
+        let deadline = Date().addingTimeInterval(Self.requestReadTimeout)
         var raw = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         let sep = Data([13, 10, 13, 10])
         var hdrRange: Range<Data.Index>? = nil
 
         while raw.count < 65536 {
+            guard Self.armReadDeadline(fd: fd, deadline: deadline) else { return .closed }
             let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 { return nil }
+            if n <= 0 { return .closed }
             raw.append(buf, count: n)
             if let r = raw.range(of: sep) {
                 hdrRange = r
                 break
             }
         }
-        guard let hdrEnd = hdrRange else { return nil }
-        guard let hdrStr = String(data: raw[..<hdrEnd.lowerBound], encoding: .utf8) else { return nil }
+        guard let hdrEnd = hdrRange else { return .closed }
+        guard let hdrStr = String(data: raw[..<hdrEnd.lowerBound], encoding: .utf8) else { return .badRequest }
         let lines = hdrStr.components(separatedBy: "\r\n")
-        guard let first = lines.first else { return nil }
+        guard let first = lines.first else { return .badRequest }
         let reqParts = first.split(separator: " ", maxSplits: 2).map(String.init)
-        guard reqParts.count >= 2 else { return nil }
+        guard reqParts.count >= 2 else { return .badRequest }
 
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
@@ -2118,20 +2200,21 @@ final class PixelAgentServer: @unchecked Sendable {
             }
         }
 
-        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
-        guard contentLen >= 0 && contentLen <= 2_097_152 else { return nil }
+        guard let contentLen = Int(headers["content-length"] ?? "0"), contentLen >= 0 else { return .badRequest }
+        guard contentLen <= Self.maxBodyBytes else { return .tooLarge }
 
         var body = Data(raw[hdrEnd.upperBound...])
         while body.count < contentLen {
+            guard Self.armReadDeadline(fd: fd, deadline: deadline) else { return .closed }
             let need = min(buf.count, contentLen - body.count)
             let n = Darwin.read(fd, &buf, need)
-            if n <= 0 { break }
+            if n <= 0 { return .closed }
             body.append(buf, count: n)
         }
         if body.count > contentLen {
             body = body.prefix(contentLen)
         }
-        return HttpReq(method: reqParts[0].uppercased(), path: reqParts[1], headers: headers, body: body)
+        return .request(HttpReq(method: reqParts[0].uppercased(), path: reqParts[1], headers: headers, body: body))
     }
 
     private func writeJsonResponse(fd: Int32, status: Int, obj: Any, extraHeaders: [String: String] = [:], headOnly: Bool = false) {
@@ -2150,6 +2233,10 @@ final class PixelAgentServer: @unchecked Sendable {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 413: reason = "Payload Too Large"
+        case 415: reason = "Unsupported Media Type"
+        case 429: reason = "Too Many Requests"
+        case 500: reason = "Internal Server Error"
         case 503: reason = "Service Unavailable"
         default: reason = "OK"
         }
