@@ -131,8 +131,22 @@ function Test-TrayHealthy([int]$TimeoutSec = 30) {
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\PixelWin_Updater_v1', [ref]$createdNew)
 if (-not $createdNew) {
-    $mutex.Dispose()
-    exit 0
+    # A scheduled run already holds the mutex. An explicit -Force run (install-autoupdate.ps1, a retry of a failed
+    # build) waits for it instead of exiting as if it had updated.
+    $acquired = $false
+    if ($Force) {
+        Write-Output 'Waiting for another update run to finish...'
+        try { $acquired = $mutex.WaitOne([TimeSpan]::FromMinutes(10)) }
+        catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    }
+    if (-not $acquired) {
+        $mutex.Dispose()
+        if ($Force) {
+            Write-Output 'Another update run still holds the updater mutex; try again later.'
+            exit 1
+        }
+        exit 0
+    }
 }
 
 try {
@@ -144,7 +158,9 @@ try {
         $prevState     = Read-State
         $pending       = [bool]($prevState -and $prevState.pending_restart -eq $true)
         $lastFailedSha = if ($prevState -and $prevState.last_failed_sha) { [string]$prevState.last_failed_sha } else { '' }
-        $deployedSha   = if ($prevState -and $prevState.deployed_sha) { [string]$prevState.deployed_sha } else { $localSha }
+        # Commit of the exe last installed by this updater. Empty without a state file (first run): nothing is known
+        # to be installed, so the checkout is built instead of being recorded as deployed.
+        $deployedSha   = if ($prevState -and $prevState.deployed_sha) { [string]$prevState.deployed_sha } else { '' }
         # Commit of the build a deferred update left staged in PixelWin\publish_stage ('' when none).
         $stagedSha     = if ($prevState -and $prevState.staged_sha) { [string]$prevState.staged_sha } else { '' }
 

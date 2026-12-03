@@ -23,12 +23,21 @@ sed \
   -e "s|__HOME__|${HOME}|g" \
   "${REPO_DIR}/macos/launchagents/us.thisness.pixel-updater.plist" > "$TARGET_PLIST"
 
-echo "==> Installing LaunchAgent ${TARGET_PLIST} (5-minute poll)..."
+# Unload an earlier copy and run the forced first deploy before loading the agent: its RunAtLoad run would
+# otherwise race this one for the update lock.
 launchctl bootout "gui/$(id -u)" "$TARGET_PLIST" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$TARGET_PLIST"
 
 echo "==> Running initial update & deploy..."
-"${REPO_DIR}/macos/update.sh" --force
+UPDATE_RC=0
+"${REPO_DIR}/macos/update.sh" --force || UPDATE_RC=$?
+
+echo "==> Installing LaunchAgent ${TARGET_PLIST} (5-minute poll)..."
+launchctl bootstrap "gui/$(id -u)" "$TARGET_PLIST"
+
+if [[ "$UPDATE_RC" -ne 0 ]]; then
+  echo "!! The initial update failed (exit ${UPDATE_RC}); see ${STATE_DIR}/update.log. The LaunchAgent retries every 5 minutes." >&2
+  exit "$UPDATE_RC"
+fi
 
 echo "==> Done! Verify status:"
 "${HOME}/.local/bin/pixel" status || true

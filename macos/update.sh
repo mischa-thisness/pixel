@@ -130,7 +130,19 @@ acquire_lock() {
 }
 
 if ! acquire_lock; then
-  exit 0
+  # A scheduled run already holds the lock. An explicit --force run (install-autoupdate.sh, a retry of a failed
+  # build) waits for it instead of exiting as if it had updated.
+  [[ "$FORCE" -eq 1 ]] || exit 0
+  echo "Waiting for another update run to finish..."
+  LOCK_WAITED=0
+  until acquire_lock; do
+    if (( LOCK_WAITED >= ${PIXEL_UPDATE_LOCK_WAIT:-600} )); then
+      echo "Another update run still holds ${LOCK_DIR}; try again later." >&2
+      exit 1
+    fi
+    sleep 5
+    LOCK_WAITED=$((LOCK_WAITED + 5))
+  done
 fi
 trap 'rm -rf "$LOCK_DIR"' EXIT
 
@@ -138,10 +150,11 @@ cd "$REPO_DIR"
 LOCAL_SHA="$(git rev-parse HEAD)"
 PENDING_RESTART="$(read_state_field pending_restart)"
 LAST_FAILED_SHA="$(read_state_field last_failed_sha)"
+# Commit of the bundle last installed by this updater. Empty without a state file (first run): nothing is known to
+# be installed, so the checkout is built instead of being recorded as deployed.
 DEPLOYED_SHA="$(read_state_field deployed_sha)"
 # Commit of the bundle a deferred update left staged in macos/PixelApp/dist (empty when none).
 STAGED_SHA="$(read_state_field staged_sha)"
-[[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
 
 # Why the allowed-signers file cannot be trusted, or nothing: it must be a regular file outside the
 # checkout (a pushed commit could otherwise replace it) that only its owner can write.
