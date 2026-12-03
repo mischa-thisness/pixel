@@ -18,6 +18,13 @@ public sealed class TrayIconHost : IDisposable
     private const uint WM_LBUTTONUP = 0x0202;
     private const uint WM_RBUTTONUP = 0x0205;
     private const uint WM_CONTEXTMENU = 0x007B;
+    private const uint WM_POWERBROADCAST = 0x0218;
+    private const uint WM_DEVICECHANGE = 0x0219;
+    private const int PBT_APMRESUMESUSPEND = 0x0007;
+    private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+    private const int DBT_DEVNODES_CHANGED = 0x0007;
+    private const int DBT_DEVICEARRIVAL = 0x8000;
+    private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
 
     private const uint NIM_ADD = 0x00000000;
     private const uint NIM_MODIFY = 0x00000001;
@@ -48,6 +55,8 @@ public sealed class TrayIconHost : IDisposable
     public event Action<Point>? LeftClicked;
     public event Action<Point?>? FlyoutHotkeyPressed;
     public event Action? ThemeChanged;
+    /// <summary>Resume from sleep or a device was attached/removed (broadcast to this hidden top-level window).</summary>
+    public event Action? DevicesMayHaveChanged;
 
     public TrayIconHost(IntPtr initialHicon, string tooltip, Func<WinForms.ContextMenuStrip> contextMenuFactory)
     {
@@ -163,6 +172,22 @@ public sealed class TrayIconHost : IDisposable
             {
                 ThemeChanged?.Invoke();
             }
+            return IntPtr.Zero;
+        }
+
+        if ((uint)msg == WM_POWERBROADCAST)
+        {
+            int evt = (int)wParam.ToInt64();
+            if (evt == PBT_APMRESUMEAUTOMATIC || evt == PBT_APMRESUMESUSPEND)
+                DevicesMayHaveChanged?.Invoke();
+            return IntPtr.Zero;
+        }
+
+        if ((uint)msg == WM_DEVICECHANGE)
+        {
+            int evt = (int)wParam.ToInt64();
+            if (evt == DBT_DEVNODES_CHANGED || evt == DBT_DEVICEARRIVAL || evt == DBT_DEVICEREMOVECOMPLETE)
+                DevicesMayHaveChanged?.Invoke();
             return IntPtr.Zero;
         }
 

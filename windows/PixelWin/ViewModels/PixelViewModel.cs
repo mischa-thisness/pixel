@@ -63,6 +63,13 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         });
         _engine.BeamAudioStateChanged += st => _dispatcher.BeginInvoke(() => ApplyBeamAudio(st, notifyTray: true));
         _engine.BannerMessage += msg => _dispatcher.BeginInvoke(() => BannerText = msg);
+        // Probes made for agents (status resource, SSE, refresh=false re-probes) also update the tray icon.
+        _engine.TelemetryProbed += _ => _dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            if (_engine.LastTelemetry is { } latest)
+                ApplyTelemetry(latest);
+        });
         if (_engine.ConfigError != null)
             BannerText = PixelEngine.ConfigErrorBanner;
 
@@ -443,6 +450,8 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
 
     private void ApplyTelemetry(PixelTelemetry t)
     {
+        // Probes finish out of order (tray refresh, IPC, agent reads); never replace a newer sample with an older one.
+        if (ReferenceEquals(t, _telemetry) || t.UpdatedUtc < _telemetry.UpdatedUtc) return;
         _telemetry = t;
         if (!NotificationsEqual(Notifications, t.Notifications))
         {

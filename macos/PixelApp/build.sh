@@ -41,7 +41,7 @@ for arch in "${ARCHS[@]}"; do
   swiftc -O -whole-module-optimization \
     -target "${arch}-apple-macosx14.0" \
     -sdk "$SDK_PATH" \
-    -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
+    -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon -framework IOKit \
     "${PROJECT_DIR}/Sources/PixelValidation.swift" \
     "${PROJECT_DIR}/Sources/PixelPreflight.swift" \
     "${PROJECT_DIR}/Sources/PixelEngine.swift" \

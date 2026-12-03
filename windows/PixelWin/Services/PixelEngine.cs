@@ -142,6 +142,13 @@ public sealed class PixelEngine : IDisposable
     public event Action<MirrorMode?>? MirrorStateChanged;
     public event Action<BeamPixelAudioState>? BeamAudioStateChanged;
     public event Action<string>? BannerMessage;
+    /// Raised (on the probing thread) after every telemetry probe, so the tray follows probes made for agents.
+    public event Action<PixelTelemetry>? TelemetryProbed;
+
+    // Newest telemetry sample from any probe; read by the agent server and the tray across threads.
+    private readonly object _telemetryCacheLock = new();
+    private readonly SemaphoreSlim _telemetryProbeGate = new(1, 1);
+    private PixelTelemetry? _lastTelemetry;
 
     public PixelEngine()
     {
@@ -772,7 +779,49 @@ public sealed class PixelEngine : IDisposable
     // Live Telemetry & Unredacted Notifications Probe
     // -------------------------------------------------------------------------
 
+    /// <summary>The newest recorded telemetry sample (its UpdatedUtc is the sample time), or null before the first probe.</summary>
+    public PixelTelemetry? LastTelemetry
+    {
+        get { lock (_telemetryCacheLock) return _lastTelemetry; }
+    }
+
+    /// <summary>Probes the device and records the sample as the newest telemetry.</summary>
     public async Task<PixelTelemetry> ProbeTelemetryAsync(bool allowDiscovery = true, CancellationToken ct = default)
+    {
+        var t = await ProbeTelemetryUncachedAsync(allowDiscovery, ct).ConfigureAwait(false);
+        lock (_telemetryCacheLock)
+        {
+            if (_lastTelemetry == null || t.UpdatedUtc >= _lastTelemetry.UpdatedUtc)
+                _lastTelemetry = t;
+        }
+        try { TelemetryProbed?.Invoke(t); } catch (Exception ex) { Log($"[telemetry] listener failed: {ex.Message}"); }
+        return t;
+    }
+
+    /// <summary>
+    /// The recorded sample when it is at most <paramref name="maxAge"/> old, otherwise one cheap probe
+    /// (adb devices, no discovery or reconnect) shared by concurrent callers. Used for status reads with
+    /// refresh=false, so the agent resources and SSE frames never serve hours-old data and standalone
+    /// --mcp (which has no tray refresh) reports the real device state.
+    /// </summary>
+    public async Task<PixelTelemetry> GetRecentTelemetryAsync(TimeSpan maxAge, CancellationToken ct = default)
+    {
+        var cached = LastTelemetry;
+        if (cached != null && DateTime.UtcNow - cached.UpdatedUtc <= maxAge) return cached;
+        await _telemetryProbeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            cached = LastTelemetry;
+            if (cached != null && DateTime.UtcNow - cached.UpdatedUtc <= maxAge) return cached;
+            return await ProbeTelemetryAsync(allowDiscovery: false, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _telemetryProbeGate.Release();
+        }
+    }
+
+    private async Task<PixelTelemetry> ProbeTelemetryUncachedAsync(bool allowDiscovery, CancellationToken ct)
     {
         string? serial = await ResolveOrReconnectAdbAsync(allowDiscovery, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(serial))

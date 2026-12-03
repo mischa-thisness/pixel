@@ -29,6 +29,7 @@ public partial class App : System.Windows.Application
     private PixelAgentServer? _agentServer;
 
     private (bool Connected, bool Mirroring, bool BeamAudio, bool LightTaskbar)? _lastIconKey;
+    private System.Windows.Threading.DispatcherTimer? _deviceChangeDebounce;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -123,6 +124,19 @@ public partial class App : System.Windows.Application
         };
         _tray.FlyoutHotkeyPressed += anchor => _window?.ToggleFlyout(anchor);
         _tray.ThemeChanged += UpdateTrayVisuals;
+        // Re-probe after resume and USB plug/unplug so the tray icon does not keep showing the old state
+        // until the flyout is opened. Bursts of WM_DEVICECHANGE collapse into one refresh.
+        _deviceChangeDebounce = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+        _deviceChangeDebounce.Tick += (_, _) =>
+        {
+            _deviceChangeDebounce.Stop();
+            _ = _vm?.RefreshAsync(allowDiscovery: true);
+        };
+        _tray.DevicesMayHaveChanged += () =>
+        {
+            _deviceChangeDebounce.Stop();
+            _deviceChangeDebounce.Start();
+        };
 
         WriteStartupDiagnostics();
         PixelEngine.Log($"[boot] PixelWin v1.4.0 started pid={Environment.ProcessId} elevated={IsElevated()} hotkey_ctrl_alt_p={_tray.FlyoutHotkeyRegistered} mcp={(_agentServer?.IsListening == true ? $"http://127.0.0.1:{_agentServer.Port}/mcp" : "disabled (" + (_agentServer?.StartError ?? "not started") + ")")} adb={(_engine.AdbExecutablePath.Length > 0 ? _engine.AdbExecutablePath : "(not found)")} scrcpy={(_engine.ScrcpyExecutablePath.Length > 0 ? _engine.ScrcpyExecutablePath : "(not found)")}");
@@ -380,6 +394,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         try { _toggleReg?.Unregister(null); } catch { }
+        _deviceChangeDebounce?.Stop();
         try { _toggleEvent?.Dispose(); } catch { }
         try { _agentServer?.Dispose(); } catch { }
         try { _ipc?.Dispose(); } catch { }

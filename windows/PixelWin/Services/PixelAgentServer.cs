@@ -507,7 +507,8 @@ public sealed class PixelAgentServer : IDisposable
             try
             {
                 connCts.CancelAfter(Timeout.Infinite);
-                var statusObj = await BuildStatusSnapshotAsync(refresh: i == 0, includeNotifications: false, serverCt).ConfigureAwait(false);
+                // Each frame re-probes unless another reader sampled the device within the last few seconds.
+                var statusObj = await BuildStatusSnapshotAsync(refresh: i == 0, includeNotifications: false, serverCt, SseTelemetryMaxAge).ConfigureAwait(false);
                 string json = JsonSerializer.Serialize(statusObj, CompactJson);
                 byte[] frame = Utf8NoBom.GetBytes($"event: status\ndata: {json}\n\n");
                 // A reader that stops reading is dropped after the write deadline instead of holding the stream.
@@ -748,11 +749,15 @@ public sealed class PixelAgentServer : IDisposable
     // Tool Execution (12 Full Read/Write Tools)
     // -------------------------------------------------------------------------
 
-    private async Task<object> BuildStatusSnapshotAsync(bool refresh, bool includeNotifications, CancellationToken ct = default)
+    /// <summary>refresh=false reads reuse a telemetry sample at most this old; older ones are re-probed.</summary>
+    private static readonly TimeSpan StatusTelemetryMaxAge = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan SseTelemetryMaxAge = TimeSpan.FromSeconds(4);
+
+    private async Task<object> BuildStatusSnapshotAsync(bool refresh, bool includeNotifications, CancellationToken ct = default, TimeSpan? maxTelemetryAge = null)
     {
         var tTask = refresh
             ? _engine.ProbeTelemetryAsync(allowDiscovery: true, ct: ct)
-            : Task.FromResult(_vm?.CurrentTelemetry ?? new PixelTelemetry());
+            : _engine.GetRecentTelemetryAsync(maxTelemetryAge ?? StatusTelemetryMaxAge, ct);
         var bTask = _engine.ProbeBeamAudioAsync(ct);
         var desk = _engine.ProbeDeskPresence();
         await Task.WhenAll(tTask, bTask).ConfigureAwait(false);
@@ -781,6 +786,8 @@ public sealed class PixelAgentServer : IDisposable
             ["version"] = ServerVersion,
             ["platform"] = "windows",
             ["ts_utc"] = DateTime.UtcNow.ToString("O"),
+            ["telemetry_ts_utc"] = t.UpdatedUtc.ToString("O"),
+            ["telemetry_age_s"] = Math.Round(Math.Max(0, (DateTime.UtcNow - t.UpdatedUtc).TotalSeconds), 1),
             ["connected"] = t.Connected,
             ["serial"] = t.Serial,
             ["transport"] = t.TransportLabel,

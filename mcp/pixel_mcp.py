@@ -2160,12 +2160,17 @@ def build_status_snapshot(refresh: bool = True, include_notifications: bool = Fa
             notifications = agent_notification_items(parse_notifications(notif_lines, max_items=25), cfg)
             telemetry["notification_count"] = len(notifications)
 
+    now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     payload: Dict[str, Any] = {
         "ok": True,
         "mode": "standalone_python",
         "version": SERVER_VERSION,
         "platform": sys.platform,
-        "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts_utc": now_utc,
+        # Every status read probes the device here, so the sample is as new as the response (the desktop
+        # servers may serve a sample up to a few seconds old; same keys there).
+        "telemetry_ts_utc": now_utc,
+        "telemetry_age_s": 0.0,
         **telemetry,
         "lan_ip": str(cfg.get("lan_ip") or ""),
         "tailscale_ip": str(cfg.get("tailscale_ip") or ""),
@@ -4640,6 +4645,8 @@ def run_self_test() -> int:
             assert locked_guard["applied"] == {} and "user-only" in locked_guard["hint"]
             assert tmp_cfg.read_text(encoding="utf-8") == before, "a fully rejected update must not rewrite the config file"
             assert "agent_allow_shell" not in DEFAULT_CONFIG and "agent_allow_shell" not in build_status_snapshot(refresh=False)["agent_guardrails"]
+            fresh_st = build_status_snapshot(refresh=False)
+            assert fresh_st["telemetry_ts_utc"] == fresh_st["ts_utc"] and fresh_st["telemetry_age_s"] == 0.0,                 "status says how old its device sample is (Python probes on every read)"
 
             # 2a. The user's guardrails (set in the file) are enforced in the tool executor for every transport
             edit_cfg(agent_allow_input=False)

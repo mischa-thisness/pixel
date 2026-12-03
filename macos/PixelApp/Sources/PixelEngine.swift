@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Combine
 import Darwin
+import IOKit
 
 enum MirrorMode: String, CaseIterable, Identifiable {
     case screenOff = "screenOff"
@@ -261,6 +262,17 @@ final class PixelModel: ObservableObject {
     private var suppressLoginApply: Bool = false
     private var suppressAutoUpdateApply: Bool = false
     private var beamNotifObserver: NSObjectProtocol? = nil
+    private var wakeObserver: NSObjectProtocol? = nil
+    private var usbNotifyPort: IONotificationPortRef? = nil
+    private var usbIterators: [io_iterator_t] = []
+    private var hotplugRefreshPending: Bool = false
+    private let publishesTelemetry: Bool
+
+    // Newest telemetry sample from any probe, with the time it was taken. Server threads read this copy
+    // under configLock; only the main thread touches the @Published `telemetry`.
+    private var _lastTelemetry: PixelTelemetry? = nil
+    private var _lastTelemetryAt: Date = .distantPast
+    private let telemetryProbeLock = NSLock()
 
     private static let logLock = NSLock()
     private static let maxLogBytes: UInt64 = 1024 * 1024
@@ -313,6 +325,7 @@ final class PixelModel: ObservableObject {
         self.cachedMirrorIncludesAudio = initialAudio
         self.startAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentPath)
         self.autoUpdateEnabled = FileManager.default.fileExists(atPath: Self.updaterLaunchAgentPath)
+        self.publishesTelemetry = startBackgroundProbes
         loadConfig()
         refreshBinaryPaths()
 
@@ -326,6 +339,17 @@ final class PixelModel: ObservableObject {
         ) { [weak self] _ in
             self?.syncBeamAudioState()
         }
+
+        // The menu bar icon must not keep showing the state from before sleep or before the phone was
+        // plugged in or pulled: re-probe on wake and on USB attach/detach (debounced, no polling).
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleHotplugRefresh(delay: 3.0)
+        }
+        startUsbHotplugObserver()
 
         // One lightweight parallel probe on startup; no periodic background polling while popover is closed
         refreshAll(autoConnect: true)
@@ -347,6 +371,11 @@ final class PixelModel: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(obs)
             beamNotifObserver = nil
         }
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+        stopUsbHotplugObserver()
         _ = stopMirrorSync(killExternal: false)
         httpSession.invalidateAndCancel()
         taskerSession.invalidateAndCancel()
@@ -1185,7 +1214,109 @@ final class PixelModel: ObservableObject {
         refreshAll(autoConnect: autoConnect)
     }
 
+    // MARK: - Telemetry cache shared by the menu bar, IPC and the agent server
+
+    /// Probes the device and records the sample (with its time) as the newest telemetry.
     func probeTelemetrySync(allowMDNS: Bool) -> PixelTelemetry {
+        let t = probeTelemetryUncached(allowMDNS: allowMDNS)
+        configLock.lock()
+        _lastTelemetry = t
+        _lastTelemetryAt = Date()
+        configLock.unlock()
+        return t
+    }
+
+    /// The newest recorded sample and when it was taken, or nil before the first probe. Thread-safe.
+    func lastTelemetrySample() -> (telemetry: PixelTelemetry, sampledAt: Date)? {
+        configLock.lock()
+        defer { configLock.unlock() }
+        guard let t = _lastTelemetry else { return nil }
+        return (t, _lastTelemetryAt)
+    }
+
+    /// The recorded sample when it is at most `maxAge` seconds old, otherwise one cheap probe (adb devices,
+    /// no mDNS or reconnect) shared by concurrent callers. Used for status reads with refresh=false, so the
+    /// agent resources and SSE frames never serve hours-old data and standalone `pixel mcp` (which has no
+    /// menu bar refresh) reports the real device state.
+    func recentTelemetrySync(maxAge: TimeInterval) -> (telemetry: PixelTelemetry, sampledAt: Date) {
+        if let s = lastTelemetrySample(), Date().timeIntervalSince(s.sampledAt) <= maxAge { return s }
+        telemetryProbeLock.lock()
+        defer { telemetryProbeLock.unlock() }
+        if let s = lastTelemetrySample(), Date().timeIntervalSince(s.sampledAt) <= maxAge { return s }
+        let t = probeTelemetrySync(allowMDNS: false)
+        publishLatestTelemetry()
+        return lastTelemetrySample() ?? (t, Date())
+    }
+
+    /// A full probe (with reconnect / mDNS discovery) for refresh=true status reads.
+    func freshTelemetrySync() -> (telemetry: PixelTelemetry, sampledAt: Date) {
+        let t = probeTelemetrySync(allowMDNS: true)
+        publishLatestTelemetry()
+        return lastTelemetrySample() ?? (t, Date())
+    }
+
+    /// Hands the newest sample to the menu bar on the main thread, so the icon follows probes made for agents.
+    private func publishLatestTelemetry() {
+        guard publishesTelemetry else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let s = self.lastTelemetrySample(), s.telemetry != self.telemetry else { return }
+            self.telemetry = s.telemetry
+            self.onMenuBarNeedsUpdate?()
+        }
+    }
+
+    /// Coalesces bursts of wake / USB events into one refresh after `delay` seconds (main thread only).
+    private func scheduleHotplugRefresh(delay: TimeInterval) {
+        guard !hotplugRefreshPending else { return }
+        hotplugRefreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            self.hotplugRefreshPending = false
+            self.refreshAll(autoConnect: true)
+        }
+    }
+
+    /// IOKit notifications for any USB device being attached or removed. The callbacks only schedule a
+    /// refresh; whether the device was the phone is decided by the normal adb probe.
+    private func startUsbHotplugObserver() {
+        guard usbNotifyPort == nil, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+        usbNotifyPort = port
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOServiceMatchingCallback = { refcon, iterator in
+            // Drain the iterator to re-arm the notification.
+            var obj = IOIteratorNext(iterator)
+            while obj != 0 {
+                IOObjectRelease(obj)
+                obj = IOIteratorNext(iterator)
+            }
+            guard let refcon = refcon else { return }
+            Unmanaged<PixelModel>.fromOpaque(refcon).takeUnretainedValue().scheduleHotplugRefresh(delay: 2.0)
+        }
+        for kind in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            var iterator: io_iterator_t = 0
+            let kr = IOServiceAddMatchingNotification(port, kind, IOServiceMatching("IOUSBHostDevice"), callback, refcon, &iterator)
+            guard kr == KERN_SUCCESS else { continue }
+            // Arm the notification without treating the devices already present as new.
+            var obj = IOIteratorNext(iterator)
+            while obj != 0 {
+                IOObjectRelease(obj)
+                obj = IOIteratorNext(iterator)
+            }
+            usbIterators.append(iterator)
+        }
+    }
+
+    private func stopUsbHotplugObserver() {
+        for it in usbIterators { IOObjectRelease(it) }
+        usbIterators.removeAll()
+        if let port = usbNotifyPort {
+            IONotificationPortDestroy(port)
+            usbNotifyPort = nil
+        }
+    }
+
+    private func probeTelemetryUncached(allowMDNS: Bool) -> PixelTelemetry {
         let cfg = currentConfig()
         guard let serial = resolveOrReconnectADB(allowMDNS: allowMDNS) else {
             var t = PixelTelemetry()

@@ -277,6 +277,8 @@
         "serial",
         "sessions",
         "tailscale_ip",
+        "telemetry_age_s",
+        "telemetry_ts_utc",
         "temp_c",
         "transport",
         "ts_utc",

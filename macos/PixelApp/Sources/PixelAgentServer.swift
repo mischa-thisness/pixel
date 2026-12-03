@@ -511,7 +511,8 @@ final class PixelAgentServer: @unchecked Sendable {
             stateLock.unlock()
             if isStopped { break }
 
-            let snap = buildStatusSnapshot(refresh: i == 0, includeNotifications: false)
+            // Each frame re-probes unless another reader sampled the device within the last few seconds.
+            let snap = buildStatusSnapshot(refresh: i == 0, includeNotifications: false, maxTelemetryAge: Self.sseTelemetryMaxAge)
             if let jsonData = try? JSONSerialization.data(withJSONObject: snap, options: []),
                let jsonStr = String(data: jsonData, encoding: .utf8),
                let frame = "event: status\ndata: \(jsonStr)\n\n".data(using: .utf8) {
@@ -596,9 +597,16 @@ final class PixelAgentServer: @unchecked Sendable {
 
     // MARK: - 12 Full Read/Write Tools
 
-    private func buildStatusSnapshot(refresh: Bool, includeNotifications: Bool) -> [String: Any] {
+    /// refresh=false reads reuse a telemetry sample at most this old (seconds); older ones are re-probed.
+    static let statusTelemetryMaxAge: TimeInterval = 10.0
+    static let sseTelemetryMaxAge: TimeInterval = 4.0
+
+    private func buildStatusSnapshot(refresh: Bool, includeNotifications: Bool,
+                                     maxTelemetryAge: TimeInterval = PixelAgentServer.statusTelemetryMaxAge) -> [String: Any] {
         guard let m = model else { return ["ok": false, "error": "model_unavailable"] }
-        let t = refresh ? m.probeTelemetrySync(allowMDNS: true) : m.telemetry
+        let sample = refresh ? m.freshTelemetrySync() : m.recentTelemetrySync(maxAge: maxTelemetryAge)
+        let t = sample.telemetry
+        let telemetryAge = (max(0, Date().timeIntervalSince(sample.sampledAt)) * 10.0).rounded() / 10.0
         let beam = m.probeBeamAudioSync()
         let desk = m.probeDeskPresenceSync()
         let cfg = m.currentConfig()
@@ -625,6 +633,8 @@ final class PixelAgentServer: @unchecked Sendable {
             "version": Self.serverVersion,
             "platform": "macos",
             "ts_utc": df.string(from: Date()),
+            "telemetry_ts_utc": df.string(from: sample.sampledAt),
+            "telemetry_age_s": telemetryAge,
             "connected": t.connected,
             "serial": t.serial,
             "transport": t.transportLabel,

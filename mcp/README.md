@@ -116,6 +116,7 @@ All three servers (`pixel mcp`, `PixelWin.exe --mcp`, `mcp/pixel_mcp.py`) return
 
 ### 4 Live Resources (`resources/read`)
 - `pixel://status` — Live unified device & session status JSON
+  (`telemetry_ts_utc` / `telemetry_age_s` give the time and age of the device sample: `refresh=true` always probes; `refresh=false`, this resource and each SSE frame reuse a sample at most 10 s old (4 s for SSE) and re-probe otherwise, also in standalone `pixel mcp` / `PixelWin.exe --mcp`)
 - `pixel://sessions` — Active scrcpy mirror / Flex Display / Webcam / Beam audio sessions
 - `pixel://devices` — Connected ADB USB & wireless endpoints
 - `pixel://config` — Current `~/.config/pixel/config.json` (tokens automatically redacted)
