@@ -1,6 +1,5 @@
-<!-- Copy to properties.xml (gitignored), paste the two values printed by
-     `sudo /usr/bin/python3 -I "/Library/Application Support/SovereignUnlock/unlock_daemon.py" --provision`,
-     set your Mac's tailnet URL, then build and sideload. Never commit properties.xml and never add a
+<!-- Copy to properties.xml (gitignored), paste the two values printed by the provisioning step of
+     unlock_daemon.py (see ../../README.md), set your Mac's tailnet URL, then build and sideload. Never commit properties.xml and never add a
      settings.xml for these properties. -->
 <resources>
     <properties>
