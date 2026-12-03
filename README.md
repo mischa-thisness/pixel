@@ -185,8 +185,9 @@ pixel/
 │   │   ├── boot/                 # Termux:Boot sshd launcher (wake lock opt-in: PIXEL_WAKE_LOCK=1)
 │   │   ├── shortcuts/            # Termux:Widget home-screen actions
 │   │   ├── tasker/               # Termux:Tasker automation entrypoints
-│   │   ├── update.sh             # Zero-exposure Termux updater (read-only deploy key, secret-safe)
-│   │   ├── install-autoupdate.sh # Termux deploy-key bootstrap (on-demand; --periodic = JobScheduler)
+│   │   ├── update.sh             # Zero-exposure Termux updater (HTTPS, secret-safe)
+│   │   ├── install-autoupdate.sh # Termux bootstrap over HTTPS (on-demand; --periodic = JobScheduler)
+│   │   ├── github_known_hosts    # GitHub's pinned SSH host keys (only for PIXEL_REPO_SSH=1)
 │   │   └── termux.properties.example
 │   └── setup/                    # Provisioning helpers (finish_pixel_install.sh, linux-setup.sh,
 │                                 # ai-voice-bridge/voice_bridge.py, legacy-sovereign-unlock/)
@@ -292,6 +293,9 @@ The phone side is built to let Android deep-sleep:
 - **Updates are on demand** (`mesh update`, the *10 Update All Devices* widget, or Termux:Tasker `update-mesh.sh`). For a background check, run `install-autoupdate.sh --periodic` (every 6 h, or `--periodic=HOURS`): it uses `termux-job-scheduler` (Termux:API app required) and only runs on an unmetered network while charging.
 - **The Termux wake lock is opt-in.** Without it sshd may not answer while the phone dozes (this affects the Termux SSH clipboard tier). Set `PIXEL_WAKE_LOCK=1` in `~/.config/pixel-mesh/config.env` to hold it from boot, or hold it only while charging with a Tasker *Power: Any* profile that runs `~/.termux/tasker/wake-lock.sh` (exit task `wake-unlock.sh`).
 - **`android/setup/finish_pixel_install.sh` exempts only Termux, Tasker and Tailscale from Doze.** List more apps with `PIXEL_DOZE_EXEMPT_PACKAGES="pkg1 pkg2"`.
+- **No GitHub key is needed.** The repository is public, so the installer clones it and the updater fetches it over HTTPS. For a fork set `PIXEL_REPO_SLUG=owner/repo` (environment or `config.env`). Only for a private fork set `PIXEL_REPO_SSH=1`: the installer then creates a read-only deploy key for you to add to that repository, and SSH checks GitHub's host key strictly against [`android/termux/github_known_hosts`](android/termux/github_known_hosts) instead of trusting whatever answers the first connection.
+
+**Upgrading (transport):** earlier installers cloned over SSH with a deploy key that only the repository owner could add, and accepted GitHub's host key on first use. The next update (or a re-run of `install-autoupdate.sh`) switches such a checkout's `origin` to `https://github.com/<owner>/<repo>.git` when that URL is reachable, unless `PIXEL_REPO_SSH=1` is set; afterwards remove the deploy key from the repository's *Settings → Deploy keys* and delete `~/.ssh/id_ed25519_pixel_ro*` on the phone.
 
 **Upgrading:** earlier versions polled GitHub from cron every 10 minutes, held a wake lock permanently and exempted 11 apps from Doze. The first update after this change removes the cron entry and releases the wake lock once (unless `PIXEL_WAKE_LOCK=1` is set); re-run `finish_pixel_install.sh` to drop the extra Doze exemptions.
 

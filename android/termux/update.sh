@@ -24,6 +24,8 @@ STATE_FILE="${STATE_DIR}/state.json"
 LOG_FILE="${STATE_DIR}/update.log"
 LOCK_DIR="${TMPDIR:-${PREFIX_DIR}/tmp}/pixel-updater.lock"
 DEPLOY_KEY="${HOME}/.ssh/id_ed25519_pixel_ro"
+KNOWN_HOSTS="${SCRIPT_DIR}/github_known_hosts"
+export GIT_TERMINAL_PROMPT=0
 # Release branch to deploy (`stable` is fast-forwarded by CI only after every job passed on main).
 # PIXEL_UPDATE_BRANCH=main follows every push again (not recommended).
 BRANCH="${PIXEL_UPDATE_BRANCH:-stable}"
@@ -35,10 +37,6 @@ DEPLOY_BRANCHES=("$BRANCH" "$FALLBACK_BRANCH")
 ALLOWED_SIGNERS="${PIXEL_UPDATE_ALLOWED_SIGNERS:-${HOME}/.config/pixel/allowed_signers}"
 
 mkdir -p "$STATE_DIR" "$(dirname "$LOCK_DIR")"
-
-if [[ -f "$DEPLOY_KEY" ]]; then
-  export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8"
-fi
 
 # Rotate log at 512 KB
 if [[ -f "$LOG_FILE" ]]; then
@@ -139,11 +137,49 @@ migrate_legacy_power() {
   : > "$marker"
 }
 
+MESH_ENV="${PIXEL_MESH_ENV:-${HOME}/.config/pixel-mesh/config.env}"
+
+# Value of KEY from the environment, else from config.env (last assignment, quotes stripped).
+mesh_env_value() {
+  local key="$1" val
+  val="${!key:-}"
+  if [[ -z "$val" && -f "$MESH_ENV" ]]; then
+    val="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$MESH_ENV" 2>/dev/null | tail -n 1 |
+      sed -e 's/^[^=]*=//' -e 's/[[:space:]]#.*$//' -e "s/[\"'[:space:]]//g" || true)"
+  fi
+  printf '%s' "$val"
+}
+
+# The repository is public, so it is fetched over HTTPS. Checkouts made by earlier installers fetch
+# over SSH with a deploy key and trust-on-first-use host keys: switch those to HTTPS when that URL
+# works (a private fork keeps SSH), unless PIXEL_REPO_SSH=1. SSH remotes that stay are checked
+# strictly against GitHub's published host keys in android/termux/github_known_hosts.
+configure_transport() {
+  local origin slug https
+  origin="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
+  [[ "$origin" =~ ^(git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$ ]] || return 0
+  slug="${BASH_REMATCH[2]%.git}"
+  case "$(mesh_env_value PIXEL_REPO_SSH)" in
+    1|true|TRUE|yes|on) ;;
+    *)
+      https="https://github.com/${slug}.git"
+      if GIT_TERMINAL_PROMPT=0 git ls-remote "$https" HEAD >/dev/null 2>&1; then
+        git -C "$REPO_DIR" remote set-url origin "$https"
+        log "switched origin from SSH to ${https}; the deploy key is no longer used (remove it on GitHub and delete ${DEPLOY_KEY})"
+        return 0
+      fi ;;
+  esac
+  local opts="-o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o UserKnownHostsFile='${KNOWN_HOSTS}'"
+  [[ -f "$DEPLOY_KEY" ]] && opts="-i '${DEPLOY_KEY}' -o IdentitiesOnly=yes ${opts}"
+  export GIT_SSH_COMMAND="ssh ${opts}"
+}
+
 if ! acquire_lock; then
   exit 0
 fi
 trap 'rm -rf "$LOCK_DIR"' EXIT
 migrate_legacy_power
+configure_transport
 
 cd "$REPO_DIR"
 LOCAL_SHA="$(git rev-parse HEAD)"
