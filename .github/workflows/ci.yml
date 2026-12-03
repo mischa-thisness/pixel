@@ -62,6 +62,7 @@ jobs:
           python3 -m py_compile android/termux/bin/mesh
           python3 -m py_compile android/setup/ai-voice-bridge/voice_bridge.py
           python3 -m py_compile android/setup/legacy-sovereign-unlock/unlock_daemon.py
+          python3 -m py_compile packaging/release.py
           python3 -m json.tool config/config.example.json >/dev/null
           python3 -c '
           import plistlib
@@ -73,6 +74,10 @@ jobs:
 
       - name: Run Python MCP Server Isolated Self-Test
         run: python3 mcp/pixel_mcp.py --self-test
+
+      # The release workflow refuses a tag whose version differs from any component's; catch it before tagging.
+      - name: Release helpers self-test (component versions agree, SHA256SUMS format)
+        run: python3 packaging/release.py --self-test
 
       # The same JSON-RPC script runs against `Pixel mcp` (macos-build) and `PixelWin.exe --mcp` (windows-build).
       - name: MCP contract test (Python stdio server vs tests/contract/golden.json)

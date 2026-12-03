@@ -8,7 +8,9 @@ param(
     [switch]$RestartTray,
     [switch]$StageOnly,
     # Leave PixelWin.exe.bak in place so update.ps1 can restore it if the restarted tray fails its health check.
-    [switch]$KeepBackup
+    [switch]$KeepBackup,
+    # Bundle the .NET runtime into PixelWin.exe (release builds), so users need no .NET 8 Desktop Runtime.
+    [switch]$SelfContained
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,8 +26,13 @@ if (Test-Path $stageDir) {
     Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
 }
 
+$selfContainedArgs = @('--self-contained', 'false')
+if ($SelfContained) {
+    # Compression roughly halves the bundled runtime's size; it applies only to self-contained bundles.
+    $selfContainedArgs = @('--self-contained', 'true', '-p:EnableCompressionInSingleFile=true')
+}
 & dotnet publish (Join-Path $projectDir 'PixelWin.csproj') `
-    -c Release -r win-x64 --self-contained false `
+    -c Release -r win-x64 @selfContainedArgs `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
     -o $stageDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }

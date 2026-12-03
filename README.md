@@ -157,6 +157,8 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth, and self-test 
 ```text
 pixel/
 ├── .github/workflows/ci.yml      # .NET 8 WPF build, cross-OS parity, MCP self-test & PII hygiene CI
+├── .github/workflows/release.yml # Tag-triggered release: universal Pixel.app, PixelWin.exe, SHA256SUMS, provenance
+├── packaging/release.py          # Release helpers (tag/version check, SHA256SUMS)
 ├── mcp/
 │   ├── pixel_mcp.py              # Universal zero-dependency Python 3.9+ stdio & HTTP MCP server
 │   └── README.md                 # MCP client configs, 12 tools, REST/SSE API & guardrails
@@ -206,7 +208,7 @@ pixel/
 
 | Platform | Required | Optional |
 |---|---|---|
-| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `Hammerspoon`, `Beam.app`, `WarpKM`, `DeskPresence`, Raycast |
+| **macOS** | macOS 14+ (Apple silicon or Intel), Xcode Command Line Tools (`swiftc`) to build from source, `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `Hammerspoon`, `Beam.app`, `WarpKM`, `DeskPresence`, Raycast |
 | **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build), `adb` (platform-tools 31+), `scrcpy` 5.0+ | Python 3.9+, `BeamWin`, `WarpKMWin`, `DeskPresence`, Raycast |
 | **Linux / Headless** | Python 3.9+ (stdlib only), `adb` (platform-tools 31+) | `scrcpy` 5.0+, KDE Connect / GSConnect |
 | **Android** | Android 11+ with USB or Wireless Debugging enabled | Termux (`F-Droid`), Termux:Widget, Termux:Boot, Tasker, Tailscale |
@@ -309,6 +311,26 @@ Once that file exists (or the path in `PIXEL_UPDATE_ALLOWED_SIGNERS`), the macOS
 
 The Termux updater installs only the files listed in [`android/termux/install-manifest.txt`](android/termux/install-manifest.txt) (CI checks that it matches the tracked scripts), and a `bin/` entry never replaces an existing command in `$PREFIX/bin` that the updater did not install itself (recorded in `~/.local/state/pixel-updater/installed-bin.txt`; `mesh` from earlier versions is accepted). New scripts under `android/termux/` must be added to the manifest.
 
+
+#### Release builds and verifying downloads
+Pushing a `vMAJOR.MINOR.PATCH` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml) (or start it from the Actions tab with an existing tag). It refuses a tag that differs from the versions in `PixelWin.csproj`, `Info.plist` and `pixel_mcp.py`, then builds:
+
+- `Pixel-<version>-macos-universal.zip`: `Pixel.app` for Apple silicon and Intel (`build.sh --stage-only --universal`), hardened runtime, signed with your Developer ID and notarized + stapled when the secrets below exist, otherwise ad-hoc signed.
+- `PixelWin-<version>-win-x64.exe`: self-contained single file (`build.ps1 -StageOnly -SelfContained`, no .NET runtime needed), Authenticode-signed when the secrets below exist.
+- `SHA256SUMS` and a [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for every asset.
+
+The assets go to a **draft** GitHub release that you review and publish; set the repository variable `PIXEL_RELEASE_PUBLISH=1` to publish directly. The release notes state which assets are signed and notarized. To verify a download: compare `shasum -a 256 <file>` (Windows: `Get-FileHash <file> -Algorithm SHA256`) with `SHA256SUMS`, and run `gh attestation verify <file> --repo mischa-thisness/pixel`, which proves the file was built by this repository's release workflow from the tagged commit.
+
+Signing is optional and switched on by repository secrets (Settings > Secrets and variables > Actions); without them the workflow still releases, with a warning. Set the variable `PIXEL_RELEASE_REQUIRE_SIGNING=1` to make missing signing fail the release instead.
+
+| Secret | Used for |
+|---|---|
+| `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD` | Base64 of your *Developer ID Application* certificate + private key exported as `.p12`, and its export password |
+| `MACOS_SIGN_IDENTITY` | The identity name, e.g. `Developer ID Application: Example Name (TEAMID1234)` |
+| `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | An App Store Connect API key (`.p8`, base64) with its key ID and issuer ID, for `notarytool` |
+| `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD` | Base64 of an Authenticode code-signing `.pfx` and its password (variable `PIXEL_WINDOWS_TIMESTAMP_URL` overrides the RFC 3161 timestamp server) |
+
+Local builds use the same options: `PIXEL_CODESIGN_IDENTITY="Developer ID Application: ..." ./macos/PixelApp/build.sh` signs with your identity instead of ad hoc, `--universal` builds both architectures, and `.uild.ps1 -SelfContained` bundles the .NET runtime. **Upgrading:** `build.sh` now signs with the hardened runtime and `macos/PixelApp/Pixel.entitlements` (Apple events only, for the Termux SSH button that drives Terminal) and builds for the Mac's own architecture, so Intel Macs can build it too. The first time the rebuilt app opens the SSH session in Terminal, macOS may ask again whether Pixel may control Terminal. The auto-updaters still build from source; they do not download release assets yet.
 ---
 
 ## Configuration (`~/.config/pixel/config.json`)

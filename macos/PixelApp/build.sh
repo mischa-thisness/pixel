@@ -3,13 +3,20 @@ set -euo pipefail
 
 STAGE_ONLY=0
 KEEP_BACKUP=0
+UNIVERSAL=0
 for arg in "$@"; do
   case "$arg" in
     --stage-only) STAGE_ONLY=1 ;;
     # Leave Pixel.app.prev in place so update.sh can restore it if the relaunched app fails its health check.
     --keep-backup) KEEP_BACKUP=1 ;;
+    # arm64 + x86_64 in one binary (release builds); the default is this Mac's architecture only.
+    --universal) UNIVERSAL=1 ;;
   esac
 done
+
+# Signing identity: unset = ad-hoc ("-"). Set PIXEL_CODESIGN_IDENTITY to a "Developer ID Application: ..."
+# identity in your keychain for a stable, notarizable signature. Both use the hardened runtime.
+CODESIGN_IDENTITY="${PIXEL_CODESIGN_IDENTITY:--}"
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_BUNDLE="/Applications/Pixel.app"
@@ -20,19 +27,37 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 
 mkdir -p "$BUILD_OUT"
 
-echo "==> 1. Compiling native arm64 Pixel.app..."
-swiftc -O -whole-module-optimization \
-  -target arm64-apple-macosx14.0 \
-  -sdk "$SDK_PATH" \
-  -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
-  "${PROJECT_DIR}/Sources/PixelValidation.swift" \
-  "${PROJECT_DIR}/Sources/PixelPreflight.swift" \
-  "${PROJECT_DIR}/Sources/PixelEngine.swift" \
-  "${PROJECT_DIR}/Sources/PixelIpcServer.swift" \
-  "${PROJECT_DIR}/Sources/PixelAgentServer.swift" \
-  "${PROJECT_DIR}/Sources/PixelMenuUI.swift" \
-  "${PROJECT_DIR}/Sources/main.swift" \
-  -o "${BUILD_OUT}/Pixel"
+if [[ "$UNIVERSAL" -eq 1 ]]; then
+  ARCHS=(arm64 x86_64)
+elif [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
+  ARCHS=(arm64)   # Apple silicon, also from a Rosetta shell
+else
+  ARCHS=(x86_64)
+fi
+
+echo "==> 1. Compiling native ${ARCHS[*]} Pixel.app..."
+ARCH_BINARIES=()
+for arch in "${ARCHS[@]}"; do
+  swiftc -O -whole-module-optimization \
+    -target "${arch}-apple-macosx14.0" \
+    -sdk "$SDK_PATH" \
+    -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
+    "${PROJECT_DIR}/Sources/PixelValidation.swift" \
+    "${PROJECT_DIR}/Sources/PixelPreflight.swift" \
+    "${PROJECT_DIR}/Sources/PixelEngine.swift" \
+    "${PROJECT_DIR}/Sources/PixelIpcServer.swift" \
+    "${PROJECT_DIR}/Sources/PixelAgentServer.swift" \
+    "${PROJECT_DIR}/Sources/PixelMenuUI.swift" \
+    "${PROJECT_DIR}/Sources/main.swift" \
+    -o "${BUILD_OUT}/Pixel-${arch}"
+  ARCH_BINARIES+=("${BUILD_OUT}/Pixel-${arch}")
+done
+if [[ "${#ARCH_BINARIES[@]}" -gt 1 ]]; then
+  lipo -create "${ARCH_BINARIES[@]}" -output "${BUILD_OUT}/Pixel"
+else
+  cp "${ARCH_BINARIES[0]}" "${BUILD_OUT}/Pixel"
+fi
+rm -f "${ARCH_BINARIES[@]}"
 
 echo "==> 2. Generating vector AppIcon.icns..."
 ICON_TMP="$(mktemp -d)"
@@ -94,7 +119,7 @@ SWIFT
 iconutil -c icns "$ICONSET" -o "${BUILD_OUT}/AppIcon.icns"
 rm -rf "$ICON_TMP"
 
-echo "==> 3. Staging & signing ${STAGED_BUNDLE}..."
+echo "==> 3. Staging & signing ${STAGED_BUNDLE} (identity: ${CODESIGN_IDENTITY})..."
 rm -rf "$STAGED_BUNDLE"
 mkdir -p "${STAGED_BUNDLE}/Contents/MacOS" "${STAGED_BUNDLE}/Contents/Resources"
 cp "${BUILD_OUT}/Pixel" "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
@@ -102,7 +127,14 @@ cp "${PROJECT_DIR}/Info.plist" "${STAGED_BUNDLE}/Contents/Info.plist"
 cp "${BUILD_OUT}/AppIcon.icns" "${STAGED_BUNDLE}/Contents/Resources/AppIcon.icns"
 chmod +x "${STAGED_BUNDLE}/Contents/MacOS/Pixel"
 
-codesign --force --deep --sign - --identifier "us.thisness.pixelapp" "$STAGED_BUNDLE"
+# Hardened runtime: no DYLD_* injection or unsigned libraries. The entitlements only allow the Apple
+# events that the Termux SSH button sends to Terminal through osascript.
+SIGN_ARGS=(--force --options runtime --entitlements "${PROJECT_DIR}/Pixel.entitlements" --identifier "us.thisness.pixelapp")
+if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+  SIGN_ARGS+=(--timestamp)
+fi
+codesign "${SIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$STAGED_BUNDLE"
+codesign --verify --strict --verbose=1 "$STAGED_BUNDLE"
 "${STAGED_BUNDLE}/Contents/MacOS/Pixel" --help >/dev/null
 
 if [[ "$STAGE_ONLY" -eq 1 ]]; then

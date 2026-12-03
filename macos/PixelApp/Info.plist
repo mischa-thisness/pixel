@@ -26,5 +26,7 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Pixel asks Terminal to open the Termux SSH session when you choose it in the menu.</string>
 </dict>
 </plist>
