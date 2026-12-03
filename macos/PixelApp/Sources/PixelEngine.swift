@@ -2085,7 +2085,8 @@ final class PixelModel: ObservableObject {
     /// failure. Keep identical to pixel_mcp.py parse_portal_clipboard / PixelEngine.cs.
     static func parsePortalClipboard(_ out: String) -> String? {
         var text = out
-        while let last = text.last, last == "\n" || last == "\r" { text.removeLast() }
+        // isNewline, not == "\n": Swift treats "\r\n" as one Character that equals neither "\n" nor "\r".
+        while let last = text.last, last.isNewline { text.removeLast() }
         guard let start = text.range(of: "Bundle[{"), text.hasSuffix("}]") else { return nil }
         let innerEnd = text.index(text.endIndex, offsetBy: -2)
         guard start.upperBound <= innerEnd else { return nil }
