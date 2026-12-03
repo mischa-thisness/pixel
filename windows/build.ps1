@@ -17,6 +17,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 compatible (update.ps1 runs it from powershell.exe): keep this file ASCII-only, because 5.1
+# reads a BOM-less script as ANSI, and run native commands that may write to stderr without letting 'Stop' end it.
 # Stop-PixelTray / Move-PixelExeAside: stop the tray but not `PixelWin.exe --mcp` servers or CLI calls.
 . (Join-Path $PSScriptRoot 'tray-process.ps1')
 $projectDir = Join-Path $PSScriptRoot 'PixelWin'
@@ -59,7 +61,7 @@ if ($StageOnly) {
 
 if ($RestartTray) {
     Write-Host "==> Stopping \PixelWin-Tray ..."
-    schtasks /End /TN "\PixelWin-Tray" 2>$null | Out-Null
+    [void](Invoke-PixelTrayTask '/End')
     Stop-PixelTray
     Start-Sleep -Milliseconds 450
 }
@@ -81,7 +83,7 @@ try {
     }
 }
 catch {
-    Write-Warning "Swap failed ($($_.Exception.Message)) — rolling back PixelWin.exe"
+    Write-Warning "Swap failed ($($_.Exception.Message)) - rolling back PixelWin.exe"
     if (Test-Path $backupExe) {
         Copy-Item -Path $backupExe -Destination $liveExe -Force -ErrorAction SilentlyContinue
     }
@@ -93,8 +95,7 @@ Write-Host "==> Run '$liveExe doctor' to check adb, scrcpy (>= 5.0) and the phon
 
 if ($RestartTray) {
     Write-Host "==> Restarting \PixelWin-Tray ..."
-    schtasks /Run /TN "\PixelWin-Tray" 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Invoke-PixelTrayTask '/Run')) {
         Start-Process -FilePath $liveExe -ArgumentList '--tray' -WindowStyle Hidden
     }
     Start-Sleep -Milliseconds 900

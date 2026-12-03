@@ -50,6 +50,21 @@ function Stop-PixelTray {
     }
 }
 
+# Runs `schtasks <Action> /TN \PixelWin-Tray` and returns $true when it succeeded. That task exists only when
+# Start at Login was turned on from an elevated process (otherwise the HKCU Run key starts the tray), and under
+# $ErrorActionPreference = 'Stop' Windows PowerShell 5.1 turns the error schtasks then writes to stderr into a
+# terminating error, so a missing task would abort the deploy. Callers fall back to starting the exe themselves.
+function Invoke-PixelTrayTask([ValidateSet('/End', '/Run')][string]$Action) {
+    $ErrorActionPreference = 'Continue'
+    try {
+        & schtasks.exe $Action /TN '\PixelWin-Tray' 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+}
+
 # Renames $Path to $Destination (replacing it when possible); $true on success or when $Path does not exist.
 # A running exe cannot be overwritten or deleted but can be renamed, and an MCP stdio server or CLI call still
 # running from it is unaffected, so the deploy swaps PixelWin.exe this way instead of copying over it.

@@ -13,6 +13,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The scheduled task and the apps run this with Windows PowerShell 5.1 (powershell.exe): keep this file ASCII-only,
+# because 5.1 reads a BOM-less script as ANSI, and run native commands that may write to stderr through
+# Invoke-NativeQuiet or Invoke-GitLogged, because under 'Stop' 5.1 turns a redirected stderr line into a
+# terminating error that would skip the offline / failed state below.
 # Test-PixelTrayRunning / Stop-PixelTray: the tray only, never `PixelWin.exe --mcp` servers or CLI calls.
 . (Join-Path $PSScriptRoot 'tray-process.ps1')
 
@@ -43,6 +47,13 @@ function Write-Log([string]$Message) {
     $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     $line = "[$ts] $Message"
     Add-Content -Path $logFile -Value $line -Encoding UTF8
+}
+
+# Runs a native command (redirect its stderr inside the block) under 'Continue' and returns its stdout lines;
+# $LASTEXITCODE is set as usual.
+function Invoke-NativeQuiet([scriptblock]$Command) {
+    $ErrorActionPreference = 'Continue'
+    & $Command
 }
 
 function Read-State {
@@ -88,8 +99,7 @@ function Write-State(
 }
 
 function Start-PixelTray {
-    schtasks /Run /TN "\PixelWin-Tray" 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Invoke-PixelTrayTask '/Run')) {
         Start-Process -FilePath $liveExe -ArgumentList '--tray' -WindowStyle Hidden
     }
 }
@@ -126,7 +136,7 @@ if (-not $createdNew) {
 try {
     Push-Location $repoDir
     try {
-        $localSha = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+        $localSha = (Invoke-NativeQuiet { & git rev-parse HEAD 2>$null } | Out-String).Trim()
         if (-not $localSha) { throw "Failed to read git HEAD in $repoDir" }
 
         $prevState     = Read-State
@@ -218,12 +228,8 @@ try {
         }
 
         if ($signedMode) {
-            $lsOk = $true
-            $lsLines = @()
-            try {
-                $lsLines = @(& git ls-remote --tags origin 'refs/tags/v*' 2>$null)
-                $lsOk = ($LASTEXITCODE -eq 0)
-            } catch { $lsOk = $false }
+            $lsLines = @(Invoke-NativeQuiet { & git ls-remote --tags origin 'refs/tags/v*' 2>$null })
+            $lsOk = ($LASTEXITCODE -eq 0)
             if (-not $lsOk) {
                 Write-Log "offline or git ls-remote failed (local=$($localSha.Substring(0,7)))"
                 Write-State 'offline' $localSha '' $deployedSha $pending $lastFailedSha 'git ls-remote unreachable' ''
@@ -254,7 +260,7 @@ try {
             $releaseLabel = "tag $releaseTag"
         } else {
             # Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
-            $lsLines = @(& git ls-remote origin "refs/heads/$branch" "refs/heads/$fallbackBranch" 2>$null)
+            $lsLines = @(Invoke-NativeQuiet { & git ls-remote origin "refs/heads/$branch" "refs/heads/$fallbackBranch" 2>$null })
             if (-not ($lsLines | Where-Object { $_ })) {
                 Write-Log "offline or git ls-remote failed (local=$($localSha.Substring(0,7)))"
                 Write-State 'offline' $localSha '' $deployedSha $pending $lastFailedSha 'git ls-remote unreachable' ''
@@ -352,9 +358,9 @@ try {
         $baseSha = $deployedSha
 
         # Protect local uncommitted work, and never build it (also not when HEAD already is the release commit)
-        $dirty = (& git status --porcelain 2>$null | Out-String).Trim()
+        $dirty = (Invoke-NativeQuiet { & git status --porcelain 2>$null } | Out-String).Trim()
         if ($dirty) {
-            Write-Log "dirty working tree in $repoDir — skipping auto-update"
+            Write-Log "dirty working tree in $repoDir - skipping auto-update"
             Write-State 'dirty_skipped' $localSha $remoteSha $deployedSha $pending $lastFailedSha 'Local uncommitted changes present' ''
             Write-Output 'Skipped auto-update: local working tree has uncommitted changes.'
             exit 1
@@ -383,14 +389,13 @@ try {
             # Re-check now that the release commit is present locally (local commits not on the release ref).
             $blocker = Get-DeployBlocker
             if ($blocker) { Exit-BranchSkipped $blocker }
-            & git merge --ff-only --quiet $remoteSha 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
+            if ((Invoke-GitLogged @('merge', '--ff-only', '--quiet', $remoteSha)) -ne 0) {
                 Write-Log "fast-forward to $($remoteSha.Substring(0,7)) failed"
                 Write-State 'failed' $localSha $remoteSha $deployedSha $pending $remoteSha 'git merge --ff-only failed' ''
                 exit 1
             }
 
-            $localSha = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+            $localSha = (Invoke-NativeQuiet { & git rev-parse HEAD 2>$null } | Out-String).Trim()
             if ($localSha -ne $remoteSha) {
                 Write-Log "HEAD $($localSha.Substring(0,7)) is not the release commit $($remoteSha.Substring(0,7)) after fast-forward"
                 Write-State 'failed' $localSha $remoteSha $deployedSha $pending $remoteSha 'checkout did not land on the release commit' ''
@@ -399,9 +404,9 @@ try {
         }
 
         if ($baseSha -ne $localSha) {
-            & git cat-file -e "${baseSha}^{commit}" 2>$null
+            Invoke-NativeQuiet { & git cat-file -e "${baseSha}^{commit}" 2>$null } | Out-Null
             if ($LASTEXITCODE -eq 0) {
-                $changed = & git diff --name-only $baseSha $localSha 2>$null
+                $changed = Invoke-NativeQuiet { & git diff --name-only $baseSha $localSha 2>$null }
                 if ($changed | Where-Object { $_ -match '^windows/' }) {
                     $needsWinBuild = $true
                 }
@@ -416,7 +421,7 @@ try {
 
         if (-not $needsWinBuild) {
             $nowUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-            Write-Log "pulled $($localSha.Substring(0,7)) (no Windows changes — skipped rebuild)"
+            Write-Log "pulled $($localSha.Substring(0,7)) (no Windows changes - skipped rebuild)"
             Write-State 'up_to_date' $localSha $remoteSha $localSha $false '' '' $nowUtc
             Write-Output "Updated repo to $($localSha.Substring(0,7)) (no Windows rebuild needed)."
             exit 0
@@ -437,7 +442,7 @@ try {
                 Write-Output "Update $($localSha.Substring(0,7)) already staged (deferred while scrcpy is active)."
                 exit 0
             }
-            Write-Log "scrcpy is active — staging build for $($localSha.Substring(0,7)) and deferring restart"
+            Write-Log "scrcpy is active - staging build for $($localSha.Substring(0,7)) and deferring restart"
             try {
                 & $buildScript -StageOnly *>> $logFile
                 Write-State 'deferred_mirror_active' $localSha $remoteSha $deployedSha $true '' "Staged $($localSha.Substring(0,7)); waiting for mirror window to close" '' $localSha
@@ -475,7 +480,7 @@ try {
 
         if (-not (Test-TrayHealthy)) {
             Write-Log "health check failed for $($localSha.Substring(0,7)) (tray not answering); restoring previous PixelWin.exe"
-            schtasks /End /TN "\PixelWin-Tray" 2>$null | Out-Null
+            [void](Invoke-PixelTrayTask '/End')
             Stop-PixelTray
             Start-Sleep -Milliseconds 450
             if (Test-Path $backupExe) {

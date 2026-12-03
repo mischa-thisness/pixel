@@ -339,6 +339,19 @@ jobs:
         shell: pwsh
         run: ./windows/build.ps1 -StageOnly
 
+      # The updater task and the apps start update.ps1 / build.ps1 with powershell.exe (5.1), which reads a
+      # BOM-less script as ANSI: a non-ASCII character such as an em dash can break the parse there only.
+      - name: Windows PowerShell 5.1 parses every .ps1
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in (git ls-files '*.ps1')) {
+            $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$e)
+            if ($e) { $bad = 1; $e | ForEach-Object { Write-Host "${f}:$($_.Extent.StartLineNumber): $($_.Message)" } }
+          }
+          exit $bad
+
       - name: Run the published PixelWin.exe (help, status --json)
         shell: pwsh
         timeout-minutes: 5
