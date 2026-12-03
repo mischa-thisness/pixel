@@ -28,21 +28,38 @@ def find_chrome_audio_pid() -> str:
     return pids[0]
 
 
-def check_local_readiness() -> None:
+def check_local_readiness() -> bool:
+    """Print the readiness report. Returns False when a required component is missing."""
     print("=== macOS M3 Pro AI Voice Bridge Readiness Check ===")
+    ready = True
+    found = {}
     for name, path in [
-        ("SwitchAudioSource", "/opt/homebrew/bin/SwitchAudioSource"),
+        ("SwitchAudioSource", shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"),
         ("audiotee", shutil.which("audiotee") or "/opt/homebrew/bin/audiotee"),
-        ("sox", "/opt/homebrew/bin/sox"),
-        ("ffmpeg", "/opt/homebrew/bin/ffmpeg"),
+        ("sox", shutil.which("sox") or "/opt/homebrew/bin/sox"),
+        ("ffmpeg", shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"),
     ]:
         exists = bool(path and os.path.exists(path))
+        found[name] = path if exists else None
+        ready = ready and exists
         print(f"  [{'OK' if exists else 'MISSING'}] {name}: {path}")
-    devs = subprocess.check_output(["/opt/homebrew/bin/SwitchAudioSource", "-a"], text=True)
-    has_bh2 = "BlackHole 2ch" in devs
-    has_bh16 = "BlackHole 16ch" in devs
-    print(f"  [{'OK' if has_bh2 else 'MISSING'}] CoreAudio BlackHole 2ch (Uplink AI -> voice.google.com Mic)")
-    print(f"  [{'OK' if has_bh16 else 'OPTIONAL'}] CoreAudio BlackHole 16ch (Alternative zero-TCC speaker tap)")
+    # The BlackHole devices are listed through SwitchAudioSource, so they cannot be checked without it.
+    devs = None
+    if found["SwitchAudioSource"]:
+        try:
+            devs = subprocess.check_output([found["SwitchAudioSource"], "-a"], text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"  [MISSING] Cannot list CoreAudio devices with SwitchAudioSource: {e}")
+            ready = False
+    else:
+        print("  [MISSING] CoreAudio BlackHole 2ch not checked (needs SwitchAudioSource: brew install switchaudio-osx)")
+        ready = False
+    if devs is not None:
+        has_bh2 = "BlackHole 2ch" in devs
+        has_bh16 = "BlackHole 16ch" in devs
+        ready = ready and has_bh2
+        print(f"  [{'OK' if has_bh2 else 'MISSING'}] CoreAudio BlackHole 2ch (Uplink AI -> voice.google.com Mic)")
+        print(f"  [{'OK' if has_bh16 else 'OPTIONAL'}] CoreAudio BlackHole 16ch (Alternative zero-TCC speaker tap)")
     try:
         pid = find_chrome_audio_pid()
         print(f"  [OK] Chrome audio.mojom.AudioService PID: {pid}")
@@ -53,10 +70,14 @@ def check_local_readiness() -> None:
     print("  2. Stream raw L16 16kHz PCM directly to Gemini Live API (`gemini-2.5-flash-native-audio-preview-12-2025`) or LiveKit SIP.")
     caller_name = os.environ.get("VOICE_CALLER_NAME", "the user")
     print(f"  3. Mandatory CA/FCC disclosure prompt: 'Hi, I am an AI assistant calling on behalf of {caller_name}, and this call may be transcribed—is it okay if we continue?'")
+    return ready
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--check", action="store_true", help="Verify local macOS virtual audio + Chrome AudioService readiness")
+    ap.add_argument("--check", action="store_true",
+                    help="Verify local macOS virtual audio + Chrome AudioService readiness and exit 1 when a required "
+                         "component is missing (without --check the same report is printed and the exit code is 0)")
     args = ap.parse_args()
-    check_local_readiness()
+    ok = check_local_readiness()
+    sys.exit(0 if ok or not args.check else 1)
