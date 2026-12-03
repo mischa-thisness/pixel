@@ -619,7 +619,22 @@ public sealed class PixelEngine : IDisposable
             return (-1, ex.Message);
         }
 
-        string stderr = await stderrTask.ConfigureAwait(false);
+        // Same bound as RunProcessAsync: an adb server started by this call inherits the stderr pipe and keeps
+        // it open, so ReadToEnd may never finish after adb itself has exited.
+        string stderr = "";
+        try
+        {
+            stderr = await stderrTask.WaitAsync(OutputDrainAfterExit).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Log("[proc] adb exited, but its stderr pipe is still held open (a child process?); ignoring stderr");
+            _ = stderrTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        catch
+        {
+            // A read error: stderr is only used for the error text.
+        }
         return (proc.ExitCode, stderr.Trim());
     }
 
