@@ -1512,6 +1512,11 @@ final class PixelAgentServer: @unchecked Sendable {
                         results[alias] = ["ok": false, "error": "invalid_url", "hint": "Mesh host URLs must look like https://host[:port][/path] (no credentials, query or fragment)."]
                         continue
                     }
+                    if alias == "apollo" {
+                        // Apollo is a game-streaming web UI with no /v1/status: a probe would always fail.
+                        results[alias] = ["ok": NSNull(), "skipped": true, "note": "Apollo serves a web UI, not /v1/status; not probed.", "token_sent": false]
+                        continue
+                    }
                     let tokenAllowed = allowedOrigins.contains(parsedBase.origin)
                     if tokenAllowed && meshTok == nil { meshTok = Self.readMeshToken() }
                     let sendToken = tokenAllowed && !(meshTok ?? "").isEmpty

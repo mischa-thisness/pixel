@@ -1712,6 +1712,12 @@ public sealed class PixelAgentServer : IDisposable
                             results[kv.Key] = new { ok = false, error = "invalid_url", hint = "Mesh host URLs must look like https://host[:port][/path] (no credentials, query or fragment)." };
                             continue;
                         }
+                        if (kv.Key.Equals("apollo", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Apollo is a game-streaming web UI with no /v1/status: a probe would always fail.
+                            results[kv.Key] = new { ok = (bool?)null, skipped = true, note = "Apollo serves a web UI, not /v1/status; not probed.", token_sent = false };
+                            continue;
+                        }
                         bool sendToken = false;
                         if (allowedOrigins.Contains(origin))
                         {

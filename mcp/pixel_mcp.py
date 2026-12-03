@@ -145,12 +145,19 @@ def mesh_token_origins(cfg: Dict[str, Any]) -> frozenset:
     return frozenset(allowed)
 
 
+APOLLO_PROBE_NOTE = "Apollo serves a web UI, not /v1/status; not probed."
+
+
 def plan_mesh_probe(alias: str, url: Any, allowed_origins: frozenset) -> Dict[str, Any]:
     """Decide the exact probe URL for a mesh host and whether the bearer token may go with it."""
     parsed = parse_mesh_url(url)
     if not parsed:
         return {"ok": False, "error": "invalid_url", "hint": "Mesh host URLs must look like https://host[:port][/path] (no credentials, query or fragment)."}
     normalized, origin = parsed
+    if alias == "apollo":
+        # Apollo is a game-streaming web UI (usually a self-signed certificate on an IP address) with no
+        # /v1/status, so a probe would always report it as failing.
+        return {"ok": True, "skip": APOLLO_PROBE_NOTE, "url": normalized, "origin": origin, "send_token": False}
     probe_path = "/api/status" if alias == "bookcast" else "/v1/status"
     return {"ok": True, "url": normalized + probe_path, "origin": origin, "send_token": origin in allowed_origins}
 
@@ -1178,6 +1185,8 @@ def probe_mesh_host(plan: Dict[str, Any], mesh_tok: str, opener: urllib.request.
     """Run one planned status probe. The bearer token is attached only when the plan allows it."""
     if not plan.get("ok"):
         return {k: v for k, v in plan.items() if k in ("ok", "error", "hint")}
+    if plan.get("skip"):
+        return {"ok": None, "skipped": True, "note": plan["skip"], "token_sent": False}
     send_token = bool(plan["send_token"] and mesh_tok)
     hdrs = {"Accept": "application/json"}
     if send_token:
@@ -3537,7 +3546,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             results: Dict[str, Any] = {}
             opener = build_mesh_opener()
             for k, plan in plans.items():
-                if plan.get("ok") and os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+                if plan.get("ok") and not plan.get("skip") and os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
                     results[k] = {"ok": False, "error": "offline_selftest_mode", "token_sent": False}
                     continue
                 results[k] = probe_mesh_host(plan, mesh_tok, opener)
@@ -5189,6 +5198,12 @@ def run_self_test() -> int:
             assert plan_mesh_probe("primary", "https://h.example/base/", frozenset())["url"] == "https://h.example/base/v1/status"
             assert plan_mesh_probe("bookcast", "https://h.example", frozenset())["url"] == "https://h.example/api/status"
             assert plan_mesh_probe("primary", "https://user:pw@h.example", allowed_o)["error"] == "invalid_url"
+            # Apollo has no /v1/status: it is reported as skipped, never probed and never sent the token.
+            apollo_plan = plan_mesh_probe("apollo", "https://100.64.0.11:47990", frozenset({"https://100.64.0.11:47990"}))
+            assert apollo_plan["skip"] and apollo_plan["send_token"] is False, apollo_plan
+            assert probe_mesh_host(apollo_plan, "mesh-selftest-token", None) == {
+                "ok": None, "skipped": True, "note": APOLLO_PROBE_NOTE, "token_sent": False}
+            assert plan_mesh_probe("apollo", "https://user:pw@h.example", frozenset())["error"] == "invalid_url"
 
             # A real local listener: no Authorization header unless the plan allows it, and redirects are never followed
             seen: List[Tuple[str, Optional[str]]] = []
