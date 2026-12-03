@@ -74,7 +74,8 @@ internal static class PixelValidation
         or "agent_allow_file_transfer" or "agent_allow_camera" or "agent_allow_connection_changes"
         or "agent_allow_device_config" or "agent_allow_mesh_config" or "unredacted_notifications"
         or "agent_unredacted_notifications" or "agent_mask_notification_codes" or "agent_tool_profile"
-        or "transfer_dir" or "mesh_hosts" or "mesh_token_origins" or "adb_path" or "scrcpy_path";
+        or "transfer_dir" or "mesh_hosts" or "mesh_token_origins" or "adb_path" or "scrcpy_path"
+        or "tasker_auth" or "tasker_allow_lan";
 
     public const string GuardrailConfigHint =
         "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. " +
@@ -408,5 +409,129 @@ internal static class PixelValidation
     {
         string media = (value ?? "").Split(';', 2)[0].Trim().ToLowerInvariant();
         return media == "application/json" || (media.StartsWith("application/", StringComparison.Ordinal) && media.EndsWith("+json", StringComparison.Ordinal));
+    }
+
+    // -------------------------------------------------------------------------
+    // Tasker HTTP bridge transport (keep identical to tasker_hosts / tasker_auth_headers in
+    // mcp/pixel_mcp.py and PixelValidation.swift). The bridge is plain HTTP, so it only goes to
+    // tailscale_ip when that is an IP literal inside the Tailscale ranges (WireGuard-encrypted), and
+    // to lan_ip only when the user set tasker_allow_lan AND tasker_auth "hmac" and it is a private
+    // (RFC 1918 / ULA) IP literal. "bearer" (default) sends the token; "hmac" sends only a signature.
+    // -------------------------------------------------------------------------
+
+    public const string TaskerAuthScheme = "hmac-sha256-v1";
+
+    /// <summary>"bearer" when unset (legacy default), "bearer" or "hmac" when set, "hmac" for anything else.</summary>
+    public static string TaskerAuthMode(string? value)
+    {
+        string mode = (value ?? "").Trim().ToLowerInvariant();
+        if (mode.Length == 0) return "bearer";
+        return mode is "bearer" or "hmac" ? mode : "hmac";
+    }
+
+    /// <summary>Strict IPv4 dotted quad (no leading zeros) or IPv6 literal (no zone id) as bytes, else null.</summary>
+    internal static byte[]? ParseIpLiteral(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Contains('%')) return null;
+        if (value.Contains(':'))
+        {
+            if (!Ipv6Regex.IsMatch(value)
+                || !System.Net.IPAddress.TryParse(value, out var v6)
+                || v6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return null;
+            return v6.GetAddressBytes();
+        }
+        string[] parts = value.Split('.');
+        if (parts.Length != 4) return null;
+        var bytes = new byte[4];
+        for (int i = 0; i < 4; i++)
+        {
+            string p = parts[i];
+            if (p.Length == 0 || p.Length > 3 || (p.Length > 1 && p[0] == '0')) return null;
+            foreach (char c in p) if (c < '0' || c > '9') return null;
+            int v = int.Parse(p, System.Globalization.CultureInfo.InvariantCulture);
+            if (v > 255) return null;
+            bytes[i] = (byte)v;
+        }
+        return bytes;
+    }
+
+    private static bool InPrefix(byte[] addr, byte[] net, int bits)
+    {
+        if (addr.Length != net.Length) return false;
+        for (int i = 0; i < bits; i++)
+        {
+            int mask = 0x80 >> (i % 8);
+            if ((addr[i / 8] & mask) != (net[i / 8] & mask)) return false;
+        }
+        return true;
+    }
+
+    private static bool IsTailnetAddress(byte[] a) =>
+        InPrefix(a, new byte[] { 100, 64, 0, 0 }, 10)
+        || InPrefix(a, new byte[] { 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 48);
+
+    private static bool IsPrivateLanAddress(byte[] a) =>
+        InPrefix(a, new byte[] { 10, 0, 0, 0 }, 8)
+        || InPrefix(a, new byte[] { 172, 16, 0, 0 }, 12)
+        || InPrefix(a, new byte[] { 192, 168, 0, 0 }, 16)
+        || InPrefix(a, new byte[] { 0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 7);
+
+    private static string UrlHost(byte[] a)
+    {
+        string s = new System.Net.IPAddress(a).ToString();
+        return a.Length == 16 ? "[" + s + "]" : s;
+    }
+
+    /// <summary>URL host parts the Tasker tier may contact, in order (tailnet first).</summary>
+    public static List<string> TaskerHosts(string? tailscaleIp, string? lanIp, bool allowLan, string? authMode)
+    {
+        var hosts = new List<string>();
+        byte[]? ts = ParseIpLiteral((tailscaleIp ?? "").Trim());
+        if (ts != null && IsTailnetAddress(ts)) hosts.Add(UrlHost(ts));
+        if (allowLan && TaskerAuthMode(authMode) == "hmac")
+        {
+            byte[]? lan = ParseIpLiteral((lanIp ?? "").Trim());
+            if (lan != null && IsPrivateLanAddress(lan))
+            {
+                string h = UrlHost(lan);
+                if (!hosts.Contains(h)) hosts.Add(h);
+            }
+        }
+        return hosts;
+    }
+
+    /// <summary>
+    /// Auth headers for one Tasker request. "bearer" sends the token; "hmac" sends X-Pixel-Auth,
+    /// X-Pixel-Timestamp, X-Pixel-Nonce and X-Pixel-Signature = hex(HMAC-SHA256(token,
+    /// METHOD + "\n" + PATH + "\n" + TIMESTAMP + "\n" + NONCE + "\n" + hex(SHA256(body)))) and never
+    /// the token itself (lowercase hex, TIMESTAMP in Unix seconds).
+    /// Test vector: token "example-tasker-token", POST /clipboard/set, 1700000000,
+    /// nonce 00112233445566778899aabbccddeeff, body {"text": "hi"} gives
+    /// ce13c7ef586009e1df022600df2f05416266b2e5fcf4eb94c38d354da1490e6f.
+    /// </summary>
+    public static List<KeyValuePair<string, string>> TaskerAuthHeaders(
+        string token, string mode, string method, string path, byte[] body, long? timestamp = null, string? nonce = null)
+    {
+        var headers = new List<KeyValuePair<string, string>>();
+        if (string.IsNullOrEmpty(token)) return headers;
+        if (mode == "bearer")
+        {
+            headers.Add(new("Authorization", "Bearer " + token));
+            headers.Add(new("X-Token", token));
+            return headers;
+        }
+        string ts = (timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds()).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string nc = string.IsNullOrEmpty(nonce)
+            ? Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()
+            : nonce;
+        string bodyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(body)).ToLowerInvariant();
+        string msg = string.Join("\n", method.ToUpperInvariant(), path, ts, nc, bodyHash);
+        byte[] sig = System.Security.Cryptography.HMACSHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(token), System.Text.Encoding.UTF8.GetBytes(msg));
+        headers.Add(new("X-Pixel-Auth", TaskerAuthScheme));
+        headers.Add(new("X-Pixel-Timestamp", ts));
+        headers.Add(new("X-Pixel-Nonce", nc));
+        headers.Add(new("X-Pixel-Signature", Convert.ToHexString(sig).ToLowerInvariant()));
+        return headers;
     }
 }

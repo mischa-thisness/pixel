@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import hmac
 import http.client
 import http.server
@@ -470,6 +471,8 @@ USER_ONLY_CONFIG_KEYS = frozenset((
     "agent_tool_profile", "transfer_dir", "mesh_hosts", "mesh_token_origins",
     # Binary overrides choose which program runs: never agent-writable.
     "adb_path", "scrcpy_path",
+    # Tasker bridge transport: an agent must not be able to downgrade it.
+    "tasker_auth", "tasker_allow_lan",
 ))
 GUARDRAIL_CONFIG_HINT = (
     "Guardrail, token, notification-redaction, transfer-directory, mesh and binary-path keys are user-only. "
@@ -522,6 +525,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tailscale_dns": "",
     "adb_port": 5555,
     "tasker_port": 1821,
+    "tasker_auth": "bearer",
+    "tasker_allow_lan": False,
     "portal_http_port": 8080,
     "portal_ws_port": 8081,
     "termux_ssh_port": 8022,
@@ -557,7 +562,7 @@ CONFIG_KEY_TYPES: Dict[str, type] = {
     "agent_allow_connection_changes": bool, "agent_allow_device_config": bool, "agent_allow_mesh_config": bool,
     "agent_unredacted_notifications": bool, "agent_mask_notification_codes": bool, "agent_tool_profile": str,
     "transfer_dir": str, "mesh_hosts": dict, "mesh_token_origins": list,
-    "adb_path": str, "scrcpy_path": str,
+    "adb_path": str, "scrcpy_path": str, "tasker_auth": str, "tasker_allow_lan": bool,
 }
 # What every guardrail is set to when the config file cannot be trusted.
 FAIL_CLOSED_CONFIG: Dict[str, Any] = {
@@ -1007,6 +1012,74 @@ def load_tasker_token() -> str:
             except Exception:
                 pass
     return ""
+
+
+# Tasker HTTP bridge transport (keep identical to PixelValidation.cs / PixelValidation.swift).
+# The bridge is plain HTTP, so it is only used on an address where that is acceptable:
+#   - tailscale_ip, when it is an IP literal inside the Tailscale ranges (WireGuard-encrypted);
+#   - lan_ip, only when the user set "tasker_allow_lan": true AND "tasker_auth": "hmac", and it is
+#     a private (RFC 1918 / ULA) IP literal.
+# "tasker_auth": "bearer" (default, legacy) sends the token as Authorization / X-Token; "hmac" sends
+# only an HMAC-SHA256 signature over method, path, timestamp, nonce and body hash, so the token
+# never crosses the wire. Any other value is treated as "hmac".
+TASKER_AUTH_MODES = ("bearer", "hmac")
+TASKER_AUTH_SCHEME = "hmac-sha256-v1"
+TAILNET_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+PRIVATE_LAN_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"), ipaddress.ip_network("fc00::/7"),
+)
+
+
+def tasker_auth_mode(cfg: Dict[str, Any]) -> str:
+    raw = cfg.get("tasker_auth")
+    mode = raw.strip().lower() if isinstance(raw, str) else ""
+    if not mode:
+        return "bearer"
+    return mode if mode in TASKER_AUTH_MODES else "hmac"
+
+
+def _ip_literal(value: Any) -> Optional[Any]:
+    """Strict IPv4 dotted quad or IPv6 literal (no zone id, no hostname), else None."""
+    if not isinstance(value, str) or not value or "%" in value:
+        return None
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _url_host(addr: Any) -> str:
+    return f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+
+
+def tasker_hosts(cfg: Dict[str, Any]) -> List[str]:
+    """URL host parts the Tasker tier may contact, in order (tailnet first)."""
+    hosts: List[str] = []
+    ts = _ip_literal(str(cfg.get("tailscale_ip") or "").strip())
+    if ts is not None and any(ts in net for net in TAILNET_NETWORKS if net.version == ts.version):
+        hosts.append(_url_host(ts))
+    if cfg.get("tasker_allow_lan") is True and tasker_auth_mode(cfg) == "hmac":
+        lan = _ip_literal(str(cfg.get("lan_ip") or "").strip())
+        if lan is not None and any(lan in net for net in PRIVATE_LAN_NETWORKS if net.version == lan.version):
+            h = _url_host(lan)
+            if h not in hosts:
+                hosts.append(h)
+    return hosts
+
+
+def tasker_auth_headers(token: str, mode: str, method: str, path: str, body: bytes,
+                        timestamp: Optional[int] = None, nonce: Optional[str] = None) -> Dict[str, str]:
+    """Auth headers for one Tasker request. In hmac mode the token itself is never sent."""
+    if not token:
+        return {}
+    if mode == "bearer":
+        return {"Authorization": f"Bearer {token}", "X-Token": token}
+    ts = str(int(time.time()) if timestamp is None else int(timestamp))
+    nc = nonce or secrets.token_hex(16)
+    msg = "\n".join((method.upper(), path, ts, nc, hashlib.sha256(body).hexdigest()))
+    sig = hmac.new(token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {"X-Pixel-Auth": TASKER_AUTH_SCHEME, "X-Pixel-Timestamp": ts, "X-Pixel-Nonce": nc, "X-Pixel-Signature": sig}
 
 
 def mesh_token_path() -> Path:
@@ -2596,22 +2669,22 @@ def _termux_ssh(remote_cmd: str, stdin_text: Optional[str] = None, timeout: floa
 
 def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
-    hosts = [h for h in (str(cfg.get("tailscale_ip") or ""), str(cfg.get("lan_ip") or "")) if h]
     tasker_port = int(cfg.get("tasker_port") or 1821)
     tok = load_tasker_token()
-    for host in hosts:
+    mode = tasker_auth_mode(cfg)
+    body = json.dumps({"text": text}).encode("utf-8")
+    opener = build_mesh_opener()  # no proxy, no redirects: auth headers never leave the chosen host
+    for host in tasker_hosts(cfg):
         try:
             headers = {"Content-Type": "application/json"}
-            if tok:
-                headers["Authorization"] = f"Bearer {tok}"
-                headers["X-Token"] = tok
+            headers.update(tasker_auth_headers(tok, mode, "POST", "/clipboard/set", body))
             req = urllib.request.Request(
                 f"http://{host}:{tasker_port}/clipboard/set",
-                data=json.dumps({"text": text}).encode("utf-8"),
+                data=body,
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with opener.open(req, timeout=1.5) as resp:
                 if 200 <= resp.status < 300:
                     return True, {"ok": True, "tier": "tasker", "chars": len(text)}
         except Exception:
@@ -2636,17 +2709,15 @@ def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
 
 def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
-    hosts = [h for h in (str(cfg.get("tailscale_ip") or ""), str(cfg.get("lan_ip") or "")) if h]
     tasker_port = int(cfg.get("tasker_port") or 1821)
     tok = load_tasker_token()
-    for host in hosts:
+    mode = tasker_auth_mode(cfg)
+    opener = build_mesh_opener()  # no proxy, no redirects: auth headers never leave the chosen host
+    for host in tasker_hosts(cfg):
         try:
-            headers: Dict[str, str] = {}
-            if tok:
-                headers["Authorization"] = f"Bearer {tok}"
-                headers["X-Token"] = tok
+            headers = tasker_auth_headers(tok, mode, "GET", "/clipboard/get", b"")
             req = urllib.request.Request(f"http://{host}:{tasker_port}/clipboard/get", headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with opener.open(req, timeout=1.5) as resp:
                 if 200 <= resp.status < 300:
                     raw = resp.read().decode("utf-8", errors="replace").rstrip("\r\n")
                     if raw.lstrip().startswith("{"):
@@ -4192,7 +4263,33 @@ def run_self_test() -> int:
                 _TOOL_VERSION_CACHE.clear()
             bin_locked = call_tool("pixel_config", {"action": "set", "updates": {"adb_path": str(fake_adb), "scrcpy_path": "/tmp/scrcpy"}})
             assert sorted(bin_locked["rejected"]) == ["adb_path", "scrcpy_path"] and "user-only" in bin_locked["hint"], bin_locked
-            st_diag = call_tool("pixel_status", {"refresh": False, "diagnostics": True})
+
+            # Tasker bridge transport: tailnet-only by default, LAN only when opted in with hmac,
+            # IP literals only, and in hmac mode the token never appears in a header.
+            tk_locked = call_tool("pixel_config", {"action": "set", "updates": {"tasker_auth": "bearer", "tasker_allow_lan": True}})
+            assert sorted(tk_locked["rejected"]) == ["tasker_allow_lan", "tasker_auth"] and "user-only" in tk_locked["hint"], tk_locked
+            tk_base = {"tailscale_ip": "100.64.0.20", "lan_ip": "192.168.1.20"}
+            assert tasker_hosts(tk_base) == ["100.64.0.20"], tasker_hosts(tk_base)
+            assert tasker_hosts({**tk_base, "tasker_allow_lan": True}) == ["100.64.0.20"], "LAN needs hmac"
+            assert tasker_hosts({**tk_base, "tasker_allow_lan": True, "tasker_auth": "hmac"}) == ["100.64.0.20", "192.168.1.20"]
+            assert tasker_hosts({**tk_base, "tasker_allow_lan": "true", "tasker_auth": "hmac"}) == ["100.64.0.20"]
+            assert tasker_hosts({"tailscale_ip": "192.168.1.20"}) == [], "tailscale_ip outside the tailnet ranges"
+            assert tasker_hosts({"tailscale_ip": "my-phone.tailnet.ts.net"}) == [], "hostnames are not used"
+            assert tasker_hosts({"tailscale_ip": "fd7a:115c:a1e0::20"}) == ["[fd7a:115c:a1e0::20]"]
+            assert tasker_hosts({"lan_ip": "203.0.113.5", "tasker_allow_lan": True, "tasker_auth": "hmac"}) == [], "public LAN address"
+            assert [tasker_auth_mode({"tasker_auth": v}) for v in ("", " HMAC ", "bearer", "none")] == ["bearer", "hmac", "bearer", "hmac"]
+            assert tasker_auth_headers("", "hmac", "GET", "/clipboard/get", b"") == {}
+            assert tasker_auth_headers("example-tasker-token", "bearer", "GET", "/clipboard/get", b"")["X-Token"] == "example-tasker-token"
+            tk_h = tasker_auth_headers("example-tasker-token", "hmac", "POST", "/clipboard/set", b'{"text": "hi"}',
+                                       timestamp=1700000000, nonce="00112233445566778899aabbccddeeff")
+            # Shared test vector (same value in PixelValidation.cs / .swift and the README receiver notes).
+            assert tk_h["X-Pixel-Signature"] == "ce13c7ef586009e1df022600df2f05416266b2e5fcf4eb94c38d354da1490e6f", tk_h
+            assert tk_h["X-Pixel-Auth"] == "hmac-sha256-v1" and "example-tasker-token" not in json.dumps(tk_h)
+            assert "Authorization" not in tk_h and "X-Token" not in tk_h
+            tk_live = tasker_auth_headers("example-tasker-token", "hmac", "GET", "/clipboard/get", b"")
+            assert len(tk_live["X-Pixel-Nonce"]) == 32 and abs(int(tk_live["X-Pixel-Timestamp"]) - time.time()) < 5
+
+            st_diag =call_tool("pixel_status", {"refresh": False, "diagnostics": True})
             for key in ("adb_found", "adb_version", "scrcpy_found", "scrcpy_version", "min_scrcpy_version", "device_problem", "hint"):
                 assert key in st_diag["preflight"], key
             assert {c["id"] for c in st_diag["diagnostics"]["checks"]} >= {"config", "adb", "scrcpy", "device", "agent_api", "beam"}
@@ -5136,6 +5233,7 @@ def run_self_test() -> int:
             print("[PASS] tool profile: read_only by default and fail-closed; acting tools refused, reads allowed; user-only")
             print("[PASS] untrusted content: notification/clipboard/UI XML/command/mesh text returned in a labelled envelope")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
+            print("[PASS] Tasker bridge: tailnet IP only by default, LAN opt-in with hmac, signed requests never carry the token")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
             print("[PASS] captures: one exec-out call each, unique names, no partial files on failure, retention pruning")

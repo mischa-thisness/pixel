@@ -164,6 +164,14 @@ public sealed class PixelBridgeConfig
     [JsonPropertyName("tasker_port")]
     public int TaskerPort { get; set; } = 1821;
 
+    /// <summary>User-only: Tasker bridge auth, "bearer" (default, legacy) or "hmac" (signed requests; the token never crosses the wire).</summary>
+    [JsonPropertyName("tasker_auth")]
+    public string TaskerAuth { get; set; } = "bearer";
+
+    /// <summary>User-only: also use lan_ip for the Tasker bridge (plain HTTP). Only honoured with tasker_auth "hmac". Off by default.</summary>
+    [JsonPropertyName("tasker_allow_lan")]
+    public bool TaskerAllowLan { get; set; } = false;
+
     [JsonPropertyName("portal_http_port")]
     public int PortalHttpPort { get; set; } = 8080;
 

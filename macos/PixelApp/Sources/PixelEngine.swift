@@ -116,6 +116,10 @@ struct PixelBridgeConfig {
     var tailscaleDNS: String = ""
     var adbPort: Int = 5555
     var taskerPort: Int = 1821
+    /// User-only: Tasker bridge auth, "bearer" (default, legacy) or "hmac" (signed requests; the token never crosses the wire).
+    var taskerAuth: String = "bearer"
+    /// User-only: also use lan_ip for the Tasker bridge (plain HTTP). Only honoured with taskerAuth "hmac". Off by default.
+    var taskerAllowLan: Bool = false
     var portalHttpPort: Int = 8080
     var portalWsPort: Int = 8081
     var termuxSshPort: Int = 8022
@@ -341,6 +345,7 @@ final class PixelModel: ObservableObject {
         }
         _ = stopMirrorSync(killExternal: false)
         httpSession.invalidateAndCancel()
+        taskerSession.invalidateAndCancel()
     }
 
     func setCodec(_ codec: String) {
@@ -501,6 +506,8 @@ final class PixelModel: ObservableObject {
             if let dns = obj["tailscale_dns"] as? String { cfg.tailscaleDNS = Self.sanitizeConfigString("tailscale_dns", dns) }
             if let ap = obj["adb_port"] as? Int, ap > 0 { cfg.adbPort = ap }
             if let tp = obj["tasker_port"] as? Int, tp > 0 { cfg.taskerPort = tp }
+            if let ta = obj["tasker_auth"] as? String { cfg.taskerAuth = ta }
+            if let tl = obj["tasker_allow_lan"] as? Bool { cfg.taskerAllowLan = tl }
             if let ph = obj["portal_http_port"] as? Int, ph > 0 { cfg.portalHttpPort = ph }
             if let pw = obj["portal_ws_port"] as? Int, pw > 0 { cfg.portalWsPort = pw }
             if let sp = obj["termux_ssh_port"] as? Int, sp > 0 { cfg.termuxSshPort = sp }
@@ -1876,40 +1883,48 @@ final class PixelModel: ObservableObject {
 
     // MARK: - 3-Tier Clipboard Sync (Tasker HTTP -> Termux SSH -> Droidrun Portal)
 
-    private func candidateHosts() -> [String] {
+    /// Hosts for the Tasker HTTP tier: the tailnet IP only, plus lan_ip when the user opted in with
+    /// tasker_allow_lan and tasker_auth "hmac" (see PixelValidation.taskerHosts).
+    private func taskerHosts() -> [String] {
         let cfg = currentConfig()
-        let active = lastActiveSerial()
-        var hosts: [String] = []
-        let activeIsLan = !active.isEmpty && !cfg.lanIP.isEmpty && active.hasPrefix("\(cfg.lanIP):")
-        if activeIsLan {
-            Self.addUnique(&hosts, cfg.lanIP)
-            Self.addUnique(&hosts, cfg.tailscaleIP)
-        } else {
-            Self.addUnique(&hosts, cfg.tailscaleIP)
-            Self.addUnique(&hosts, cfg.lanIP)
+        return PixelValidation.taskerHosts(tailscaleIP: cfg.tailscaleIP, lanIP: cfg.lanIP,
+                                           allowLan: cfg.taskerAllowLan, authMode: cfg.taskerAuth)
+    }
+
+    /// Tasker bridge requests: no proxy, no redirects (MeshNoRedirectDelegate), so auth headers and
+    /// clipboard text only reach the validated host.
+    private lazy var taskerSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.0
+        cfg.connectionProxyDictionary = [:]
+        return URLSession(configuration: cfg, delegate: MeshNoRedirectDelegate(), delegateQueue: nil)
+    }()
+
+    private static func addTaskerAuth(_ req: inout URLRequest, token: String, mode: String, path: String, body: Data) {
+        for (name, value) in PixelValidation.taskerAuthHeaders(token: token, mode: mode, method: req.httpMethod ?? "GET",
+                                                              path: path, body: body) {
+            req.setValue(value, forHTTPHeaderField: name)
         }
-        return hosts
     }
 
     private func tryTaskerPost(path: String, payload: [String: Any]) -> Bool {
         let cfg = currentConfig()
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return false }
         let token = loadTaskerToken()
+        let mode = PixelValidation.taskerAuthMode(cfg.taskerAuth)
 
-        for host in candidateHosts() {
+        for host in taskerHosts() {
             guard let url = URL(string: "http://\(host):\(cfg.taskerPort)\(path)") else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !token.isEmpty {
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(token, forHTTPHeaderField: "X-Token")
-            }
+            Self.addTaskerAuth(&req, token: token, mode: mode, path: path, body: body)
             req.httpBody = body
 
             var ok = false
             let sem = DispatchSemaphore(value: 0)
-            let task = httpSession.dataTask(with: req) { _, resp, _ in
+            let task = taskerSession.dataTask(with: req) { _, resp, _ in
                 if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) { ok = true }
                 sem.signal()
             }
@@ -1923,18 +1938,17 @@ final class PixelModel: ObservableObject {
     private func tryTaskerGetClipboard() -> String? {
         let cfg = currentConfig()
         let token = loadTaskerToken()
+        let mode = PixelValidation.taskerAuthMode(cfg.taskerAuth)
 
-        for host in candidateHosts() {
+        for host in taskerHosts() {
             guard let url = URL(string: "http://\(host):\(cfg.taskerPort)/clipboard/get") else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
-            if !token.isEmpty {
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(token, forHTTPHeaderField: "X-Token")
-            }
+            req.httpMethod = "GET"
+            Self.addTaskerAuth(&req, token: token, mode: mode, path: "/clipboard/get", body: Data())
 
             var result: String? = nil
             let sem = DispatchSemaphore(value: 0)
-            let task = httpSession.dataTask(with: req) { data, resp, _ in
+            let task = taskerSession.dataTask(with: req) { data, resp, _ in
                 if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                    let data = data, let rawBody = String(data: data, encoding: .utf8) {
                     let body = Self.trimTrailingNewlines(rawBody)

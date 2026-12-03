@@ -5,6 +5,8 @@
   "lan_ip": "192.168.1.20",
   "adb_port": 5555,
   "tasker_port": 1821,
+  "tasker_auth": "bearer",
+  "tasker_allow_lan": false,
   "portal_http_port": 8080,
   "portal_ws_port": 8081,
   "termux_ssh_port": 8022,

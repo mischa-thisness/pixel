@@ -84,6 +84,12 @@ public sealed class PixelEngine : IDisposable
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
+    // Tasker bridge: no proxy and no redirects, so auth headers and clipboard text only reach the
+    // validated host (PixelValidation.TaskerHosts).
+    private static readonly HttpClient TaskerHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+    {
+        Timeout = TimeSpan.FromMilliseconds(1500)
+    };
     private static readonly object LogLock = new();
     private const long MaxLogBytes = 1024 * 1024;
 
@@ -2033,44 +2039,37 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         return $"Dismiss failed: {detail}";
     }
 
-    private List<string> CandidateHosts()
+    /// <summary>
+    /// Hosts for the Tasker HTTP tier: the tailnet IP only, plus lan_ip when the user opted in with
+    /// tasker_allow_lan and tasker_auth "hmac" (see PixelValidation.TaskerHosts).
+    /// </summary>
+    private List<string> TaskerHosts()
     {
-        var hosts = new List<string>();
-        bool activeIsLan = !string.IsNullOrWhiteSpace(_lastActiveSerial)
-                        && !string.IsNullOrWhiteSpace(Config.LanIp)
-                        && _lastActiveSerial.StartsWith(Config.LanIp + ":", StringComparison.OrdinalIgnoreCase);
-        if (activeIsLan)
-        {
-            AddUnique(hosts, Config.LanIp);
-            AddUnique(hosts, Config.TailscaleIp);
-        }
-        else
-        {
-            AddUnique(hosts, Config.TailscaleIp);
-            AddUnique(hosts, Config.LanIp);
-        }
-        return hosts;
+        var cfg = Config;
+        return PixelValidation.TaskerHosts(cfg.TailscaleIp, cfg.LanIp, cfg.TaskerAllowLan, cfg.TaskerAuth);
+    }
+
+    private static void AddTaskerAuth(HttpRequestMessage req, string token, string mode, string path, byte[] body)
+    {
+        foreach (var h in PixelValidation.TaskerAuthHeaders(token, mode, req.Method.Method, path, body))
+            req.Headers.TryAddWithoutValidation(h.Key, h.Value);
     }
 
     private async Task<bool> TryTaskerPostAsync(string path, object payload)
     {
-        string jsonBody = JsonSerializer.Serialize(payload);
+        byte[] body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
         string token = LoadTaskerToken();
-        foreach (string host in CandidateHosts())
+        string mode = PixelValidation.TaskerAuthMode(Config.TaskerAuth);
+        foreach (string host in TaskerHosts())
         {
             try
             {
                 string url = $"http://{host}:{Config.TaskerPort}{path}";
-                using var req = new HttpRequestMessage(HttpMethod.Post, url)
-                {
-                    Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
-                };
-                if (!string.IsNullOrEmpty(token))
-                {
-                    req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
-                    req.Headers.TryAddWithoutValidation("X-Token", token);
-                }
-                using var resp = await SharedHttp.SendAsync(req).ConfigureAwait(false);
+                var content = new ByteArrayContent(body);
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+                AddTaskerAuth(req, token, mode, path, body);
+                using var resp = await TaskerHttp.SendAsync(req).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                     return true;
             }
@@ -2082,18 +2081,15 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
     private async Task<string?> TryTaskerGetClipboardAsync()
     {
         string token = LoadTaskerToken();
-        foreach (string host in CandidateHosts())
+        string mode = PixelValidation.TaskerAuthMode(Config.TaskerAuth);
+        foreach (string host in TaskerHosts())
         {
             try
             {
                 string url = $"http://{host}:{Config.TaskerPort}/clipboard/get";
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                if (!string.IsNullOrEmpty(token))
-                {
-                    req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
-                    req.Headers.TryAddWithoutValidation("X-Token", token);
-                }
-                using var resp = await SharedHttp.SendAsync(req).ConfigureAwait(false);
+                AddTaskerAuth(req, token, mode, "/clipboard/get", Array.Empty<byte>());
+                using var resp = await TaskerHttp.SendAsync(req).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) continue;
                 string body = (await resp.Content.ReadAsStringAsync().ConfigureAwait(false)).TrimEnd('\r', '\n');
                 if (string.IsNullOrEmpty(body)) continue;

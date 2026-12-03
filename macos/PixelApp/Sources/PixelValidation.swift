@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 /// Shared input validators for values that reach a process argument list, a URL or a device shell.
@@ -54,7 +56,7 @@ enum PixelValidation {
         "agent_allow_file_transfer", "agent_allow_camera", "agent_allow_connection_changes",
         "agent_allow_device_config", "agent_allow_mesh_config", "unredacted_notifications",
         "agent_unredacted_notifications", "agent_mask_notification_codes", "agent_tool_profile", "transfer_dir",
-        "mesh_hosts", "mesh_token_origins", "adb_path", "scrcpy_path"
+        "mesh_hosts", "mesh_token_origins", "adb_path", "scrcpy_path", "tasker_auth", "tasker_allow_lan"
     ]
 
     static func isAgentWritableConfigKey(_ key: String) -> Bool { agentWritableConfigKeys.contains(key) }
@@ -79,7 +81,7 @@ enum PixelValidation {
     private static let configStringTypeKeys = [
         "device_serial", "usb_serial", "lan_ip", "tailscale_ip", "tailscale_dns", "termux_user",
         "default_scrcpy_codec", "warpkm_peers", "agent_remote_token", "transfer_dir", "agent_tool_profile",
-        "adb_path", "scrcpy_path"
+        "adb_path", "scrcpy_path", "tasker_auth"
     ]
     private static let configIntTypeKeys = [
         "adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port", "agent_mcp_port"
@@ -87,7 +89,7 @@ enum PixelValidation {
     private static let configBoolTypeKeys = [
         "unredacted_notifications", "agent_mcp_enabled", "agent_allow_input", "agent_allow_file_transfer",
         "agent_allow_camera", "agent_allow_connection_changes", "agent_allow_device_config", "agent_allow_mesh_config",
-        "agent_unredacted_notifications", "agent_mask_notification_codes"
+        "agent_unredacted_notifications", "agent_mask_notification_codes", "tasker_allow_lan"
     ]
 
     /// Checks the JSON type of every known key in a parsed config file. Returns nil when all are
@@ -396,5 +398,125 @@ enum PixelValidation {
         let media = ((value ?? "").split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
         return media == "application/json" || (media.hasPrefix("application/") && media.hasSuffix("+json"))
+    }
+
+    // MARK: Tasker HTTP bridge transport
+    //
+    // Keep identical to tasker_hosts / tasker_auth_headers in mcp/pixel_mcp.py and PixelValidation.cs.
+    // The bridge is plain HTTP, so it only goes to tailscale_ip when that is an IP literal inside the
+    // Tailscale ranges (WireGuard-encrypted), and to lan_ip only when the user set tasker_allow_lan
+    // AND tasker_auth "hmac" and it is a private (RFC 1918 / ULA) IP literal. "bearer" (default)
+    // sends the token; "hmac" sends only a signature.
+
+    static let taskerAuthScheme = "hmac-sha256-v1"
+
+    /// "bearer" when unset (legacy default), "bearer" or "hmac" when set, "hmac" for anything else.
+    static func taskerAuthMode(_ value: String) -> String {
+        let mode = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode.isEmpty { return "bearer" }
+        return (mode == "bearer" || mode == "hmac") ? mode : "hmac"
+    }
+
+    /// Strict IPv4 dotted quad (no leading zeros) or IPv6 literal (no zone id) as bytes, else nil.
+    static func parseIPLiteral(_ value: String) -> [UInt8]? {
+        if value.isEmpty || value.contains("%") { return nil }
+        if value.contains(":") {
+            guard matches(value, ipv6Pattern) else { return nil }
+            var addr = in6_addr()
+            let rc = value.withCString { inet_pton(AF_INET6, $0, &addr) }
+            guard rc == 1 else { return nil }
+            return withUnsafeBytes(of: &addr) { Array($0) }
+        }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [UInt8] = []
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3, !(p.count > 1 && p.first == "0"),
+                  p.allSatisfy({ $0 >= "0" && $0 <= "9" }), let v = Int(p), v <= 255 else { return nil }
+            out.append(UInt8(v))
+        }
+        return out
+    }
+
+    private static func inPrefix(_ addr: [UInt8], _ net: [UInt8], _ bits: Int) -> Bool {
+        guard addr.count == net.count else { return false }
+        for i in 0..<bits {
+            let mask = UInt8(0x80 >> (i % 8))
+            if (addr[i / 8] & mask) != (net[i / 8] & mask) { return false }
+        }
+        return true
+    }
+
+    private static func isTailnetAddress(_ a: [UInt8]) -> Bool {
+        inPrefix(a, [100, 64, 0, 0], 10)
+            || inPrefix(a, [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 48)
+    }
+
+    private static func isPrivateLanAddress(_ a: [UInt8]) -> Bool {
+        inPrefix(a, [10, 0, 0, 0], 8)
+            || inPrefix(a, [172, 16, 0, 0], 12)
+            || inPrefix(a, [192, 168, 0, 0], 16)
+            || inPrefix(a, [0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7)
+    }
+
+    private static func urlHost(_ a: [UInt8]) -> String {
+        if a.count == 4 { return a.map { String($0) }.joined(separator: ".") }
+        var addr = in6_addr()
+        withUnsafeMutableBytes(of: &addr) { buf in
+            for (i, b) in a.enumerated() { buf[i] = b }
+        }
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &addr, &text, socklen_t(INET6_ADDRSTRLEN)) != nil else { return "" }
+        return "[" + String(cString: text) + "]"
+    }
+
+    /// URL host parts the Tasker tier may contact, in order (tailnet first).
+    static func taskerHosts(tailscaleIP: String, lanIP: String, allowLan: Bool, authMode: String) -> [String] {
+        var hosts: [String] = []
+        if let ts = parseIPLiteral(tailscaleIP.trimmingCharacters(in: .whitespacesAndNewlines)), isTailnetAddress(ts) {
+            let h = urlHost(ts)
+            if !h.isEmpty { hosts.append(h) }
+        }
+        if allowLan && taskerAuthMode(authMode) == "hmac",
+           let lan = parseIPLiteral(lanIP.trimmingCharacters(in: .whitespacesAndNewlines)), isPrivateLanAddress(lan) {
+            let h = urlHost(lan)
+            if !h.isEmpty && !hosts.contains(h) { hosts.append(h) }
+        }
+        return hosts
+    }
+
+    private static func hex<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 {
+        bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Auth headers for one Tasker request. "bearer" sends the token; "hmac" sends X-Pixel-Auth,
+    /// X-Pixel-Timestamp, X-Pixel-Nonce and X-Pixel-Signature = hex(HMAC-SHA256(token,
+    /// METHOD + "\n" + PATH + "\n" + TIMESTAMP + "\n" + NONCE + "\n" + hex(SHA256(body)))) and never
+    /// the token itself. Test vector: token "example-tasker-token", POST /clipboard/set, 1700000000,
+    /// nonce 00112233445566778899aabbccddeeff, body {"text": "hi"} gives
+    /// ce13c7ef586009e1df022600df2f05416266b2e5fcf4eb94c38d354da1490e6f.
+    static func taskerAuthHeaders(token: String, mode: String, method: String, path: String, body: Data,
+                                  timestamp: Int? = nil, nonce: String? = nil) -> [(String, String)] {
+        if token.isEmpty { return [] }
+        if mode == "bearer" {
+            return [("Authorization", "Bearer \(token)"), ("X-Token", token)]
+        }
+        let ts = String(timestamp ?? Int(Date().timeIntervalSince1970))
+        let nc: String
+        if let nonce, !nonce.isEmpty {
+            nc = nonce
+        } else {
+            var rng = SystemRandomNumberGenerator()
+            nc = hex((0..<16).map { _ in UInt8.random(in: 0...255, using: &rng) })
+        }
+        let bodyHash = hex(SHA256.hash(data: body))
+        let msg = [method.uppercased(), path, ts, nc, bodyHash].joined(separator: "\n")
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: SymmetricKey(data: Data(token.utf8)))
+        return [
+            ("X-Pixel-Auth", taskerAuthScheme),
+            ("X-Pixel-Timestamp", ts),
+            ("X-Pixel-Nonce", nc),
+            ("X-Pixel-Signature", hex(mac)),
+        ]
     }
 }
