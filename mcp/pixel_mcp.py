@@ -2613,8 +2613,7 @@ def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, 
     bitrate = str(args.get("bitrate") or ("12M" if session == "flex_display" else "16M")).strip()
     if not SAFE_BITRATE_RE.match(bitrate):
         return False, {"ok": False, "error": "invalid_bitrate"}
-    max_fps = int(args.get("max_fps") or (120 if os.name == "nt" else 60))
-    max_fps = max(15, min(120, max_fps))
+    max_fps = int_arg(args, "max_fps", 120 if os.name == "nt" else 60, 15, 120)
     beam = probe_beam_audio()
     include_audio = bool(args.get("include_audio", False)) and not beam.get("streaming")
 
@@ -2951,9 +2950,50 @@ def guardrail_denial(name: str, args: Dict[str, Any], cfg: Dict[str, Any]) -> Op
     return None
 
 
+class ArgError(ValueError):
+    """A tool argument of the wrong type or out of range: reported as a tool error, never raised to the transport."""
+
+
+def int_arg(args: Dict[str, Any], key: str, default: Optional[int] = None,
+            lo: Optional[int] = None, hi: Optional[int] = None, clamp: bool = True) -> int:
+    """Integer argument: an int, an integral-looking float (rounded, like the C# server) or a numeric string.
+    A missing, null or empty value takes `default` (ArgError when there is none). null, "abc", true, lists
+    and objects raise ArgError instead of TypeError/ValueError. With clamp=False an out-of-range value
+    is an error rather than being clamped to lo..hi."""
+    raw = args.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is None:
+            raise ArgError(f"{key} is required (integer)")
+        val = default
+    elif isinstance(raw, bool):
+        raise ArgError(f"{key} must be an integer, got a boolean")
+    elif isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        if raw != raw or raw in (float("inf"), float("-inf")):
+            raise ArgError(f"{key} must be a finite number")
+        val = int(round(raw))
+    elif isinstance(raw, str) and re.fullmatch(r"[+-]?\d{1,9}", raw.strip()):
+        val = int(raw.strip())
+    else:
+        raise ArgError(f"{key} must be an integer, got {type(raw).__name__} {str(raw)[:40]!r}")
+    if lo is not None and val < lo:
+        if not clamp:
+            raise ArgError(f"{key} must be at least {lo}")
+        val = lo
+    if hi is not None and val > hi:
+        if not clamp:
+            raise ArgError(f"{key} must be at most {hi}")
+        val = hi
+    return val
+
+
 def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
     """Every transport's entry point: guardrails, then the tool, then the untrusted-content envelope."""
-    ok, payload = _execute_tool(name, args)
+    try:
+        ok, payload = _execute_tool(name, args)
+    except ArgError as e:
+        ok, payload = False, {"ok": False, "error": "invalid_arguments", "detail": str(e)}
     return ok, wrap_untrusted_content(name, payload)
 
 
@@ -3015,7 +3055,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             }
         if action == "connect_wireless":
             host = str(args.get("host") or cfg.get("lan_ip") or cfg.get("tailscale_ip") or "").strip()
-            port = int(args.get("port") or cfg.get("adb_port") or 5555)
+            port = int_arg(args, "port", int(cfg.get("adb_port") or 5555), 1, 65535, clamp=False)
             if not host or not SAFE_HOST_RE.fullmatch(host) or host.startswith("-"):
                 return False, {"ok": False, "error": "invalid_or_missing_host"}
             if not bool(cfg.get("agent_allow_device_config", False)) and not is_configured_device_host(host_of_endpoint(host), cfg):
@@ -3048,7 +3088,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         if not serial:
             return False, {"ok": False, "error": "device_offline"}
         if action == "list":
-            limit = max(1, min(100, int(args.get("limit") or 25)))
+            limit = int_arg(args, "limit", 25, 1, 100)
             pkg_filter = str(args.get("package") or "").strip().lower()
             flag = agent_notification_flag(cfg)
             rc, out, err = run_adb(["-s", serial, "shell", f"dumpsys notification{flag} | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=' | head -n 400"], timeout=7.0)
@@ -3150,15 +3190,15 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         if action == "tap":
             if "x" not in args or "y" not in args:
                 return False, {"ok": False, "error": "x and y coordinates are required"}
-            x, y = int(args["x"]), int(args["y"])
+            x, y = int_arg(args, "x"), int_arg(args, "y")
             rc, out, err = run_adb(["-s", serial, "shell", "input", "tap", str(x), str(y)], timeout=4.0)
             return rc == 0, {"ok": rc == 0, "action": "tap", "x": x, "y": y, "stderr": err}
         if action == "swipe":
             for k in ("x", "y", "x2", "y2"):
                 if k not in args:
                     return False, {"ok": False, "error": f"{k} is required for swipe"}
-            x, y, x2, y2 = int(args["x"]), int(args["y"]), int(args["x2"]), int(args["y2"])
-            dur = max(10, min(5000, int(args.get("duration_ms") or 300)))
+            x, y, x2, y2 = int_arg(args, "x"), int_arg(args, "y"), int_arg(args, "x2"), int_arg(args, "y2")
+            dur = int_arg(args, "duration_ms", 300, 10, 5000)
             rc, _, err = run_adb(["-s", serial, "shell", "input", "swipe", str(x), str(y), str(x2), str(y2), str(dur)], timeout=6.0)
             return rc == 0, {"ok": rc == 0, "action": "swipe", "from": [x, y], "to": [x2, y2], "duration_ms": dur, "stderr": err}
         if action == "text":
@@ -3319,7 +3359,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
                 return rc == 0, {"ok": rc == 0, "brightness_mode": "auto", "stderr": err}
             if "value" not in args:
                 return False, {"ok": False, "error": "value (0..255) or mode='auto' is required"}
-            val = max(0, min(255, int(args["value"])))
+            val = int_arg(args, "value", None, 0, 255)
             run_adb(["-s", serial, "shell", "settings", "put", "system", "screen_brightness_mode", "0"], timeout=4.0)
             rc, _, err = run_adb(["-s", serial, "shell", "settings", "put", "system", "screen_brightness", str(val)], timeout=4.0)
             return rc == 0, {"ok": rc == 0, "brightness": val, "stderr": err}
@@ -3349,7 +3389,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
             if mode == "set" and "value" in args:
                 stream_map = {"media": "3", "ring": "2", "alarm": "4", "notification": "5"}
                 stream = stream_map.get(str(args.get("stream") or "media").lower(), "3")
-                val = max(0, min(25, int(args["value"])))
+                val = int_arg(args, "value", None, 0, 25)
                 rc, out, err = run_adb(["-s", serial, "shell", "cmd", "media_session", "volume", "--stream", stream, "--set", str(val)], timeout=4.0)
                 return rc == 0, {"ok": rc == 0, "stream": stream, "volume": val, "stdout": out, "stderr": err}
             return False, {"ok": False, "error": "invalid volume parameters"}
@@ -3665,6 +3705,18 @@ def handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             },
         }
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def safe_handle_jsonrpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """handle_jsonrpc for the transports: an unexpected exception becomes a -32603 answer to that request
+    (nothing for a notification) instead of ending the stdio loop or an HTTP worker."""
+    try:
+        return handle_jsonrpc(req)
+    except Exception as e:
+        if "id" not in req:
+            return None
+        print(f"[pixel-mcp] {str(req.get('method'))[:60]} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32603, "message": f"Internal error: {type(e).__name__}"}}
 
 
 # ---------------------------------------------------------------------------
@@ -4004,7 +4056,7 @@ class PixelHTTPHandler(http.server.BaseHTTPRequestHandler):
             if not isinstance(req, dict):
                 self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}, extra)
                 return
-            resp = handle_jsonrpc(req)
+            resp = safe_handle_jsonrpc(req)
             if resp is None:
                 self._send_empty(202, extra)
                 return
@@ -4159,7 +4211,7 @@ def serve_stdio() -> int:
             sys.stdout.flush()
             continue
 
-        resp = handle_jsonrpc(req)
+        resp = safe_handle_jsonrpc(req)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -5366,6 +5418,49 @@ def run_self_test() -> int:
                 slow.shutdown()
                 slow.server_close()
 
+            # 7. Tool arguments of the wrong type are tool errors; nothing a client sends ends the stdio loop
+            assert int_arg({"x": 5}, "x") == 5 and int_arg({"x": "12"}, "x") == 12 and int_arg({"x": 3.6}, "x") == 4
+            assert int_arg({}, "limit", 25, 1, 100) == 25 and int_arg({"limit": None}, "limit", 25) == 25
+            assert int_arg({"limit": 500}, "limit", 25, 1, 100) == 100 and int_arg({"limit": "0"}, "limit", 25, 1, 100) == 1
+            for bad_args in ({"x": None}, {"x": "abc"}, {"x": True}, {"x": [1]}, {"x": {}}, {"x": float("nan")}, {"x": "1e3"}, {}):
+                try:
+                    int_arg(bad_args, "x")
+                    raise AssertionError(f"int_arg accepted {bad_args!r}")
+                except ArgError:
+                    pass
+            try:
+                int_arg({"port": 70000}, "port", 5555, 1, 65535, clamp=False)
+                raise AssertionError("an out-of-range port must be rejected, not clamped")
+            except ArgError:
+                pass
+            real_exec = _execute_tool
+            real_handle = handle_jsonrpc
+            no_proxy_before = os.environ.get("PIXEL_NO_PROXY")
+            try:
+                globals()["_execute_tool"] = lambda n, a: (True, {"ok": True, "x": int_arg(a, "x")})
+                ok_bad, bad_payload = execute_tool("pixel_input", {"x": "abc"})
+                assert not ok_bad and bad_payload["error"] == "invalid_arguments" and "x must be an integer" in bad_payload["detail"], bad_payload
+                bad_call = handle_jsonrpc({"jsonrpc": "2.0", "id": 90, "method": "tools/call", "params": {"name": "pixel_input", "arguments": {"x": None}}})
+                assert bad_call["result"]["isError"] is True and bad_call["result"]["structuredContent"]["error"] == "invalid_arguments", bad_call
+
+                def _boom(r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    if r.get("method") == "boom":
+                        raise TypeError("unexpected")
+                    return real_handle(r)
+
+                globals()["handle_jsonrpc"] = _boom
+                os.environ["PIXEL_NO_PROXY"] = "1"
+                out = run_stdio([{"jsonrpc": "2.0", "id": 91, "method": "boom"}, {"jsonrpc": "2.0", "method": "boom"},
+                                 {"jsonrpc": "2.0", "id": 92, "method": "ping"}])
+                assert [m["id"] for m in out] == [91, 92] and out[0]["error"]["code"] == -32603 and out[1]["result"] == {}, out
+            finally:
+                globals()["_execute_tool"] = real_exec
+                globals()["handle_jsonrpc"] = real_handle
+                if no_proxy_before is None:
+                    os.environ.pop("PIXEL_NO_PROXY", None)
+                else:
+                    os.environ["PIXEL_NO_PROXY"] = no_proxy_before
+
             print("[PASS] initialize (2026-01-26), notifications/initialized, ping")
             print("[PASS] tools/list (12 tools with annotations & inputSchemas)")
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
@@ -5379,6 +5474,7 @@ def run_self_test() -> int:
             print("[PASS] tool profile: read_only by default and fail-closed; acting tools refused, reads allowed; user-only")
             print("[PASS] untrusted content: notification/clipboard/UI XML/command/mesh text returned in a labelled envelope")
             print("[PASS] input validation: host/user config values rejected on write and dropped on load")
+            print("[PASS] tool arguments: wrong types and ranges are invalid_arguments tool errors; a failing request never ends the stdio loop")
             print("[PASS] Tasker bridge: tailnet IP only by default, LAN opt-in with hmac, signed requests never carry the token")
             print("[PASS] input validation: device path allow-list (operators, redirection, quotes, whitespace control)")
             print("[PASS] local sandbox: pixel_files/pixel_capture confined to transfer + capture dirs" + ("" if made_links else " (symlink cases skipped: no privilege)"))
