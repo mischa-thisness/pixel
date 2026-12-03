@@ -1660,19 +1660,9 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
     private List<string> CandidateHosts()
     {
         var hosts = new List<string>();
-        bool activeIsLan = !string.IsNullOrWhiteSpace(_lastActiveSerial)
-                        && !string.IsNullOrWhiteSpace(Config.LanIp)
-                        && _lastActiveSerial.StartsWith(Config.LanIp + ":", StringComparison.OrdinalIgnoreCase);
-        if (activeIsLan)
-        {
-            AddUnique(hosts, Config.LanIp);
-            AddUnique(hosts, Config.TailscaleIp);
-        }
-        else
-        {
-            AddUnique(hosts, Config.TailscaleIp);
-            AddUnique(hosts, Config.LanIp);
-        }
+        // Prefer WireGuard-encrypted Tailscale IP first for HTTP bridge (DeskBeacon :1822 binds Tailscale-only).
+        AddUnique(hosts, Config.TailscaleIp);
+        AddUnique(hosts, Config.LanIp);
         return hosts;
     }
 

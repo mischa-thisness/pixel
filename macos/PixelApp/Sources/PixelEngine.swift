@@ -1525,16 +1525,10 @@ final class PixelModel: ObservableObject {
 
     private func candidateHosts() -> [String] {
         let cfg = currentConfig()
-        let active = lastActiveSerial()
         var hosts: [String] = []
-        let activeIsLan = !active.isEmpty && !cfg.lanIP.isEmpty && active.hasPrefix("\(cfg.lanIP):")
-        if activeIsLan {
-            Self.addUnique(&hosts, cfg.lanIP)
-            Self.addUnique(&hosts, cfg.tailscaleIP)
-        } else {
-            Self.addUnique(&hosts, cfg.tailscaleIP)
-            Self.addUnique(&hosts, cfg.lanIP)
-        }
+        // Prefer WireGuard-encrypted Tailscale IP first for HTTP bridge (DeskBeacon :1822 binds Tailscale-only).
+        Self.addUnique(&hosts, cfg.tailscaleIP)
+        Self.addUnique(&hosts, cfg.lanIP)
         return hosts
     }
 
