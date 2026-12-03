@@ -50,13 +50,16 @@ $psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypas
 # Absolute path, so the task never resolves powershell.exe through a user-controlled PATH entry.
 $psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $action = New-ScheduledTaskAction -Execute $psExe -Argument $psArgs
-$triggerLogon = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:USERNAME"
+# The signed-in account as Windows names it (DOMAIN\user, AzureAD\user or COMPUTER\user).
+# COMPUTERNAME\USERNAME names no account for domain and Entra ID users, so registration failed there.
+$taskUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$triggerLogon = New-ScheduledTaskTrigger -AtLogOn -User $taskUser
 $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
     -RepetitionDuration (New-TimeSpan -Days 3650)
 
 $principal = New-ScheduledTaskPrincipal `
-    -UserId "$env:COMPUTERNAME\$env:USERNAME" `
+    -UserId $taskUser `
     -LogonType Interactive `
     -RunLevel $runLevel
 

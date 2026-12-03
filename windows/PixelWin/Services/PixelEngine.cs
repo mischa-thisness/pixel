@@ -1733,11 +1733,14 @@ if ($ready) {{ 'TRAY_READY' }}";
                 if (IsElevatedProcess())
                 {
                     // PixelWin never needs admin rights: the task always runs Limited, never Highest,
-                    // even when the process registering it is an administrator.
+                    // even when the process registering it is an administrator. The account is the
+                    // signed-in identity (DOMAIN\user, AzureAD\user or COMPUTER\user), because
+                    // COMPUTERNAME\USERNAME names no account for domain and Entra ID users.
                     string ps = $@"
 $action = New-ScheduledTaskAction -Execute '{exePath.Replace("'", "''")}' -Argument '--tray'
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
-$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel Limited
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null";
                     if (RunHiddenPowerShellSync(ps))
