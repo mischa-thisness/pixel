@@ -34,6 +34,9 @@ BRANCH="${PIXEL_UPDATE_BRANCH:-stable}"
 FALLBACK_BRANCH="main"
 # Local branches the checkout may be on while it is updated (fast-forwarded to the release commit).
 DEPLOY_BRANCHES=("$BRANCH" "$FALLBACK_BRANCH")
+# Signed release tags: when this file (kept outside the repo) exists, only the newest vX.Y.Z tag whose
+# SSH signature verifies against it is deployed, instead of the release branch. See README.
+ALLOWED_SIGNERS="${PIXEL_UPDATE_ALLOWED_SIGNERS:-${HOME}/.config/pixel/allowed_signers}"
 
 mkdir -p "$STATE_DIR"
 
@@ -133,24 +136,126 @@ LAST_FAILED_SHA="$(read_state_field last_failed_sha)"
 DEPLOYED_SHA="$(read_state_field deployed_sha)"
 [[ -z "$DEPLOYED_SHA" ]] && DEPLOYED_SHA="$LOCAL_SHA"
 
-# Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
-LS_REMOTE="$(git ls-remote origin "refs/heads/${BRANCH}" "refs/heads/${FALLBACK_BRANCH}" 2>/dev/null || true)"
-if [[ -z "$LS_REMOTE" ]]; then
-  log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
-  write_state "offline" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "git ls-remote unreachable" ""
+# Why the allowed-signers file cannot be trusted, or nothing: it must be a regular file outside the
+# checkout (a pushed commit could otherwise replace it) that only its owner can write.
+signers_problem() {
+  local dir real
+  if [[ ! -f "$ALLOWED_SIGNERS" || -L "$ALLOWED_SIGNERS" ]]; then
+    echo "${ALLOWED_SIGNERS} is not a regular file"
+    return 0
+  fi
+  dir="$(cd "$(dirname "$ALLOWED_SIGNERS")" && pwd -P)"
+  real="${dir}/$(basename "$ALLOWED_SIGNERS")"
+  case "$real/" in
+    "$(cd "$REPO_DIR" && pwd -P)/"*) echo "${ALLOWED_SIGNERS} is inside the repository"; return 0 ;;
+  esac
+  if [[ -n "$(find "$real" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]]; then
+    echo "${ALLOWED_SIGNERS} is writable by other users (chmod 600 it)"
+  fi
+  return 0
+}
+
+# Newest vMAJOR[.MINOR[.PATCH[.BUILD]]] tag in `git ls-remote --tags` output and the commit it points at.
+newest_release_tag() {
+  python3 -c '
+import re, sys
+direct, peeled = {}, {}
+for line in sys.stdin:
+    parts = line.split()
+    if len(parts) != 2:
+        continue
+    m = re.fullmatch(r"refs/tags/(v[0-9]+(?:[.][0-9]+){0,3})(\^\{\})?", parts[1])
+    if m:
+        (peeled if m.group(2) else direct)[m.group(1)] = parts[0]
+best = None
+for name in direct:
+    key = tuple(int(x) for x in name[1:].split("."))
+    key += (0,) * (4 - len(key))
+    if best is None or key > best[0]:
+        best = (key, name)
+if best:
+    print(best[1], peeled.get(best[1], direct[best[1]]))
+'
+}
+
+# Fetches the release tag and prints why it must not be deployed, or nothing when its SSH signature
+# verifies against the allowed-signers file and it points at the advertised commit.
+release_tag_problem() {
+  local obj commit
+  if ! git fetch --quiet --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" >>"$LOG_FILE" 2>&1; then
+    echo "could not fetch tag ${RELEASE_TAG}"
+    return 0
+  fi
+  obj="$(git cat-file tag "refs/tags/${RELEASE_TAG}" 2>/dev/null || true)"
+  if [[ "$obj" != *"-----BEGIN SSH SIGNATURE-----"* ]]; then
+    echo "tag ${RELEASE_TAG} is not an SSH-signed annotated tag"
+    return 0
+  fi
+  if ! git -c gpg.ssh.allowedSignersFile="$ALLOWED_SIGNERS" verify-tag "refs/tags/${RELEASE_TAG}" >>"$LOG_FILE" 2>&1; then
+    echo "signature on tag ${RELEASE_TAG} does not verify against ${ALLOWED_SIGNERS}"
+    return 0
+  fi
+  commit="$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null || true)"
+  if [[ "$commit" != "$REMOTE_SHA" ]]; then
+    echo "tag ${RELEASE_TAG} points at ${commit:0:7}, not the advertised ${REMOTE_SHA:0:7}"
+  fi
+  return 0
+}
+
+fail_unverified() {
+  log "not deploying: $1"
+  write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "$1" ""
+  echo "Refused auto-update: $1."
   exit 1
+}
+
+SIGNED_MODE=0
+RELEASE_TAG=""
+if [[ -e "$ALLOWED_SIGNERS" || -L "$ALLOWED_SIGNERS" ]]; then
+  SIGNED_MODE=1
+  PROBLEM="$(signers_problem)"
+  if [[ -n "$PROBLEM" ]]; then
+    REMOTE_SHA=""
+    fail_unverified "$PROBLEM"
+  fi
+elif [[ "${PIXEL_UPDATE_REQUIRE_SIGNED:-0}" == "1" ]]; then
+  REMOTE_SHA=""
+  fail_unverified "PIXEL_UPDATE_REQUIRE_SIGNED=1 but ${ALLOWED_SIGNERS} does not exist"
 fi
-REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
-if [[ -z "$REMOTE_SHA" ]]; then
-  # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
-  log "release branch '${BRANCH}' not found on origin; following '${FALLBACK_BRANCH}' until CI creates it"
-  BRANCH="$FALLBACK_BRANCH"
+
+if [[ "$SIGNED_MODE" == "1" ]]; then
+  if ! LS_REMOTE="$(git ls-remote --tags origin 'refs/tags/v*' 2>/dev/null)"; then
+    log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
+    write_state "offline" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "git ls-remote unreachable" ""
+    exit 1
+  fi
+  read -r RELEASE_TAG REMOTE_SHA <<<"$(printf '%s\n' "$LS_REMOTE" | newest_release_tag)" || true
+  if [[ -z "${RELEASE_TAG:-}" || -z "${REMOTE_SHA:-}" ]]; then
+    REMOTE_SHA=""
+    fail_unverified "no vX.Y.Z release tag on origin"
+  fi
+  RELEASE_LABEL="tag ${RELEASE_TAG}"
+else
+  # Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
+  LS_REMOTE="$(git ls-remote origin "refs/heads/${BRANCH}" "refs/heads/${FALLBACK_BRANCH}" 2>/dev/null || true)"
+  if [[ -z "$LS_REMOTE" ]]; then
+    log "offline or git ls-remote failed (local=${LOCAL_SHA:0:7})"
+    write_state "offline" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "git ls-remote unreachable" ""
+    exit 1
+  fi
   REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
-fi
-if [[ -z "$REMOTE_SHA" ]]; then
-  log "no '${BRANCH}' branch on origin (local=${LOCAL_SHA:0:7})"
-  write_state "failed" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "release branch not found on origin" ""
-  exit 1
+  if [[ -z "$REMOTE_SHA" ]]; then
+    # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
+    log "release branch '${BRANCH}' not found on origin; following '${FALLBACK_BRANCH}' until CI creates it"
+    BRANCH="$FALLBACK_BRANCH"
+    REMOTE_SHA="$(printf '%s\n' "$LS_REMOTE" | awk -v r="refs/heads/${BRANCH}" '$2 == r {print $1; exit}')"
+  fi
+  if [[ -z "$REMOTE_SHA" ]]; then
+    log "no '${BRANCH}' branch on origin (local=${LOCAL_SHA:0:7})"
+    write_state "failed" "$LOCAL_SHA" "" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "release branch not found on origin" ""
+    exit 1
+  fi
+  RELEASE_LABEL="origin/${BRANCH}"
 fi
 
 # Only the release commit itself is deployed: never a feature branch, a detached HEAD, uncommitted
@@ -171,7 +276,7 @@ deploy_blocker() {
   fi
   if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]] && git cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null \
     && ! git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA" 2>/dev/null; then
-    echo "local HEAD ${LOCAL_SHA:0:7} has commits that are not on origin/${BRANCH} (${REMOTE_SHA:0:7})"
+    echo "local HEAD ${LOCAL_SHA:0:7} has commits that are not on ${RELEASE_LABEL} (${REMOTE_SHA:0:7})"
   fi
   return 0
 }
@@ -229,9 +334,16 @@ fi
 BLOCKER="$(deploy_blocker)"
 [[ -n "$BLOCKER" ]] && skip_branch "$BLOCKER"
 
+# Signed mode: verify the tag even when HEAD already is its commit (it may have arrived by a manual pull).
+if [[ "$SIGNED_MODE" == "1" ]]; then
+  PROBLEM="$(release_tag_problem)"
+  [[ -n "$PROBLEM" ]] && fail_unverified "$PROBLEM"
+  log "verified signed release tag ${RELEASE_TAG} (${REMOTE_SHA:0:7})"
+fi
+
 if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
-  log "fetching origin/${BRANCH} (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
-  if ! git fetch --quiet --no-tags origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
+  log "fetching ${RELEASE_LABEL} (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
+  if [[ "$SIGNED_MODE" != "1" ]] && ! git fetch --quiet --no-tags origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
     log "git fetch failed for ${REMOTE_SHA:0:7}"
     write_state "failed" "$LOCAL_SHA" "$REMOTE_SHA" "$DEPLOYED_SHA" "${PENDING_RESTART:-0}" "$LAST_FAILED_SHA" "git fetch failed" ""
     exit 1

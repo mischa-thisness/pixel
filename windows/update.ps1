@@ -23,6 +23,9 @@ $branch    = if ($env:PIXEL_UPDATE_BRANCH) { $env:PIXEL_UPDATE_BRANCH } else { '
 $fallbackBranch = 'main'
 # Local branches the checkout may be on while it is updated (fast-forwarded to the release commit).
 $deployBranches = @($branch, $fallbackBranch)
+# Signed release tags: when this file (kept outside the repo) exists, only the newest vX.Y.Z tag whose
+# SSH signature verifies against it is deployed, instead of the release branch. See README.
+$allowedSigners = if ($env:PIXEL_UPDATE_ALLOWED_SIGNERS) { $env:PIXEL_UPDATE_ALLOWED_SIGNERS } else { Join-Path $env:USERPROFILE '.config\pixel\allowed_signers' }
 $publishDir = Join-Path $PSScriptRoot 'PixelWin\publish'
 $liveExe    = Join-Path $publishDir 'PixelWin.exe'
 $backupExe  = Join-Path $publishDir 'PixelWin.exe.bak'
@@ -125,29 +128,136 @@ try {
         $lastFailedSha = if ($prevState -and $prevState.last_failed_sha) { [string]$prevState.last_failed_sha } else { '' }
         $deployedSha   = if ($prevState -and $prevState.deployed_sha) { [string]$prevState.deployed_sha } else { $localSha }
 
-        # Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
-        $lsLines = @(& git ls-remote origin "refs/heads/$branch" "refs/heads/$fallbackBranch" 2>$null)
-        if (-not ($lsLines | Where-Object { $_ })) {
-            Write-Log "offline or git ls-remote failed (local=$($localSha.Substring(0,7)))"
-            Write-State 'offline' $localSha '' $deployedSha $pending $lastFailedSha 'git ls-remote unreachable' ''
+        # Runs git with stderr captured into the log (native stderr would be a terminating error under
+        # 'Stop' in Windows PowerShell 5.1) and returns its exit code.
+        function Invoke-GitLogged([string[]]$GitArgs) {
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & git @GitArgs 2>&1 | ForEach-Object { Add-Content -Path $logFile -Value ([string]$_) -Encoding UTF8 }
+                return $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $old
+            }
+        }
+
+        # Why the allowed-signers file cannot be trusted, or '': it must be a regular file outside the
+        # checkout, where a pushed commit could otherwise replace it.
+        function Get-SignersProblem {
+            $item = Get-Item -LiteralPath $allowedSigners -Force -ErrorAction SilentlyContinue
+            if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return "$allowedSigners is not a regular file"
+            }
+            $repoFull = [IO.Path]::GetFullPath($repoDir).TrimEnd('\') + '\'
+            if ($item.FullName.StartsWith($repoFull, [StringComparison]::OrdinalIgnoreCase)) {
+                return "$allowedSigners is inside the repository"
+            }
+            return ''
+        }
+
+        # Fetches the release tag and returns why it must not be deployed, or '' when its SSH signature
+        # verifies against the allowed-signers file and it points at the advertised commit.
+        function Get-ReleaseTagProblem {
+            if ((Invoke-GitLogged @('fetch', '--quiet', '--no-tags', 'origin', "+refs/tags/${releaseTag}:refs/tags/${releaseTag}")) -ne 0) {
+                return "could not fetch tag $releaseTag"
+            }
+            $obj = ''
+            try { $obj = (& git cat-file tag "refs/tags/$releaseTag" 2>$null | Out-String) } catch {}
+            if (-not $obj.Contains('-----BEGIN SSH SIGNATURE-----')) {
+                return "tag $releaseTag is not an SSH-signed annotated tag"
+            }
+            $signersArg = 'gpg.ssh.allowedSignersFile=' + ($allowedSigners -replace '\\', '/')
+            if ((Invoke-GitLogged @('-c', $signersArg, 'verify-tag', "refs/tags/$releaseTag")) -ne 0) {
+                return "signature on tag $releaseTag does not verify against $allowedSigners"
+            }
+            $commit = ''
+            try { $commit = (& git rev-parse --verify --quiet "refs/tags/$releaseTag^{commit}" 2>$null | Out-String).Trim() } catch {}
+            if ($commit -ne $remoteSha) {
+                $short = if ($commit.Length -ge 7) { $commit.Substring(0,7) } else { $commit }
+                return "tag $releaseTag points at $short, not the advertised $($remoteSha.Substring(0,7))"
+            }
+            return ''
+        }
+
+        function Exit-Unverified([string]$Reason) {
+            Write-Log "not deploying: $Reason"
+            Write-State 'failed' $localSha $remoteSha $deployedSha $pending $lastFailedSha $Reason ''
+            Write-Output "Refused auto-update: $Reason."
             exit 1
         }
-        $refShas = @{}
-        foreach ($l in $lsLines) {
-            $cols = ([string]$l).Trim() -split '\s+'
-            if ($cols.Count -ge 2) { $refShas[$cols[1]] = $cols[0] }
+
+        $signedMode = $false
+        $releaseTag = ''
+        $remoteSha = ''
+        if (Test-Path -LiteralPath $allowedSigners) {
+            $signedMode = $true
+            $problem = Get-SignersProblem
+            if ($problem) { Exit-Unverified $problem }
+        } elseif ($env:PIXEL_UPDATE_REQUIRE_SIGNED -eq '1') {
+            Exit-Unverified "PIXEL_UPDATE_REQUIRE_SIGNED=1 but $allowedSigners does not exist"
         }
-        $remoteSha = [string]$refShas["refs/heads/$branch"]
-        if (-not $remoteSha) {
-            # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
-            Write-Log "release branch '$branch' not found on origin; following '$fallbackBranch' until CI creates it"
-            $branch = $fallbackBranch
+
+        if ($signedMode) {
+            $lsOk = $true
+            $lsLines = @()
+            try {
+                $lsLines = @(& git ls-remote --tags origin 'refs/tags/v*' 2>$null)
+                $lsOk = ($LASTEXITCODE -eq 0)
+            } catch { $lsOk = $false }
+            if (-not $lsOk) {
+                Write-Log "offline or git ls-remote failed (local=$($localSha.Substring(0,7)))"
+                Write-State 'offline' $localSha '' $deployedSha $pending $lastFailedSha 'git ls-remote unreachable' ''
+                exit 1
+            }
+            # Newest vMAJOR[.MINOR[.PATCH[.BUILD]]] tag and the commit it points at (peeled ^{} line if annotated).
+            $direct = @{}
+            $peeled = @{}
+            foreach ($l in $lsLines) {
+                $cols = ([string]$l).Trim() -split '\s+'
+                if ($cols.Count -ne 2) { continue }
+                $m = [regex]::Match($cols[1], '^refs/tags/(v[0-9]+(?:\.[0-9]+){0,3})(\^\{\})?$')
+                if (-not $m.Success) { continue }
+                if ($m.Groups[2].Success) { $peeled[$m.Groups[1].Value] = $cols[0] } else { $direct[$m.Groups[1].Value] = $cols[0] }
+            }
+            $bestKey = $null
+            foreach ($name in $direct.Keys) {
+                $key = $null
+                try {
+                    $parts = @($name.Substring(1).Split('.') | ForEach-Object { [int]$_ })
+                    while ($parts.Count -lt 4) { $parts += 0 }
+                    $key = [version]::new($parts[0], $parts[1], $parts[2], $parts[3])
+                } catch { continue }
+                if ($null -eq $bestKey -or $key -gt $bestKey) { $bestKey = $key; $releaseTag = $name }
+            }
+            if (-not $releaseTag) { Exit-Unverified 'no vX.Y.Z release tag on origin' }
+            $remoteSha = if ($peeled.ContainsKey($releaseTag)) { [string]$peeled[$releaseTag] } else { [string]$direct[$releaseTag] }
+            $releaseLabel = "tag $releaseTag"
+        } else {
+            # Fast ~120ms remote SHA probe (zero pack transfer if unchanged)
+            $lsLines = @(& git ls-remote origin "refs/heads/$branch" "refs/heads/$fallbackBranch" 2>$null)
+            if (-not ($lsLines | Where-Object { $_ })) {
+                Write-Log "offline or git ls-remote failed (local=$($localSha.Substring(0,7)))"
+                Write-State 'offline' $localSha '' $deployedSha $pending $lastFailedSha 'git ls-remote unreachable' ''
+                exit 1
+            }
+            $refShas = @{}
+            foreach ($l in $lsLines) {
+                $cols = ([string]$l).Trim() -split '\s+'
+                if ($cols.Count -ge 2) { $refShas[$cols[1]] = $cols[0] }
+            }
             $remoteSha = [string]$refShas["refs/heads/$branch"]
-        }
-        if (-not $remoteSha) {
-            Write-Log "no '$branch' branch on origin (local=$($localSha.Substring(0,7)))"
-            Write-State 'failed' $localSha '' $deployedSha $pending $lastFailedSha 'release branch not found on origin' ''
-            exit 1
+            if (-not $remoteSha) {
+                # Upgrade path: until CI has promoted a first green commit to the release branch, keep following main.
+                Write-Log "release branch '$branch' not found on origin; following '$fallbackBranch' until CI creates it"
+                $branch = $fallbackBranch
+                $remoteSha = [string]$refShas["refs/heads/$branch"]
+            }
+            if (-not $remoteSha) {
+                Write-Log "no '$branch' branch on origin (local=$($localSha.Substring(0,7)))"
+                Write-State 'failed' $localSha '' $deployedSha $pending $lastFailedSha 'release branch not found on origin' ''
+                exit 1
+            }
+            $releaseLabel = "origin/$branch"
         }
 
         # Only the release commit itself is deployed: never a feature branch, a detached HEAD, uncommitted
@@ -174,7 +284,7 @@ try {
                     }
                 } catch {}
                 if ($haveRemote -and -not $isAncestor) {
-                    return "local HEAD $($localSha.Substring(0,7)) has commits that are not on origin/$branch ($($remoteSha.Substring(0,7)))"
+                    return "local HEAD $($localSha.Substring(0,7)) has commits that are not on $releaseLabel ($($remoteSha.Substring(0,7)))"
                 }
             }
             return ''
@@ -232,10 +342,20 @@ try {
         $blocker = Get-DeployBlocker
         if ($blocker) { Exit-BranchSkipped $blocker }
 
+        # Signed mode: verify the tag even when HEAD already is its commit (it may have arrived by a manual pull).
+        if ($signedMode) {
+            $problem = Get-ReleaseTagProblem
+            if ($problem) { Exit-Unverified $problem }
+            Write-Log "verified signed release tag $releaseTag ($($remoteSha.Substring(0,7)))"
+        }
+
         if ($localSha -ne $remoteSha) {
-            Write-Log "fetching origin/$branch ($($localSha.Substring(0,7)) -> $($remoteSha.Substring(0,7)))"
-            & git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
+            Write-Log "fetching $releaseLabel ($($localSha.Substring(0,7)) -> $($remoteSha.Substring(0,7)))"
+            $fetchRc = 0
+            if (-not $signedMode) {
+                $fetchRc = Invoke-GitLogged @('fetch', '--quiet', '--no-tags', 'origin', "+refs/heads/${branch}:refs/remotes/origin/${branch}")
+            }
+            if ($fetchRc -ne 0) {
                 Write-Log "git fetch failed for $($remoteSha.Substring(0,7))"
                 Write-State 'failed' $localSha $remoteSha $deployedSha $pending $lastFailedSha 'git fetch failed' ''
                 exit 1

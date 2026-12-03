@@ -290,6 +290,25 @@ The updaters deploy exactly the release commit, never whatever happens to be che
 
 Set `PIXEL_UPDATE_BRANCH` in the updater's environment to follow another branch (for example `main` to get every push, unverified). **Upgrading:** until `stable` exists on the remote, the updaters keep following `main` and log that they did so; it is created by the first green CI run on `main` after this change.
 
+#### Signed release tags (recommended)
+Following `stable` trusts whoever can push to GitHub. To deploy only releases you signed yourself, sign release tags with an SSH key and give every device an allowed-signers file **outside the checkout**:
+
+```bash
+# Once, on the machine you release from (git >= 2.34):
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/id_ed25519.pub
+git tag -s v1.5.0 -m "Pixel v1.5.0" && git push origin v1.5.0
+
+# On every device (macOS, Termux; Windows: %USERPROFILE%\.config\pixel\allowed_signers):
+mkdir -p ~/.config/pixel
+echo 'release@example.invalid namespaces="git" ssh-ed25519 AAAA...your-public-key...' > ~/.config/pixel/allowed_signers
+chmod 600 ~/.config/pixel/allowed_signers
+```
+
+Once that file exists (or the path in `PIXEL_UPDATE_ALLOWED_SIGNERS`), the macOS, Windows and Termux updaters ignore `stable` and deploy the newest `vMAJOR.MINOR.PATCH` tag on `origin`, after fetching it and checking with `git verify-tag` that it is an SSH-signed annotated tag from a key in that file. Lightweight, GPG-signed or unverifiable tags, a newest tag that fails the check (the updaters do not fall back to an older one), a signers file inside the repository, or (macOS/Termux) one writable by other users stop the update with state `failed` and the reason; nothing from the new commit is built or installed. The check also runs when `HEAD` already is the tag's commit. Set `PIXEL_UPDATE_REQUIRE_SIGNED=1` to refuse updates while the file is missing instead of following `stable`. Verification needs `ssh-keygen` on `PATH` (OpenSSH; Git for Windows and Termux's `openssh` package provide it). Also turn on branch protection for `main` with required status checks and required signed commits in the GitHub settings. **Upgrading:** nothing changes until you create the allowed-signers file; create it only after you have pushed a signed tag, or updates stop until one exists.
+
+The Termux updater installs only the files listed in [`android/termux/install-manifest.txt`](android/termux/install-manifest.txt) (CI checks that it matches the tracked scripts), and a `bin/` entry never replaces an existing command in `$PREFIX/bin` that the updater did not install itself (recorded in `~/.local/state/pixel-updater/installed-bin.txt`; `mesh` from earlier versions is accepted). New scripts under `android/termux/` must be added to the manifest.
+
 ---
 
 ## Configuration (`~/.config/pixel/config.json`)

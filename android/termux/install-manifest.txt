@@ -1,0 +1,26 @@
+# Files android/termux/update.sh installs, one path per line relative to android/termux.
+# Only these are copied (bin/ -> $PREFIX/bin, boot/ -> ~/.termux/boot, shortcuts/ -> ~/.shortcuts,
+# shortcuts/tasks/ -> ~/.shortcuts/tasks, tasker/ -> ~/.termux/tasker). A bin/ entry never replaces
+# an existing command the updater did not install. CI checks this list against the tracked files.
+bin/mesh
+boot/start-sshd.sh
+shortcuts/07 Mesh Status
+shortcuts/08 Ask Primary Host (AGY)
+shortcuts/09 Ask Secondary Host (AGY)
+shortcuts/10 Update All Devices
+shortcuts/tasks/01 BookCast (Primary)
+shortcuts/tasks/02 Mac Phone Res
+shortcuts/tasks/03 Mac Desk Res
+shortcuts/tasks/04 Mac Virtual 20x9
+shortcuts/tasks/05 Mac Wake
+shortcuts/tasks/06 Apollo Web (Secondary)
+tasker/ask-primary.sh
+tasker/ask-secondary.sh
+tasker/host-desk-mode.sh
+tasker/host-phone-mode.sh
+tasker/host-virtual-display.sh
+tasker/mesh-status.sh
+tasker/open-bookcast.sh
+tasker/update-mesh.sh
+tasker/wake-lock.sh
+tasker/wake-unlock.sh
