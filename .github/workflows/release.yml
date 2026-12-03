@@ -69,12 +69,7 @@ jobs:
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       REQUIRE_SIGNING: ${{ vars.PIXEL_RELEASE_REQUIRE_SIGNING }}
-      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-      NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
-      NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-      NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+    # Signing secrets are passed only to the steps that use them, not to the build or third-party actions.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -83,6 +78,10 @@ jobs:
 
       - name: Import the Developer ID certificate (skipped without secrets)
         id: keychain
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
           if [[ -z "$MACOS_CERT_P12_BASE64" || -z "$MACOS_SIGN_IDENTITY" ]]; then
@@ -120,6 +119,9 @@ jobs:
         id: notarize
         env:
           SIGNED: ${{ steps.keychain.outputs.signed }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           if [[ "$SIGNED" != "true" || -z "$NOTARY_KEY_P8_BASE64" || -z "$NOTARY_KEY_ID" || -z "$NOTARY_ISSUER_ID" ]]; then
@@ -175,8 +177,7 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       REQUIRE_SIGNING: ${{ vars.PIXEL_RELEASE_REQUIRE_SIGNING }}
       TIMESTAMP_URL: ${{ vars.PIXEL_WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
-      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    # The certificate secrets go only to the signing step, never to the build or the smoke-tested exe.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -195,6 +196,9 @@ jobs:
       - name: Authenticode-sign PixelWin.exe (skipped without secrets)
         id: sign
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = 'windows/PixelWin/publish_stage/PixelWin.exe'
