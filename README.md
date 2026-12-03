@@ -321,7 +321,6 @@ Once that file exists (or the path in `PIXEL_UPDATE_ALLOWED_SIGNERS`), the macOS
 
 The Termux updater installs only the files listed in [`android/termux/install-manifest.txt`](android/termux/install-manifest.txt) (CI checks that it matches the tracked scripts), and a `bin/` entry never replaces an existing command in `$PREFIX/bin` that the updater did not install itself (recorded in `~/.local/state/pixel-updater/installed-bin.txt`; `mesh` from earlier versions is accepted). New scripts under `android/termux/` must be added to the manifest.
 
-
 #### Release builds and verifying downloads
 Pushing a `vMAJOR.MINOR.PATCH` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml) (or start it from the Actions tab with an existing tag). It refuses a tag that differs from the versions in `PixelWin.csproj`, `Info.plist` and `pixel_mcp.py`, then builds:
 
@@ -343,6 +342,7 @@ Signing is optional and switched on by repository secrets (Settings > Secrets an
 | `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD` | Base64 of an Authenticode code-signing `.pfx` and its password (variable `PIXEL_WINDOWS_TIMESTAMP_URL` overrides the RFC 3161 timestamp server) |
 
 Local builds use the same options: `PIXEL_CODESIGN_IDENTITY="Developer ID Application: ..." ./macos/PixelApp/build.sh` signs with your identity instead of ad hoc, `--universal` builds both architectures, and `.\build.ps1 -SelfContained` bundles the .NET runtime. **Upgrading:** `build.sh` now signs with the hardened runtime and `macos/PixelApp/Pixel.entitlements` (Apple events only, for the Termux SSH button that drives Terminal) and builds for the Mac's own architecture, so Intel Macs can build it too. The first time the rebuilt app opens the SSH session in Terminal, macOS may ask again whether Pixel may control Terminal. The auto-updaters still build from source; they do not download release assets yet.
+
 ---
 
 ## Configuration (`~/.config/pixel/config.json`)
