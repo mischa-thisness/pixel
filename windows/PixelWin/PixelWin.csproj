@@ -11,7 +11,11 @@
     <ApplicationIcon>Assets\pixel.ico</ApplicationIcon>
     <AssemblyName>PixelWin</AssemblyName>
     <RootNamespace>PixelWin</RootNamespace>
-    <Version>1.4.0</Version>
-    <Product>PixelWin — Android &amp; Pixel Desktop Control, Mirroring &amp; MCP Suite</Product>
+    <Version>1.5.0</Version>
+    <Product>PixelWin — Unified Pixel &amp; DeskLux Desktop Control, Mirroring, 3-Display Nits Sync &amp; MCP Suite</Product>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Management" Version="8.0.0" />
+  </ItemGroup>
 </Project>

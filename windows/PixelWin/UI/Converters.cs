@@ -51,6 +51,19 @@ public sealed class BoolToBrushConverter : IValueConverter
         System.Windows.Data.Binding.DoNothing;
 }
 
+public sealed class TriStateToBrushConverter : IValueConverter
+{
+    public MediaBrush ZeroBrush { get; set; } = MediaBrushes.Gray;
+    public MediaBrush OneBrush { get; set; } = MediaBrushes.LimeGreen;
+    public MediaBrush TwoBrush { get; set; } = MediaBrushes.IndianRed;
+
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value is int v ? (v == 1 ? OneBrush : v == 2 ? TwoBrush : ZeroBrush) : ZeroBrush;
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        System.Windows.Data.Binding.DoNothing;
+}
+
 public sealed class IntEqualsToVisConverter : IValueConverter
 {
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)

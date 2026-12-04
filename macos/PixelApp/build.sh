@@ -17,11 +17,19 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 
 mkdir -p "$BUILD_OUT"
 
-echo "==> 1. Compiling native arm64 Pixel.app..."
+echo "==> 1. Compiling native arm64 unified Pixel.app (Pixel + DeskLux)..."
 swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx14.0 \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation -framework Carbon \
+  "${PROJECT_DIR}/Sources/DeskLux/DeskLuxConfig.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/DisplayBridges.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/DeskLuxCoordinator.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/DeskLuxAgentServer.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/DeskLuxOsdWindow.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/DeskLuxViewModel.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/CalibrationPatchWindow.swift" \
+  "${PROJECT_DIR}/Sources/DeskLux/DeskLuxPanelView.swift" \
   "${PROJECT_DIR}/Sources/PixelEngine.swift" \
   "${PROJECT_DIR}/Sources/PixelIpcServer.swift" \
   "${PROJECT_DIR}/Sources/PixelAgentServer.swift" \

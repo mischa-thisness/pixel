@@ -27,6 +27,7 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
 
     private readonly Dispatcher _dispatcher;
     private readonly PixelEngine _engine;
+    private readonly DeskLuxViewModel? _deskLux;
     private readonly DispatcherTimer _refreshTimer;
     private readonly DispatcherTimer _dockWatchTimer;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
@@ -49,12 +50,24 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
     public event Action? QuitRequested;
 
     public PixelEngine Engine => _engine;
+    public DeskLuxViewModel? DeskLux => _deskLux;
     public ObservableCollection<PixelNotificationItem> Notifications { get; } = new();
 
-    public PixelViewModel(Dispatcher dispatcher, PixelEngine engine)
+    public PixelViewModel(Dispatcher dispatcher, PixelEngine engine, DeskLuxViewModel? deskLux = null)
     {
         _dispatcher = dispatcher;
         _engine = engine;
+        _deskLux = deskLux;
+        if (_deskLux != null)
+        {
+            _deskLux.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(DeskLuxViewModel.StatusMessage))
+                    _dispatcher.BeginInvoke(() => OnPropertyChanged(nameof(FooterLeftText)));
+                else if (args.PropertyName == nameof(DeskLuxViewModel.TargetNits))
+                    _dispatcher.BeginInvoke(() => TrayNeedsUpdate?.Invoke());
+            };
+        }
         _startAtLogin = _engine.GetStartAtLogin();
         _autoUpdateEnabled = _engine.GetAutoUpdateEnabled();
 
@@ -102,6 +115,9 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
             if (_activeTab == value) return;
             _activeTab = value;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(FooterLeftText));
+            if (value == 1 && _deskLux != null)
+                _ = _deskLux.RefreshAsync(showStatus: false);
         }
     }
 
@@ -313,8 +329,8 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         : "Live Pixel Notifications";
 
     public string NotificationsTabLabel => Notifications.Count > 0
-        ? $"Notifications ({Notifications.Count})"
-        : "Notifications";
+        ? $"Alerts ({Notifications.Count})"
+        : "Alerts";
 
     public bool HasNotifications => Notifications.Count > 0;
 
@@ -358,9 +374,11 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         get
         {
             if (IsBusy) return _busyMessage;
+            if (_activeTab == 1 && _deskLux != null && !string.IsNullOrWhiteSpace(_deskLux.StatusMessage))
+                return _deskLux.StatusMessage;
             if (_telemetry.Connected && !string.IsNullOrEmpty(_telemetry.Serial))
-                return $"{_telemetry.Serial} · Ctrl+Alt+P";
-            return "Pixel Bridge · Ctrl+Alt+P";
+                return $"{_telemetry.Serial} · Ctrl+Alt+P / D";
+            return "Pixel + DeskLux · Ctrl+Alt+P / D";
         }
     }
 
@@ -370,12 +388,13 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
     {
         get
         {
+            string luxPart = _deskLux != null ? $" · {Math.Round(_deskLux.TargetNits):F0}n" : "";
             if (!_telemetry.Connected)
-                return "Pixel — Pixel 10 Pro XL Offline (Ctrl+Alt+P)";
+                return $"Pixel + Displays{luxPart} · Pixel Offline (Ctrl+Alt+P / D)";
             string bat = _telemetry.BatteryLevel >= 0 ? $" · {_telemetry.BatteryLevel}%" : "";
             string mir = _activeMirrorMode.HasValue ? $" · {_activeMirrorMode.Value.ShortLabel()}" : "";
             string aud = BeamAudioStreaming ? " · Beam Audio" : "";
-            return $"Pixel 10 Pro XL ({_telemetry.TransportLabel}){bat}{mir}{aud}";
+            return $"Pixel ({_telemetry.TransportLabel}){bat}{mir}{aud}{luxPart}";
         }
     }
 

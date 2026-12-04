@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.5.0] — 2026-12-04
+
 ### Added
+- **Unified Pixel + DeskLux Companion (Windows `PixelWin` & macOS `Pixel.app`):** Consolidated 3-display nits-calibrated brightness sync (`ASUS PG32UCDP`, `MacBook Pro XDR`, `Legion Pro 7 OLED`), native OSD pill, Calibration Studio, keep-awake `Displays Off` / `Wake`, global hotkeys (`Ctrl+Alt+D/-/=/L` on Windows, zero-TCC Carbon `⌃⌥⌘D` on macOS), embedded `DeskLuxAgentServer` (`127.0.0.1:18432`, 10 MCP tools + REST v1 + SSE), and unified `desk` CLI subcommand directly into `PixelWin` and `Pixel.app`, eliminating a redundant resident tray/menu-bar process on both platforms while keeping `DeskPresence` (`:18431`) strictly isolated.
+- **3-Tab Unified Flyout & Popover (`Pixel | Displays | Alerts`):** Added a dedicated `Displays` tab (with `Control` and `Calibrate` sub-views) and unified tray/menu-bar context menus with 1:1 visual parity across Windows 11 WPF and macOS SwiftUI.
 - **DeskBeacon Wireless ADB/Wi-Fi Self-Heal & Bedtime Sleep Mode Parity (`7456c75`):** Added DeskBeacon Wireless ADB and Wi-Fi auto-healing integration plus full UI and CLI parity for Bedtime Sleep Mode across desktop clients.
 
 ### Fixed

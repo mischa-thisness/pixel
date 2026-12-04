@@ -7,7 +7,8 @@ namespace PixelWin.UI;
 
 /// <summary>
 /// Direct Win32 Shell_NotifyIconW host on the WPF Dispatcher thread with TaskbarCreated recovery,
-/// exact taskbar anchor via Shell_NotifyIconGetRect, and global hotkey Ctrl+Alt+P.
+/// exact taskbar anchor via Shell_NotifyIconGetRect, and unified global hotkeys:
+/// Ctrl+Alt+P (Pixel), Ctrl+Alt+D (Displays), Ctrl+Alt+-/= (Brightness step), Ctrl+Alt+L (Match local).
 /// </summary>
 public sealed class TrayIconHost : IDisposable
 {
@@ -28,11 +29,19 @@ public sealed class TrayIconHost : IDisposable
 
     private const uint ICON_UID = 1;
     private const int HOTKEY_FLYOUT = 0x9101;
+    private const int HOTKEY_DISPLAYS = 0xD351;
+    private const int HOTKEY_STEP_DOWN = 0xD352;
+    private const int HOTKEY_STEP_UP = 0xD353;
+    private const int HOTKEY_MATCH = 0xD354;
 
     private const uint MOD_ALT = 0x0001;
     private const uint MOD_CONTROL = 0x0002;
     private const uint MOD_NOREPEAT = 0x4000;
+    private const uint VK_D = 0x44;
+    private const uint VK_L = 0x4C;
     private const uint VK_P = 0x50;
+    private const uint VK_OEM_PLUS = 0xBB;
+    private const uint VK_OEM_MINUS = 0xBD;
 
     private readonly HwndSource _hwndSource;
     private readonly uint _taskbarCreatedMsg;
@@ -43,10 +52,17 @@ public sealed class TrayIconHost : IDisposable
     private bool _disposed;
 
     public bool FlyoutHotkeyRegistered { get; }
+    public bool DisplaysHotkeyRegistered { get; }
+    public bool StepHotkeysRegistered { get; }
+    public bool MatchHotkeyRegistered { get; }
     public bool NimAddOk => _added;
 
     public event Action<Point>? LeftClicked;
     public event Action<Point?>? FlyoutHotkeyPressed;
+    public event Action<Point?>? DisplaysHotkeyPressed;
+    public event Action? StepDownHotkeyPressed;
+    public event Action? StepUpHotkeyPressed;
+    public event Action? MatchHotkeyPressed;
     public event Action? ThemeChanged;
 
     public TrayIconHost(IntPtr initialHicon, string tooltip, Func<WinForms.ContextMenuStrip> contextMenuFactory)
@@ -69,6 +85,11 @@ public sealed class TrayIconHost : IDisposable
 
         RegisterIcon();
         FlyoutHotkeyRegistered = RegisterHotKey(_hwndSource.Handle, HOTKEY_FLYOUT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P);
+        DisplaysHotkeyRegistered = RegisterHotKey(_hwndSource.Handle, HOTKEY_DISPLAYS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_D);
+        bool downOk = RegisterHotKey(_hwndSource.Handle, HOTKEY_STEP_DOWN, MOD_CONTROL | MOD_ALT, VK_OEM_MINUS);
+        bool upOk = RegisterHotKey(_hwndSource.Handle, HOTKEY_STEP_UP, MOD_CONTROL | MOD_ALT, VK_OEM_PLUS);
+        StepHotkeysRegistered = downOk && upOk;
+        MatchHotkeyRegistered = RegisterHotKey(_hwndSource.Handle, HOTKEY_MATCH, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_L);
     }
 
     public void UpdateIconAndTooltip(IntPtr newHicon, string tooltip)
@@ -168,11 +189,12 @@ public sealed class TrayIconHost : IDisposable
 
         if ((uint)msg == WM_HOTKEY)
         {
-            if (wParam.ToInt32() == HOTKEY_FLYOUT)
-            {
-                FlyoutHotkeyPressed?.Invoke(TryGetAnchorPoint());
-                handled = true;
-            }
+            int id = wParam.ToInt32();
+            if (id == HOTKEY_FLYOUT) { FlyoutHotkeyPressed?.Invoke(TryGetAnchorPoint()); handled = true; }
+            else if (id == HOTKEY_DISPLAYS) { DisplaysHotkeyPressed?.Invoke(TryGetAnchorPoint()); handled = true; }
+            else if (id == HOTKEY_STEP_DOWN) { StepDownHotkeyPressed?.Invoke(); handled = true; }
+            else if (id == HOTKEY_STEP_UP) { StepUpHotkeyPressed?.Invoke(); handled = true; }
+            else if (id == HOTKEY_MATCH) { MatchHotkeyPressed?.Invoke(); handled = true; }
             return IntPtr.Zero;
         }
 
@@ -209,6 +231,10 @@ public sealed class TrayIconHost : IDisposable
         if (_disposed) return;
         _disposed = true;
         UnregisterHotKey(_hwndSource.Handle, HOTKEY_FLYOUT);
+        UnregisterHotKey(_hwndSource.Handle, HOTKEY_DISPLAYS);
+        UnregisterHotKey(_hwndSource.Handle, HOTKEY_STEP_DOWN);
+        UnregisterHotKey(_hwndSource.Handle, HOTKEY_STEP_UP);
+        UnregisterHotKey(_hwndSource.Handle, HOTKEY_MATCH);
         if (_added)
         {
             var data = BuildData(0);

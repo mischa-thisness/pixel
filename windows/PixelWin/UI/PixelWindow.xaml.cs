@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
@@ -32,17 +33,33 @@ public partial class PixelWindow : Window
 
     public bool WasJustHidden => (DateTime.UtcNow - _lastHiddenAt).TotalMilliseconds < 250;
 
-    public void ToggleFlyout(System.Drawing.Point? anchorPhysical = null)
+    public void ToggleFlyout(System.Drawing.Point? anchorPhysical = null, int? targetTab = null)
     {
-        if (IsVisible) HideFlyout();
-        else ShowFlyout(anchorPhysical);
+        if (IsVisible)
+        {
+            if (targetTab.HasValue && _vm.ActiveTab != targetTab.Value)
+            {
+                _vm.ActiveTab = targetTab.Value;
+                ShowFlyout(anchorPhysical, targetTab);
+                return;
+            }
+            HideFlyout();
+        }
+        else
+        {
+            ShowFlyout(anchorPhysical, targetTab);
+        }
     }
 
-    public void ShowFlyout(System.Drawing.Point? anchorPhysical = null)
+    public void ShowFlyout(System.Drawing.Point? anchorPhysical = null, int? targetTab = null)
     {
         _lastAnchorPhysical = anchorPhysical;
         _lastShownAt = DateTime.UtcNow;
+        if (targetTab.HasValue)
+            _vm.ActiveTab = targetTab.Value;
         _vm.SetPopoverVisible(true);
+        if (_vm.ActiveTab == 1 && _vm.DeskLux != null)
+            _ = _vm.DeskLux.RefreshAsync(showStatus: false);
         Show();
         UpdateLayout();
         PositionNearTray(anchorPhysical);
@@ -121,14 +138,23 @@ public partial class PixelWindow : Window
         }
         if (e.Key == Key.F5 || (e.Key == Key.R && Keyboard.Modifiers == ModifierKeys.Control))
         {
-            if (_vm.CanReconnect) _ = _vm.ReconnectAsync();
+            if (_vm.ActiveTab == 1 && _vm.DeskLux != null)
+                _ = _vm.DeskLux.RefreshAsync(showStatus: true);
+            else if (_vm.CanReconnect)
+                _ = _vm.ReconnectAsync();
             e.Handled = true;
             return;
+        }
+        if (_vm.ActiveTab == 1 && _vm.DeskLux != null && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (e.Key == Key.OemMinus || e.Key == Key.Subtract) { _vm.DeskLux.StepFromHotkey(-1); e.Handled = true; return; }
+            if (e.Key == Key.OemPlus || e.Key == Key.Add) { _vm.DeskLux.StepFromHotkey(+1); e.Handled = true; return; }
         }
         if (Keyboard.Modifiers == ModifierKeys.Control)
         {
             if (e.Key == Key.D1) { _vm.ActiveTab = 0; e.Handled = true; }
             else if (e.Key == Key.D2) { _vm.ActiveTab = 1; e.Handled = true; }
+            else if (e.Key == Key.D3) { _vm.ActiveTab = 2; e.Handled = true; }
         }
     }
 
@@ -148,8 +174,43 @@ public partial class PixelWindow : Window
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     private void TabControl_Click(object sender, RoutedEventArgs e) => _vm.ActiveTab = 0;
-    private void TabNotifications_Click(object sender, RoutedEventArgs e) => _vm.ActiveTab = 1;
+    private void TabDisplays_Click(object sender, RoutedEventArgs e) => _vm.ActiveTab = 1;
+    private void TabNotifications_Click(object sender, RoutedEventArgs e) => _vm.ActiveTab = 2;
     private void ClearBanner_Click(object sender, RoutedEventArgs e) => _vm.BannerText = "";
+
+    // DeskLux Displays Tab Handlers
+    private void DeskLuxTabControl_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.ActiveTab = 0; }
+    private void DeskLuxTabCalibrate_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.ActiveTab = 1; }
+    private void DeskLuxRefresh_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _ = _vm.DeskLux.RefreshAsync(showStatus: true); }
+    private void DeskLuxStepDown_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.StepFromHotkey(-1);
+    private void DeskLuxStepUp_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.StepFromHotkey(+1);
+    private void DeskLuxPreset_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.DeskLux != null && sender is System.Windows.Controls.Button b && b.Tag is string tag)
+            _ = _vm.DeskLux.ApplyPresetAsync(tag);
+    }
+    private void DeskLuxCalAnchor_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.DeskLux != null && sender is System.Windows.Controls.Button b && b.Tag is string s &&
+            double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double nits))
+            _ = _vm.DeskLux.SetCalibrationTargetAsync(nits);
+    }
+    private void DeskLuxRetinaMinus_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.RetinaNits -= 5; }
+    private void DeskLuxRetinaPlus_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.RetinaNits += 5; }
+    private void DeskLuxRetinaScaleMinus_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.AdjustRetinaScale(-0.01);
+    private void DeskLuxRetinaScalePlus_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.AdjustRetinaScale(+0.01);
+    private void DeskLuxLegionMinus_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.LegionWmi -= 1; }
+    private void DeskLuxLegionPlus_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.LegionWmi += 1; }
+    private void DeskLuxLegionTrimMinus_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.AdjustLegionTrim(-1);
+    private void DeskLuxLegionTrimPlus_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.AdjustLegionTrim(+1);
+    private void DeskLuxToggleSyncPeer_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.SyncPeer = !_vm.DeskLux.SyncPeer; }
+    private void DeskLuxToggleFollowFn_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.FollowLaptopKeys = !_vm.DeskLux.FollowLaptopKeys; }
+    private void DeskLuxToggleCapSwift_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _vm.DeskLux.LockToSwiftMax = !_vm.DeskLux.LockToSwiftMax; }
+    private void DeskLuxMatchLocal_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _ = _vm.DeskLux.SyncFromCurrentDisplayAsync(); }
+    private void DeskLuxDisplaysOff_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.TurnOffAllDisplaysKeepAwake();
+    private void DeskLuxTogglePatches_Click(object sender, RoutedEventArgs e) => _vm.DeskLux?.RequestCalibrationStudio();
+    private void DeskLuxSaveCalibration_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _ = _vm.DeskLux.SaveCalibrationPointAsync(); }
+    private void DeskLuxPushConfig_Click(object sender, RoutedEventArgs e) { if (_vm.DeskLux != null) _ = _vm.DeskLux.SyncConfigToMacAsync(); }
     private void Reconnect_Click(object sender, RoutedEventArgs e) => _ = _vm.ReconnectAsync();
     private void RefreshNotifications_Click(object sender, RoutedEventArgs e) => _ = _vm.RefreshAsync(allowDiscovery: true);
 

@@ -51,6 +51,7 @@ private struct PixelButtonStyle: ButtonStyle {
 
 struct PixelPopoverView: View {
     @ObservedObject var model: PixelModel
+    @ObservedObject var deskLux: DeskLuxViewModel
 
     static let popoverSize = NSSize(width: 400, height: 708)
 
@@ -76,6 +77,8 @@ struct PixelPopoverView: View {
                 VStack(spacing: 8) {
                     if model.selectedTab == 0 {
                         controlTab
+                    } else if model.selectedTab == 1 {
+                        DeskLuxPanelView(model: deskLux)
                     } else {
                         notificationsTab
                     }
@@ -182,13 +185,14 @@ struct PixelPopoverView: View {
 
     private var notificationsTabTitle: String {
         let c = model.telemetry.notifications.count
-        return c > 0 ? "Notifications (\(c))" : "Notifications"
+        return c > 0 ? "Alerts (\(c))" : "Alerts"
     }
 
     private var segmentedTabBar: some View {
         HStack(spacing: 3) {
-            tabPill(title: "Control", tag: 0)
-            tabPill(title: notificationsTabTitle, tag: 1)
+            tabPill(title: "Pixel", tag: 0)
+            tabPill(title: "Displays", tag: 1)
+            tabPill(title: notificationsTabTitle, tag: 2)
         }
         .padding(3)
         .background(PixelTheme.tabTrackBg)
@@ -199,9 +203,12 @@ struct PixelPopoverView: View {
         let active = model.selectedTab == tag
         return Button {
             model.selectedTab = tag
+            if tag == 1 {
+                Task { await deskLux.refreshAll(showStatus: false) }
+            }
         } label: {
             Text(title)
-                .font(.system(size: 11.8, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(active ? PixelTheme.textPrimary : PixelTheme.textSecondary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 26)
@@ -642,8 +649,13 @@ struct PixelPopoverView: View {
                     .font(.system(size: 10.2))
                     .foregroundColor(PixelTheme.cyan)
                     .lineLimit(1)
+            } else if model.selectedTab == 1 && !deskLux.statusMessage.isEmpty {
+                Text(deskLux.statusMessage)
+                    .font(.system(size: 10))
+                    .foregroundColor(PixelTheme.textSecondary)
+                    .lineLimit(1)
             } else {
-                let left = model.telemetry.serial.isEmpty ? "Pixel Bridge · ⌃⌥⌘P" : "\(model.telemetry.serial) · ⌃⌥⌘P"
+                let left = model.telemetry.serial.isEmpty ? "Pixel + DeskLux · ⌃⌥⌘P / D" : "\(model.telemetry.serial) · ⌃⌥⌘P / D"
                 Text(left)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(PixelTheme.textSecondary)

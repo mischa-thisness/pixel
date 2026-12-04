@@ -434,12 +434,14 @@ public sealed class PixelIpcServer : IDisposable
 
     private const string HelpText =
 """
-PixelWin — Android & Pixel Windows 11 Tray, Mirroring & MCP Suite (v1.4.0)
+PixelWin — Unified Pixel & DeskLux Windows 11 Tray, Mirroring, 3-Display Sync & MCP Suite (v1.5.0)
 
 Usage:
-  PixelWin.exe --tray                             Start hidden in system tray (+ embedded MCP :18434)
+  PixelWin.exe --tray                             Start hidden in system tray (+ MCP :18434 & :18432)
   PixelWin.exe toggle                             Toggle PixelWin flyout window
   PixelWin.exe status [--json]                    Show live Pixel, Mirror, Beam Audio & DeskPresence status
+  PixelWin.exe desk <status|set|step|preset|sync|calibrate|calibrate-ui|displays-off|displays-wake|--toggle|--mcp>
+                                                  Unified DeskLux 3-display nits brightness & power CLI
   PixelWin.exe mirror [off|on|flex|cam] [--codec av1|h265|h264]
                                                   Launch hardware D3D11/NVDEC scrcpy mirror window
   PixelWin.exe flex [--codec av1|h265|h264]       Launch scrcpy Flex Display (1280x960/240)
@@ -457,8 +459,11 @@ Usage:
   PixelWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
                                                   Print ready-to-paste MCP client JSON snippet
 
-Global Hotkey (when tray is running):
-  Ctrl+Alt+P                                      Toggle PixelWin Flyout
+Global Hotkeys (when tray is running):
+  Ctrl+Alt+P                                      Toggle Pixel Tab
+  Ctrl+Alt+D                                      Toggle Displays (DeskLux) Tab
+  Ctrl+Alt+- / Ctrl+Alt+=                         Step 3-Display Brightness Down / Up
+  Ctrl+Alt+L                                      Match All 3 Displays to Current Local Display
 """;
 
     public void Dispose()
