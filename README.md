@@ -287,6 +287,7 @@ This project — including its native platform implementations, embedded & stdio
 - [AGENTS.md](AGENTS.md) — Workspace context and cross-OS parity rules.
 - [skills/pixel/SKILL.md](skills/pixel/SKILL.md) — Drop-in portable AI agent skill.
 - [config/config.example.json](config/config.example.json) & [config/pixel-mesh.env.example](config/pixel-mesh.env.example) — Shared desktop and Termux mesh configuration templates.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Security architecture and reporting policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow and PR verification checklist.
 - [LICENSE](LICENSE) — MIT License.
