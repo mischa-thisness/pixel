@@ -92,6 +92,7 @@ public sealed class DeskPresenceSnapshot
 {
     public bool Running { get; set; }
     public bool Enabled { get; set; } = true;
+    public bool SleepMode { get; set; }
     public bool PixelSeen { get; set; }
     public double PixelRssi { get; set; } = -127;
     public bool PixelDocked { get; set; }

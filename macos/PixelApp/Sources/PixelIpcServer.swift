@@ -305,6 +305,17 @@ final class PixelIpcServer {
         case "desk-presence":
             let snap = model.probeDeskPresenceSync()
             let sub = args.count > 1 ? args[1].lowercased() : "toggle"
+            if sub == "sleep" || sub == "sleep-toggle" || sub == "sleep-on" || sub == "sleep-off" {
+                let targetSleep: Bool
+                switch sub {
+                case "sleep-on": targetSleep = true
+                case "sleep-off": targetSleep = false
+                default: targetSleep = !snap.sleepMode
+                }
+                let (_, sMsg) = model.setDeskPresenceSleepModeSync(targetSleep)
+                writeStdout(sMsg + "\n")
+                return 0
+            }
             let targetEnable: Bool
             switch sub {
             case "pause", "off": targetEnable = false
@@ -379,6 +390,7 @@ final class PixelIpcServer {
                 "beam_audio_route": beam.route,
                 "desk_presence_running": desk.running,
                 "desk_presence_enabled": desk.enabled,
+                "desk_presence_sleep_mode": desk.sleepMode,
                 "desk_presence_pixel_seen": desk.pixelSeen,
                 "desk_presence_rssi": (desk.pixelRssi * 10.0).rounded() / 10.0,
                 "desk_presence_docked": desk.pixelDocked,
@@ -523,7 +535,8 @@ final class PixelIpcServer {
       pixel beam-audio                                Toggle Pixel audio streaming to Beam.app (:18420)
       pixel warp                                      Warp cursor to Pixel via WarpKM
       pixel wake | sleep | lock                       Control Pixel screen power / lock state
-      pixel desk-presence [pause|resume|toggle]       Control DeskPresence BLE proximity daemon
+      pixel desk-presence [pause|resume|toggle|sleep-on|sleep-off|sleep-toggle]
+                                                      Control DeskPresence BLE proximity & Bedtime Sleep Mode
       pixel update [--check]                          Check for and apply GitHub auto-updates
       pixel mcp                                       Run native stdio MCP server (proxies :18434 + standalone fallback)
       pixel mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]

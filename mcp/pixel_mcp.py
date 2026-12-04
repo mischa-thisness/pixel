@@ -448,8 +448,108 @@ def resolve_or_reconnect_adb(allow_discovery: bool = False) -> Optional[str]:
             if found:
                 return found
 
+    if os.environ.get("PIXEL_SELFTEST_OFFLINE") != "1":
+        healed = _try_heal_via_desk_bridge(cfg)
+        if healed:
+            return healed
+
     devs3, _ = list_adb_devices_detailed()
     return pick_preferred_serial(devs3, cfg)
+
+
+def _same_ipv4_prefix24(a: str, b: str) -> bool:
+    pa = a.strip().split(".")
+    pb = b.strip().split(".")
+    return len(pa) == 4 and len(pb) == 4 and pa[:3] == pb[:3]
+
+
+def _try_heal_via_desk_bridge(cfg: Dict[str, Any]) -> Optional[str]:
+    token = load_tasker_token()
+    if not token:
+        return None
+    ts_ip = str(cfg.get("tailscale_ip") or "").strip()
+    lan_ip = str(cfg.get("lan_ip") or "").strip()
+    port = int(cfg.get("tasker_port") or 1821)
+    hosts = [h for h in (ts_ip, lan_ip) if h]
+    if not hosts:
+        return None
+
+    headers = {"Authorization": f"Bearer {token}", "X-Token": token, "Accept": "application/json"}
+    bridge_host = ""
+    docked = False
+    rep_lan = ""
+    quick_tls = -1
+
+    for h in hosts:
+        try:
+            req = urllib.request.Request(f"http://{h}:{port}/status", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+            bridge_host = h
+            docked = bool(doc.get("wireless_docked"))
+            rep_lan = str(doc.get("lan_ip") or "")
+            quick_tls = int(doc.get("adb_tls_port") or -1)
+            break
+        except Exception:
+            continue
+
+    if not bridge_host:
+        return None
+
+    def _connect_tls(tls_p: int, cur_lan: str) -> Optional[str]:
+        if tls_p <= 0 or tls_p > 65535:
+            return None
+        cands: List[str] = []
+        if lan_ip and (not cur_lan or _same_ipv4_prefix24(lan_ip, cur_lan)):
+            cands.append(f"{lan_ip}:{tls_p}")
+        if ts_ip and f"{ts_ip}:{tls_p}" not in cands:
+            cands.append(f"{ts_ip}:{tls_p}")
+        for c in cands:
+            rc, out, _ = run_adb(["connect", c], timeout=2.5)
+            if rc == 0 and ("connected to" in out.lower() or "already connected" in out.lower()):
+                devs, _ = list_adb_devices_detailed()
+                found = pick_preferred_serial(devs, cfg)
+                if found:
+                    return found
+        return None
+
+    wrong_wifi = docked and bool(lan_ip) and bool(rep_lan) and not _same_ipv4_prefix24(lan_ip, rep_lan)
+    if not wrong_wifi and quick_tls > 0:
+        hit = _connect_tls(quick_tls, rep_lan)
+        if hit:
+            return hit
+
+    if wrong_wifi and ts_ip:
+        ssh_bin = shutil.which("ssh") or "ssh"
+        termux_user = str(cfg.get("termux_user") or "").strip()
+        ssh_port = int(cfg.get("termux_ssh_port") or 8022)
+        target = f"{termux_user}@{ts_ip}" if termux_user else ts_ip
+        ssh_args = [ssh_bin, "-p", str(ssh_port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+        mesh_key = Path.home() / ".ssh" / "id_ed25519_mesh"
+        if mesh_key.exists():
+            ssh_args.extend(["-i", str(mesh_key), "-o", "IdentitiesOnly=yes"])
+        ssh_args.extend([target, "nohup sh -c 'termux-wifi-enable false; sleep 3; termux-wifi-enable true' >/dev/null 2>&1 &"])
+        rc, _, _ = run_cmd(ssh_args, timeout=5.0)
+        if rc == 0:
+            time.sleep(6.5)
+            rep_lan = ""
+
+    try:
+        req = urllib.request.Request(
+            f"http://{bridge_host}:{port}/adb/enable",
+            data=b"{}",
+            headers={**headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6.5) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tls_port = int(doc.get("tls_port") or -1)
+        new_lan = str(doc.get("lan_ip") or rep_lan)
+        if tls_port > 0:
+            return _connect_tls(tls_port, new_lan)
+    except Exception:
+        pass
+    return None
 
 
 # ---------------------------------------------------------------------------

@@ -520,6 +520,7 @@ final class PixelAgentServer: @unchecked Sendable {
             "desk_presence": [
                 "running": desk.running,
                 "enabled": desk.enabled,
+                "sleep_mode": desk.sleepMode,
                 "pixel_seen": desk.pixelSeen,
                 "pixel_rssi": (desk.pixelRssi * 10.0).rounded() / 10.0,
                 "pixel_docked": desk.pixelDocked

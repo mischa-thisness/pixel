@@ -54,7 +54,7 @@ try {
     }
 }
 catch {
-    Write-Warning "Swap failed ($($_.Exception.Message)) — rolling back PixelWin.exe"
+    Write-Warning "Swap failed ($($_.Exception.Message)) - rolling back PixelWin.exe"
     if (Test-Path $backupExe) {
         Copy-Item -Path $backupExe -Destination $liveExe -Force -ErrorAction SilentlyContinue
     }

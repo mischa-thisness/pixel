@@ -269,6 +269,18 @@ public sealed class PixelIpcServer : IDisposable
             {
                 var snap = engine.ProbeDeskPresence();
                 string sub = args.Length > 1 ? args[1].ToLowerInvariant() : "toggle";
+                if (sub is "sleep" or "sleep-toggle" or "sleep-on" or "sleep-off")
+                {
+                    bool targetSleep = sub switch
+                    {
+                        "sleep-on" => true,
+                        "sleep-off" => false,
+                        _ => !snap.SleepMode
+                    };
+                    var (_, sMsg) = await engine.SetDeskPresenceSleepModeAsync(targetSleep);
+                    WriteStdout(sMsg + "\n");
+                    return 0;
+                }
                 bool targetEnable = sub switch
                 {
                     "pause" or "off" => false,
@@ -349,6 +361,7 @@ public sealed class PixelIpcServer : IDisposable
                 beam_audio_route = beam.Route,
                 desk_presence_running = desk.Running,
                 desk_presence_enabled = desk.Enabled,
+                desk_presence_sleep_mode = desk.SleepMode,
                 desk_presence_pixel_seen = desk.PixelSeen,
                 desk_presence_rssi = Math.Round(desk.PixelRssi, 1),
                 desk_presence_docked = desk.PixelDocked,
@@ -437,8 +450,8 @@ Usage:
   PixelWin.exe beam-audio                         Toggle Pixel audio streaming to BeamWin (:18420)
   PixelWin.exe warp                               Warp cursor to Pixel via WarpKMWin
   PixelWin.exe wake | sleep | lock                Control Pixel screen power / lock state
-  PixelWin.exe desk-presence [pause|resume|toggle]
-                                                  Control DeskPresence BLE proximity daemon
+  PixelWin.exe desk-presence [pause|resume|toggle|sleep-on|sleep-off|sleep-toggle]
+                                                  Control DeskPresence BLE proximity & Bedtime Sleep Mode
   PixelWin.exe update [--check]                   Check for and apply GitHub auto-updates
   PixelWin.exe --mcp                              Run native stdio MCP server (proxies :18434 + standalone fallback)
   PixelWin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]

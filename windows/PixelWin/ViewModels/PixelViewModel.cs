@@ -22,12 +22,15 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
     private static readonly SolidColorBrush GreenSoftBrush = CreateFrozenBrush(45, 48, 209, 88);
     private static readonly SolidColorBrush AmberBrush = CreateFrozenBrush(255, 159, 10);          // #FF9F0A
     private static readonly SolidColorBrush AmberSoftBrush = CreateFrozenBrush(46, 255, 159, 10);
+    private static readonly SolidColorBrush PillBgBrush = CreateFrozenBrush(18, 255, 255, 255);     // #12FFFFFF
     private static readonly SolidColorBrush MutedDotBrush = CreateFrozenBrush(102, 166, 176, 190);
 
     private readonly Dispatcher _dispatcher;
     private readonly PixelEngine _engine;
     private readonly DispatcherTimer _refreshTimer;
+    private readonly DispatcherTimer _dockWatchTimer;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private DateTime _lastAutoDockHealUtc = DateTime.MinValue;
 
     private PixelTelemetry _telemetry = new();
     private DeskPresenceSnapshot _deskPresence = new();
@@ -69,6 +72,26 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
             Interval = TimeSpan.FromSeconds(5)
         };
         _refreshTimer.Tick += (_, _) => _ = RefreshAsync(allowDiscovery: false);
+
+        _dockWatchTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(15)
+        };
+        _dockWatchTimer.Tick += (_, _) => CheckDockedOfflineHeal();
+        _dockWatchTimer.Start();
+    }
+
+    private void CheckDockedOfflineHeal()
+    {
+        if (_disposed || _isPopoverVisible || _telemetry.Connected) return;
+        if ((DateTime.UtcNow - _lastAutoDockHealUtc).TotalSeconds < 45.0) return;
+        _ = Task.Run(async () =>
+        {
+            var desk = _engine.ProbeDeskPresence();
+            if (!desk.PixelSeen || !desk.PixelDocked) return;
+            _lastAutoDockHealUtc = DateTime.UtcNow;
+            await RefreshAsync(allowDiscovery: true);
+        });
     }
 
     public int ActiveTab
@@ -183,16 +206,18 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         ? $"Active in Beam ({(string.IsNullOrWhiteSpace(BeamAudioRoute) ? "48kHz PCM" : BeamAudioRoute)}) · Mix/mute/dup in Beam → Link"
         : "Pixel audio mix, mute, buffer & speaker-dup live in Beam → Link.";
 
-    // DeskPresence BLE Proximity
+    // DeskPresence BLE Proximity & Bedtime Sleep Mode
     public MediaBrush DeskPresenceDotBrush =>
-        _deskPresence.Running && _deskPresence.Enabled
+        _deskPresence.SleepMode ? AmberBrush :
+        (_deskPresence.Running && _deskPresence.Enabled
             ? (_deskPresence.PixelSeen ? GreenBrush : AmberBrush)
-            : MutedDotBrush;
+            : MutedDotBrush);
 
     public string DeskPresenceText
     {
         get
         {
+            if (_deskPresence.SleepMode) return "Sleep Mode ON · Displays dark & muted";
             if (!_deskPresence.Running) return "DeskPresence daemon offline";
             if (!_deskPresence.Enabled) return "Paused (auto-lock & wake suspended)";
             if (_deskPresence.PixelSeen)
@@ -205,12 +230,17 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public MediaBrush DeskPresenceTextBrush =>
+        _deskPresence.SleepMode ? AmberBrush :
         !_deskPresence.Running ? TextSecondaryBrush :
         !_deskPresence.Enabled ? AmberBrush :
         _deskPresence.PixelSeen ? TextPrimaryBrush :
         TextSecondaryBrush;
 
     public string DeskPresenceToggleLabel => _deskPresence.Enabled ? "Pause" : "Resume";
+    public string DeskPresenceSleepLabel => _deskPresence.SleepMode ? "Wake Desk (Exit Sleep Mode)" : "Bedtime Sleep Mode";
+    public string DeskPresenceSleepIcon => _deskPresence.SleepMode ? "sun.max.fill" : "moon.fill";
+    public MediaBrush DeskPresenceSleepBg => _deskPresence.SleepMode ? AmberSoftBrush : PillBgBrush;
+    public MediaBrush DeskPresenceSleepFg => _deskPresence.SleepMode ? AmberBrush : TextPrimaryBrush;
 
     // WarpKM
     public bool WarpPeerRunning => _telemetry.WarpPeerRunning;
@@ -505,6 +535,10 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(DeskPresenceText));
         OnPropertyChanged(nameof(DeskPresenceTextBrush));
         OnPropertyChanged(nameof(DeskPresenceToggleLabel));
+        OnPropertyChanged(nameof(DeskPresenceSleepLabel));
+        OnPropertyChanged(nameof(DeskPresenceSleepIcon));
+        OnPropertyChanged(nameof(DeskPresenceSleepBg));
+        OnPropertyChanged(nameof(DeskPresenceSleepFg));
     }
 
     private void RaiseMirrorProps()
@@ -590,6 +624,17 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
     {
         bool curEnabled = _deskPresence.Enabled;
         var (snap, msg) = await _engine.ToggleDeskPresencePauseAsync(curEnabled);
+        await _dispatcher.InvokeAsync(() =>
+        {
+            ApplyDeskPresence(snap);
+            BannerText = msg;
+        });
+    }
+
+    public async Task ToggleDeskPresenceSleepModeAsync()
+    {
+        bool curSleeping = _deskPresence.SleepMode;
+        var (snap, msg) = await _engine.ToggleDeskPresenceSleepModeAsync(curSleeping);
         await _dispatcher.InvokeAsync(() =>
         {
             ApplyDeskPresence(snap);
@@ -832,6 +877,22 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
             case "desk-presence":
             {
                 string sub = parts.Length > 1 ? parts[1].ToLowerInvariant() : "toggle";
+                if (sub is "sleep" or "sleep-toggle" or "sleep-on" or "sleep-off")
+                {
+                    bool targetSleep = sub switch
+                    {
+                        "sleep-on" => true,
+                        "sleep-off" => false,
+                        _ => !_deskPresence.SleepMode
+                    };
+                    var (sSnap, sMsg) = await _engine.SetDeskPresenceSleepModeAsync(targetSleep);
+                    await _dispatcher.InvokeAsync(() =>
+                    {
+                        ApplyDeskPresence(sSnap);
+                        BannerText = sMsg;
+                    });
+                    return $"OK: {sMsg}";
+                }
                 bool targetEnable = sub switch
                 {
                     "pause" or "off" => false,
@@ -914,6 +975,7 @@ public sealed class PixelViewModel : INotifyPropertyChanged, IDisposable
         if (_disposed) return;
         _disposed = true;
         _refreshTimer.Stop();
+        _dockWatchTimer.Stop();
         _refreshGate.Dispose();
     }
 }

@@ -390,15 +390,21 @@ struct PixelPopoverView: View {
                 }
             }
 
-            // Card 3: DeskPresence BLE Proximity
+            // Card 3: DeskPresence BLE Proximity & Bedtime Sleep Mode
             sectionCard(title: "DeskPresence BLE Proximity", icon: "wave.3.right.circle.fill") {
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(model.deskPresence.running && model.deskPresence.enabled
-                              ? (model.deskPresence.pixelSeen ? PixelTheme.green : PixelTheme.amber)
-                              : PixelTheme.textSecondary.opacity(0.4))
+                        .fill(model.deskPresence.sleepMode
+                              ? PixelTheme.amber
+                              : (model.deskPresence.running && model.deskPresence.enabled
+                                 ? (model.deskPresence.pixelSeen ? PixelTheme.green : PixelTheme.amber)
+                                 : PixelTheme.textSecondary.opacity(0.4)))
                         .frame(width: 7, height: 7)
-                    if !model.deskPresence.running {
+                    if model.deskPresence.sleepMode {
+                        Text("Sleep Mode ON · Displays dark & muted")
+                            .font(.system(size: 10.6))
+                            .foregroundColor(PixelTheme.amber)
+                    } else if !model.deskPresence.running {
                         Text("DeskPresence daemon offline")
                             .font(.system(size: 10.6))
                             .foregroundColor(PixelTheme.textSecondary)
@@ -431,6 +437,20 @@ struct PixelPopoverView: View {
                     }
                     .buttonStyle(PixelButtonStyle())
                 }
+
+                let sleeping = model.deskPresence.sleepMode
+                actionButton(
+                    title: sleeping ? "Wake Desk (Exit Sleep Mode)" : "Bedtime Sleep Mode",
+                    icon: sleeping ? "sun.max.fill" : "moon.fill",
+                    bg: sleeping ? PixelTheme.amberSoft : PixelTheme.pillBg,
+                    fg: sleeping ? PixelTheme.amber : PixelTheme.textPrimary,
+                    height: 28,
+                    fontSize: 11.2
+                ) {
+                    model.toggleDeskPresenceSleepMode()
+                }
+                .frame(maxWidth: .infinity)
+                .help("Mute audio & keep displays dark across desk until woken")
             }
 
             // Card 4: Quick Actions

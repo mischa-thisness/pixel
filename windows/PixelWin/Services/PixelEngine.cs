@@ -15,6 +15,7 @@ namespace PixelWin.Services;
 public sealed class PixelEngine : IDisposable
 {
     private const string BeamApiBase = "http://127.0.0.1:18420";
+    private const string DeskPresenceApiBase = "http://127.0.0.1:18431";
     private const string ScheduledTaskName = "PixelWin-Tray";
     private const string UpdaterTaskName = "PixelWin-Updater";
     private const string RunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -44,10 +45,14 @@ public sealed class PixelEngine : IDisposable
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
+    private static readonly HttpClient BridgeHealHttp = new() { Timeout = TimeSpan.FromMilliseconds(6500) };
     private static readonly object LogLock = new();
     private const long MaxLogBytes = 1024 * 1024;
 
     private readonly object _mirrorLock = new();
+    private readonly object _healLock = new();
+    private DateTime _lastWifiBounceUtc = DateTime.MinValue;
+    private DateTime _lastBridgeHealUtc = DateTime.MinValue;
     private Process? _mirrorProcess;
     private MirrorMode? _activeMirrorMode;
     private string _lastActiveSerial = "";
@@ -403,6 +408,15 @@ public sealed class PixelEngine : IDisposable
                     return found;
                 }
             }
+        }
+
+        // 4. Tailscale DeskBeacon (:1822) self-heal: bounce sticky off-desk Wi-Fi when docked,
+        //    re-enable Android Wireless Debugging, and connect directly to the discovered TLS port.
+        string? healed = await TryHealViaDeskBridgeAsync(ct);
+        if (healed != null)
+        {
+            _lastActiveSerial = healed;
+            return healed;
         }
 
         var (finalOnline, _) = await ListAdbDevicesAsync(ct);
@@ -1050,32 +1064,108 @@ public sealed class PixelEngine : IDisposable
         var snap = new DeskPresenceSnapshot();
         try
         {
-            if (!File.Exists(DeskPresenceStatusPath))
-                return snap;
-
-            string raw = File.ReadAllText(DeskPresenceStatusPath);
-            using var doc = JsonDocument.Parse(raw);
-            var root = doc.RootElement;
-
-            double tsMs = root.TryGetProperty("timestamp_ms", out var tsEl) && tsEl.TryGetDouble(out double d) ? d : 0;
-            double nowSec = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
-            double ageSec = nowSec - (tsMs / 1000.0);
-
-            snap.Running = ageSec >= -5 && ageSec < 15;
-            snap.Enabled = !root.TryGetProperty("enabled", out var enEl) || enEl.ValueKind != JsonValueKind.False;
-            snap.LastEvent = root.TryGetProperty("last_event", out var evEl) ? (evEl.GetString() ?? "") : "";
-
-            if (root.TryGetProperty("pixel", out var px) && px.ValueKind == JsonValueKind.Object)
+            if (File.Exists(DeskPresenceStatusPath))
             {
-                int pxAge = px.TryGetProperty("age_ms", out var ageEl) && ageEl.TryGetInt32(out int a) ? a : -1;
-                bool seen = px.TryGetProperty("seen", out var seenEl) && seenEl.ValueKind == JsonValueKind.True;
-                snap.PixelSeen = seen && pxAge >= 0 && pxAge < 15000;
-                snap.PixelRssi = px.TryGetProperty("ema_rssi", out var rssiEl) && rssiEl.TryGetDouble(out double r) ? r : -127;
-                snap.PixelDocked = px.TryGetProperty("wireless_docked", out var dkEl) && dkEl.ValueKind == JsonValueKind.True;
+                string raw = File.ReadAllText(DeskPresenceStatusPath);
+                using var doc = JsonDocument.Parse(raw);
+                ApplyDeskPresenceJson(doc.RootElement, snap, checkTimestampAge: true);
             }
         }
         catch { }
+
+        if (!snap.Running)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(400);
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{DeskPresenceApiBase}/api/v1/status");
+                using var resp = SharedHttp.Send(req, cts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    using var stream = resp.Content.ReadAsStream(cts.Token);
+                    using var doc = JsonDocument.Parse(stream);
+                    snap.Running = true;
+                    ApplyDeskPresenceJson(doc.RootElement, snap, checkTimestampAge: false);
+                }
+            }
+            catch { }
+        }
+
         return snap;
+    }
+
+    private static void ApplyDeskPresenceJson(JsonElement root, DeskPresenceSnapshot snap, bool checkTimestampAge)
+    {
+        if (checkTimestampAge)
+        {
+            double tsMs = root.TryGetProperty("timestamp_ms", out var tsEl) && tsEl.TryGetDouble(out double d) ? d : 0;
+            double nowSec = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+            double ageSec = nowSec - (tsMs / 1000.0);
+            snap.Running = ageSec >= -5 && ageSec < 95;
+        }
+        snap.Enabled = !root.TryGetProperty("enabled", out var enEl) || enEl.ValueKind != JsonValueKind.False;
+        snap.SleepMode = root.TryGetProperty("sleep_mode", out var smEl) && smEl.ValueKind == JsonValueKind.True;
+        snap.LastEvent = root.TryGetProperty("last_event", out var evEl) ? (evEl.GetString() ?? "") : "";
+
+        if (root.TryGetProperty("pixel", out var px) && px.ValueKind == JsonValueKind.Object)
+        {
+            int pxAge = px.TryGetProperty("age_ms", out var ageEl) && ageEl.TryGetInt32(out int a) ? a : -1;
+            bool seen = px.TryGetProperty("seen", out var seenEl) && seenEl.ValueKind == JsonValueKind.True;
+            snap.PixelSeen = seen && pxAge >= 0 && pxAge < 20000;
+            snap.PixelRssi = px.TryGetProperty("ema_rssi", out var rssiEl) && rssiEl.TryGetDouble(out double r) ? r : -127;
+            snap.PixelDocked = px.TryGetProperty("wireless_docked", out var dkEl) && dkEl.ValueKind == JsonValueKind.True;
+            if (!snap.SleepMode && px.TryGetProperty("sleep_mode_flag", out var smf) && smf.ValueKind == JsonValueKind.True)
+                snap.SleepMode = true;
+        }
+    }
+
+    public Task<(DeskPresenceSnapshot Snapshot, string Banner)> ToggleDeskPresenceSleepModeAsync(bool currentlySleeping, CancellationToken ct = default)
+        => SetDeskPresenceSleepModeAsync(!currentlySleeping, ct);
+
+    public async Task<(DeskPresenceSnapshot Snapshot, string Banner)> SetDeskPresenceSleepModeAsync(bool active, CancellationToken ct = default)
+    {
+        bool appliedLocal = false;
+        try
+        {
+            string payload = JsonSerializer.Serialize(new { action = active ? "enable" : "disable" });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{DeskPresenceApiBase}/api/v1/sleep-mode")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            using var resp = await SharedHttp.SendAsync(req, ct);
+            appliedLocal = resp.IsSuccessStatusCode;
+        }
+        catch { }
+
+        if (!appliedLocal)
+        {
+            string? exePath = DeskPresenceExeCandidates.FirstOrDefault(File.Exists);
+            if (!string.IsNullOrEmpty(exePath))
+            {
+                var (rc, _, _) = await RunProcessAsync(exePath, new[] { active ? "--sleep-on" : "--sleep-off" }, timeoutMs: 3000, ct: ct);
+                appliedLocal = rc == 0;
+            }
+        }
+
+        // Also sync DeskBeacon on Pixel (:1822) so all 3 desk nodes converge immediately
+        bool appliedPhone = await TryTaskerPostAsync("/sleep/set", new { active });
+
+        if (appliedLocal || appliedPhone)
+        {
+            try { await Task.Delay(250, ct); } catch { }
+        }
+
+        var snap = ProbeDeskPresence();
+        if (appliedLocal || appliedPhone)
+            snap.SleepMode = active;
+
+        if (!appliedLocal && !appliedPhone && !snap.Running)
+            return (snap, "DeskPresence not installed or daemon offline.");
+
+        string msg = active
+            ? "Bedtime Sleep Mode ON — displays dark & audio muted"
+            : "Bedtime Sleep Mode OFF — desk awake";
+        return (snap, msg);
     }
 
     public Task<(DeskPresenceSnapshot Snapshot, string Banner)> ToggleDeskPresencePauseAsync(bool currentlyEnabled, CancellationToken ct = default)
@@ -1724,12 +1814,168 @@ Register-ScheduledTask -TaskName '{UpdaterTaskName}' -Action $action -Trigger @(
         return null;
     }
 
+    private static bool SameIpv4Prefix24(string a, string b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        string[] pa = a.Trim().Split('.');
+        string[] pb = b.Trim().Split('.');
+        if (pa.Length != 4 || pb.Length != 4) return false;
+        return pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2];
+    }
+
+    private async Task<string?> TryConnectBridgeTlsPortAsync(int tlsPort, string? reportedLanIp, CancellationToken ct)
+    {
+        if (tlsPort <= 0 || tlsPort > 65535) return null;
+        var healTargets = new List<string>();
+        if (!string.IsNullOrWhiteSpace(Config.LanIp)
+            && (string.IsNullOrWhiteSpace(reportedLanIp) || SameIpv4Prefix24(Config.LanIp, reportedLanIp)))
+        {
+            AddUnique(healTargets, $"{Config.LanIp}:{tlsPort}");
+        }
+        if (!string.IsNullOrWhiteSpace(Config.TailscaleIp))
+        {
+            AddUnique(healTargets, $"{Config.TailscaleIp}:{tlsPort}");
+        }
+
+        foreach (string target in healTargets)
+        {
+            var (rc, outStr, _) = await RunAdbAsync(new[] { "connect", target }, timeoutMs: 2500, ct: ct);
+            if (rc == 0 && (outStr.Contains("connected to", StringComparison.OrdinalIgnoreCase)
+                         || outStr.Contains("already connected", StringComparison.OrdinalIgnoreCase)))
+            {
+                var (updated, _) = await ListAdbDevicesAsync(ct);
+                string? found = PickPreferredSerial(updated);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private async Task<string?> TryHealViaDeskBridgeAsync(CancellationToken ct)
+    {
+        string token = LoadTaskerToken();
+        if (string.IsNullOrEmpty(token)) return null;
+
+        var hosts = CandidateHosts();
+        if (hosts.Count == 0) return null;
+
+        string? activeBridgeHost = null;
+        bool wirelessDocked = false;
+        string reportedLanIp = "";
+        int quickTlsPort = -1;
+
+        foreach (string host in hosts)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{host}:{Config.TaskerPort}/status");
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                req.Headers.TryAddWithoutValidation("X-Token", token);
+                using var resp = await SharedHttp.SendAsync(req, ct);
+                if (!resp.IsSuccessStatusCode) continue;
+                string body = await resp.Content.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                activeBridgeHost = host;
+                if (root.TryGetProperty("wireless_docked", out var wd) && wd.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    wirelessDocked = wd.GetBoolean();
+                if (root.TryGetProperty("lan_ip", out var lip) && lip.ValueKind == JsonValueKind.String)
+                    reportedLanIp = lip.GetString() ?? "";
+                if (root.TryGetProperty("adb_tls_port", out var tp) && tp.ValueKind == JsonValueKind.Number)
+                    quickTlsPort = tp.GetInt32();
+                break;
+            }
+            catch { }
+        }
+
+        if (string.IsNullOrEmpty(activeBridgeHost))
+            return null;
+
+        // 1. If DeskBeacon already knows an active TLS port (and Pixel isn't docked on the wrong Wi-Fi), connect immediately.
+        bool dockedOnWrongWifi = wirelessDocked
+                              && !string.IsNullOrWhiteSpace(Config.LanIp)
+                              && !string.IsNullOrWhiteSpace(reportedLanIp)
+                              && !SameIpv4Prefix24(Config.LanIp, reportedLanIp);
+
+        if (!dockedOnWrongWifi && quickTlsPort > 0)
+        {
+            string? quickConnected = await TryConnectBridgeTlsPortAsync(quickTlsPort, reportedLanIp, ct);
+            if (quickConnected != null) return quickConnected;
+        }
+
+        // 2. Throttle active Wi-Fi bounce / /adb/enable mutations so offline polls never spin.
+        bool allowActiveHeal = false;
+        bool allowWifiBounce = false;
+        DateTime now = DateTime.UtcNow;
+        lock (_healLock)
+        {
+            if ((now - _lastBridgeHealUtc).TotalSeconds >= 15.0)
+            {
+                _lastBridgeHealUtc = now;
+                allowActiveHeal = true;
+            }
+            if (dockedOnWrongWifi && (now - _lastWifiBounceUtc).TotalSeconds >= 90.0)
+            {
+                _lastWifiBounceUtc = now;
+                allowWifiBounce = true;
+            }
+        }
+
+        if (allowWifiBounce)
+        {
+            Log($"[heal] Pixel wirelessly docked on {reportedLanIp} (expected {Config.LanIp} subnet); bouncing Wi-Fi via Termux SSH");
+            var (sshOk, _) = await TryTermuxSshAsync(
+                "nohup sh -c 'termux-wifi-enable false; sleep 3; termux-wifi-enable true' >/dev/null 2>&1 &",
+                stdinText: null,
+                timeoutMs: 5000);
+            if (sshOk)
+            {
+                try { await Task.Delay(6500, ct); } catch { return null; }
+                reportedLanIp = "";
+                allowActiveHeal = true;
+            }
+        }
+
+        if (!allowActiveHeal)
+            return null;
+
+        // 3. Re-enable Wireless Debugging via DeskBeacon (/adb/enable) and discover the rotating TLS port via NSD.
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://{activeBridgeHost}:{Config.TaskerPort}/adb/enable")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            req.Headers.TryAddWithoutValidation("X-Token", token);
+            using var resp = await BridgeHealHttp.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            int tlsPort = root.TryGetProperty("tls_port", out var tp) && tp.ValueKind == JsonValueKind.Number ? tp.GetInt32() : -1;
+            string newLanIp = root.TryGetProperty("lan_ip", out var lip) && lip.ValueKind == JsonValueKind.String ? (lip.GetString() ?? "") : reportedLanIp;
+            if (tlsPort > 0)
+            {
+                string? healed = await TryConnectBridgeTlsPortAsync(tlsPort, newLanIp, ct);
+                if (healed != null)
+                {
+                    Log($"[heal] Auto-recovered Wireless ADB via DeskBeacon -> {healed}");
+                    return healed;
+                }
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
     private async Task<(bool Ok, string Output)> TryTermuxSshAsync(string remoteCmd, string? stdinText, int timeoutMs)
     {
         string sshBin = File.Exists(SshExePath) ? SshExePath : "ssh.exe";
         var hosts = new List<string>();
-        AddUnique(hosts, Config.LanIp);
         AddUnique(hosts, Config.TailscaleIp);
+        AddUnique(hosts, Config.LanIp);
 
         foreach (string host in hosts)
         {

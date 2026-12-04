@@ -446,7 +446,7 @@
                                     <TextBlock Text="DeskPresence BLE Proximity" FontSize="11.4" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
                                 </StackPanel>
 
-                                <Grid>
+                                <Grid Margin="0,0,0,8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
@@ -459,6 +459,16 @@
                                             ui:CornerProps.Radius="6" Content="{Binding DeskPresenceToggleLabel}"
                                             Click="ToggleDeskPresence_Click"/>
                                 </Grid>
+
+                                <Button Style="{StaticResource FlatBtn}" Height="28" FontSize="11.2" FontWeight="SemiBold"
+                                        Background="{Binding DeskPresenceSleepBg}" Foreground="{Binding DeskPresenceSleepFg}"
+                                        ToolTip="Mute audio &amp; keep displays dark across desk until woken"
+                                        Click="ToggleDeskSleepMode_Click">
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:SfIcon Symbol="{Binding DeskPresenceSleepIcon}" Size="11.5" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding DeskPresenceSleepLabel}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
                             </StackPanel>
                         </Border>
 

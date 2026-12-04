@@ -71,6 +71,7 @@ struct PixelTelemetry: Equatable {
 struct DeskPresenceSnapshot: Equatable {
     var running: Bool = false
     var enabled: Bool = true
+    var sleepMode: Bool = false
     var pixelSeen: Bool = false
     var pixelRssi: Double = -127
     var pixelDocked: Bool = false
@@ -185,6 +186,7 @@ final class PixelModel: ObservableObject {
     private let procLock = NSLock()
     private let refreshLock = NSLock()
     private let shutdownLock = NSLock()
+    private let healLock = NSLock()
 
     private var _config = PixelBridgeConfig()
     private var cachedSelectedCodec: String = "h264"
@@ -193,6 +195,10 @@ final class PixelModel: ObservableObject {
     private var mirrorProcess: Process? = nil
     private var cachedActiveMirrorMode: MirrorMode? = nil
     private var refreshTimer: Timer? = nil
+    private var dockWatchTimer: Timer? = nil
+    private var lastWifiBounceTime: Date = .distantPast
+    private var lastBridgeHealTime: Date = .distantPast
+    private var lastAutoDockHealTime: Date = .distantPast
     private var isPopoverVisible: Bool = false
     private var isRefreshing: Bool = false
     private var isShutdown: Bool = false
@@ -211,11 +217,19 @@ final class PixelModel: ObservableObject {
         return URLSession(configuration: cfg)
     }()
 
+    private lazy var bridgeHealSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 6.5
+        cfg.timeoutIntervalForResource = 7.0
+        return URLSession(configuration: cfg)
+    }()
+
     let adbPath: String
     let scrcpyPath: String
     private let warpkmCLIPath = NSHomeDirectory() + "/.local/bin/warpkm"
     private var warpkmAndroidBin: String { let p = NSHomeDirectory() + "/Projects/warpkm/dist/warpkm-android"; return FileManager.default.fileExists(atPath: p) ? p : (NSHomeDirectory() + "/.warpkm/warpkm-android") }
     private let deskPresenceBinPath = "/Applications/DeskPresence.app/Contents/MacOS/DeskPresence"
+    private let deskPresenceAPIBase = "http://127.0.0.1:18431"
     private let beamAPIBase = "http://127.0.0.1:18420"
     private let meshSshKeyPath = NSHomeDirectory() + "/.ssh/id_ed25519_mesh"
 
@@ -255,8 +269,29 @@ final class PixelModel: ObservableObject {
             self?.syncBeamAudioState()
         }
 
-        // One lightweight parallel probe on startup; no periodic background polling while popover is closed
+        // One lightweight parallel probe on startup; lightweight 15s local file check auto-heals when docked at desk
         refreshAll(autoConnect: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.dockWatchTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+                self?.checkDockedOfflineHeal()
+            }
+        }
+    }
+
+    private func checkDockedOfflineHeal() {
+        guard !isPopoverVisible, !telemetry.connected else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoDockHealTime) >= 45.0 else { return }
+        probeQueue.async { [weak self] in
+            guard let self = self else { return }
+            let desk = self.probeDeskPresenceSync()
+            guard desk.pixelSeen && desk.pixelDocked else { return }
+            DispatchQueue.main.async {
+                self.lastAutoDockHealTime = Date()
+                self.refreshAll(autoConnect: true)
+            }
+        }
     }
 
     func shutdown() {
@@ -270,12 +305,15 @@ final class PixelModel: ObservableObject {
 
         refreshTimer?.invalidate()
         refreshTimer = nil
+        dockWatchTimer?.invalidate()
+        dockWatchTimer = nil
         if let obs = beamNotifObserver {
             DistributedNotificationCenter.default().removeObserver(obs)
             beamNotifObserver = nil
         }
         _ = stopMirrorSync(killExternal: false)
         httpSession.invalidateAndCancel()
+        bridgeHealSession.invalidateAndCancel()
     }
 
     func setCodec(_ codec: String) {
@@ -751,6 +789,13 @@ final class PixelModel: ObservableObject {
                     return found
                 }
             }
+        }
+
+        // 4. Tailscale DeskBeacon (:1822) self-heal: bounce sticky off-desk Wi-Fi when docked,
+        //    re-enable Android Wireless Debugging, and connect directly to the discovered TLS port.
+        if let healed = tryHealViaDeskBridge(config: cfg) {
+            setLastActiveSerial(healed)
+            return healed
         }
 
         let (finalOnline, _) = listAdbDevices()
@@ -1597,11 +1642,149 @@ final class PixelModel: ObservableObject {
         return nil
     }
 
+    private static func sameIpv4Prefix24(_ a: String, _ b: String) -> Bool {
+        let pa = a.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        let pb = b.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        guard pa.count == 4, pb.count == 4 else { return false }
+        return pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2]
+    }
+
+    private func tryConnectBridgeTlsPort(_ tlsPort: Int, reportedLanIp: String, config cfg: PixelBridgeConfig) -> String? {
+        guard tlsPort > 0 && tlsPort <= 65535 else { return nil }
+        var healTargets: [String] = []
+        if !cfg.lanIP.isEmpty && (reportedLanIp.isEmpty || Self.sameIpv4Prefix24(cfg.lanIP, reportedLanIp)) {
+            Self.addUnique(&healTargets, "\(cfg.lanIP):\(tlsPort)")
+        }
+        if !cfg.tailscaleIP.isEmpty {
+            Self.addUnique(&healTargets, "\(cfg.tailscaleIP):\(tlsPort)")
+        }
+        for target in healTargets {
+            let (rc, out, _) = runAdb(["connect", target], timeoutSec: 2.5)
+            if rc == 0 && (out.localizedCaseInsensitiveContains("connected to")
+                        || out.localizedCaseInsensitiveContains("already connected")) {
+                let (updated, _) = listAdbDevices()
+                if let found = pickPreferredSerial(updated, config: cfg) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private func tryHealViaDeskBridge(config cfg: PixelBridgeConfig) -> String? {
+        let token = loadTaskerToken()
+        guard !token.isEmpty else { return nil }
+        let hosts = candidateHosts()
+        guard !hosts.isEmpty else { return nil }
+
+        var activeBridgeHost = ""
+        var wirelessDocked = false
+        var reportedLanIp = ""
+        var quickTlsPort = -1
+
+        for host in hosts {
+            guard let url = URL(string: "http://\(host):\(cfg.taskerPort)/status") else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(token, forHTTPHeaderField: "X-Token")
+
+            var parsed: [String: Any]? = nil
+            let sem = DispatchSemaphore(value: 0)
+            let task = httpSession.dataTask(with: req) { data, resp, _ in
+                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                   let data = data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    parsed = obj
+                }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 1.8) == .timedOut { task.cancel() }
+            if let obj = parsed {
+                activeBridgeHost = host
+                wirelessDocked = (obj["wireless_docked"] as? Bool) ?? false
+                reportedLanIp = (obj["lan_ip"] as? String) ?? ""
+                quickTlsPort = (obj["adb_tls_port"] as? Int) ?? -1
+                break
+            }
+        }
+
+        guard !activeBridgeHost.isEmpty else { return nil }
+
+        let dockedOnWrongWifi = wirelessDocked
+            && !cfg.lanIP.isEmpty
+            && !reportedLanIp.isEmpty
+            && !Self.sameIpv4Prefix24(cfg.lanIP, reportedLanIp)
+
+        if !dockedOnWrongWifi && quickTlsPort > 0 {
+            if let quick = tryConnectBridgeTlsPort(quickTlsPort, reportedLanIp: reportedLanIp, config: cfg) {
+                return quick
+            }
+        }
+
+        var allowActiveHeal = false
+        var allowWifiBounce = false
+        let now = Date()
+        healLock.lock()
+        if now.timeIntervalSince(lastBridgeHealTime) >= 15.0 {
+            lastBridgeHealTime = now
+            allowActiveHeal = true
+        }
+        if dockedOnWrongWifi && now.timeIntervalSince(lastWifiBounceTime) >= 90.0 {
+            lastWifiBounceTime = now
+            allowWifiBounce = true
+        }
+        healLock.unlock()
+
+        if allowWifiBounce {
+            Self.log("[heal] Pixel wirelessly docked on \(reportedLanIp) (expected \(cfg.lanIP) subnet); bouncing Wi-Fi via Termux SSH")
+            let (sshOk, _) = tryTermuxSsh("nohup sh -c 'termux-wifi-enable false; sleep 3; termux-wifi-enable true' >/dev/null 2>&1 &")
+            if sshOk {
+                Thread.sleep(forTimeInterval: 6.5)
+                reportedLanIp = ""
+                allowActiveHeal = true
+            }
+        }
+
+        guard allowActiveHeal else { return nil }
+
+        guard let enableUrl = URL(string: "http://\(activeBridgeHost):\(cfg.taskerPort)/adb/enable") else { return nil }
+        var req = URLRequest(url: enableUrl, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6.5)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue(token, forHTTPHeaderField: "X-Token")
+        req.httpBody = Data("{}".utf8)
+
+        var enableResp: [String: Any]? = nil
+        let sem = DispatchSemaphore(value: 0)
+        let task = bridgeHealSession.dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                enableResp = obj
+            }
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 7.0) == .timedOut { task.cancel() }
+
+        if let obj = enableResp, let tlsPort = obj["tls_port"] as? Int, tlsPort > 0 {
+            let newLan = (obj["lan_ip"] as? String) ?? reportedLanIp
+            if let healed = tryConnectBridgeTlsPort(tlsPort, reportedLanIp: newLan, config: cfg) {
+                Self.log("[heal] Auto-recovered Wireless ADB via DeskBeacon -> \(healed)")
+                return healed
+            }
+        }
+
+        return nil
+    }
+
     private func tryTermuxSsh(_ remoteCmd: String, stdinText: String? = nil) -> (Bool, String) {
         let cfg = currentConfig()
         var hosts: [String] = []
-        Self.addUnique(&hosts, cfg.lanIP)
         Self.addUnique(&hosts, cfg.tailscaleIP)
+        Self.addUnique(&hosts, cfg.lanIP)
 
         for host in hosts {
             let target = cfg.termuxUser.isEmpty ? host : "\(cfg.termuxUser)@\(host)"
@@ -1819,23 +2002,52 @@ final class PixelModel: ObservableObject {
 
     // MARK: - DeskPresence BLE Proximity Integration
 
+    private static func applyDeskPresenceDict(_ obj: [String: Any], into snap: inout DeskPresenceSnapshot, checkTimestampAge: Bool) {
+        if checkTimestampAge {
+            let ts = (obj["timestamp_ms"] as? Double) ?? 0
+            let ageSec = Date().timeIntervalSince1970 - (ts / 1000.0)
+            snap.running = ageSec >= -5 && ageSec < 95
+        }
+        snap.enabled = (obj["enabled"] as? Bool) ?? true
+        snap.sleepMode = (obj["sleep_mode"] as? Bool) ?? false
+        snap.accessibilityTrusted = (obj["accessibility_trusted"] as? Bool) ?? false
+        snap.keychainSaved = (obj["keychain_password_saved"] as? Bool) ?? false
+        snap.lastEvent = (obj["last_event"] as? String) ?? ""
+        if let px = obj["pixel"] as? [String: Any] {
+            let pxAge = (px["age_ms"] as? Int) ?? -1
+            snap.pixelSeen = ((px["seen"] as? Bool) ?? false) && pxAge >= 0 && pxAge < 20000
+            snap.pixelRssi = (px["ema_rssi"] as? Double) ?? -127
+            snap.pixelDocked = (px["wireless_docked"] as? Bool) ?? false
+            if !snap.sleepMode && ((px["sleep_mode_flag"] as? Bool) ?? false) {
+                snap.sleepMode = true
+            }
+        }
+    }
+
     func probeDeskPresenceSync() -> DeskPresenceSnapshot {
         let p = NSHomeDirectory() + "/.local/state/desk-presence/status.json"
         var snap = DeskPresenceSnapshot()
         if let data = FileManager.default.contents(atPath: p),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let ts = (obj["timestamp_ms"] as? Double) ?? 0
-            let ageSec = Date().timeIntervalSince1970 - (ts / 1000.0)
-            snap.running = ageSec >= -5 && ageSec < 15
-            snap.enabled = (obj["enabled"] as? Bool) ?? true
-            snap.accessibilityTrusted = (obj["accessibility_trusted"] as? Bool) ?? false
-            snap.keychainSaved = (obj["keychain_password_saved"] as? Bool) ?? false
-            snap.lastEvent = (obj["last_event"] as? String) ?? ""
-            if let px = obj["pixel"] as? [String: Any] {
-                let pxAge = (px["age_ms"] as? Int) ?? -1
-                snap.pixelSeen = ((px["seen"] as? Bool) ?? false) && pxAge >= 0 && pxAge < 15000
-                snap.pixelRssi = (px["ema_rssi"] as? Double) ?? -127
-                snap.pixelDocked = (px["wireless_docked"] as? Bool) ?? false
+            Self.applyDeskPresenceDict(obj, into: &snap, checkTimestampAge: true)
+        }
+        if !snap.running, let url = URL(string: "\(deskPresenceAPIBase)/api/v1/status") {
+            let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 0.45)
+            var parsed: [String: Any]? = nil
+            let sem = DispatchSemaphore(value: 0)
+            let task = httpSession.dataTask(with: req) { data, resp, _ in
+                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                   let data = data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    parsed = obj
+                }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 0.5) == .timedOut { task.cancel() }
+            if let obj = parsed {
+                snap.running = true
+                Self.applyDeskPresenceDict(obj, into: &snap, checkTimestampAge: false)
             }
         }
         return snap
@@ -1885,6 +2097,59 @@ final class PixelModel: ObservableObject {
         actionQueue.async { [weak self] in
             guard let self = self else { return }
             let (snap, msg) = self.setDeskPresenceEnabledSync(targetEnable)
+            DispatchQueue.main.async {
+                self.deskPresence = snap
+                self.lastBanner = msg
+            }
+        }
+    }
+
+    func setDeskPresenceSleepModeSync(_ active: Bool) -> (DeskPresenceSnapshot, String) {
+        var appliedLocal = false
+        if let url = URL(string: "\(deskPresenceAPIBase)/api/v1/sleep-mode") {
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 1.5)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["action": active ? "enable" : "disable"])
+            let sem = DispatchSemaphore(value: 0)
+            let task = httpSession.dataTask(with: req) { _, resp, _ in
+                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                    appliedLocal = true
+                }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 1.8) == .timedOut { task.cancel() }
+        }
+
+        if !appliedLocal && FileManager.default.isExecutableFile(atPath: deskPresenceBinPath) {
+            let (rc, _, _) = runProcess(deskPresenceBinPath, arguments: [active ? "--sleep-on" : "--sleep-off"], timeoutSec: 3.0)
+            appliedLocal = (rc == 0)
+        }
+
+        let appliedPhone = tryTaskerPost(path: "/sleep/set", payload: ["active": active])
+        if appliedLocal || appliedPhone {
+            usleep(250_000)
+        }
+
+        var snap = probeDeskPresenceSync()
+        if appliedLocal || appliedPhone {
+            snap.sleepMode = active
+        }
+        if !appliedLocal && !appliedPhone && !snap.running {
+            return (snap, "DeskPresence not installed or daemon offline.")
+        }
+        let msg = active
+            ? "Bedtime Sleep Mode ON — displays dark & audio muted"
+            : "Bedtime Sleep Mode OFF — desk awake"
+        return (snap, msg)
+    }
+
+    func toggleDeskPresenceSleepMode() {
+        let targetSleep = !deskPresence.sleepMode
+        actionQueue.async { [weak self] in
+            guard let self = self else { return }
+            let (snap, msg) = self.setDeskPresenceSleepModeSync(targetSleep)
             DispatchQueue.main.async {
                 self.deskPresence = snap
                 self.lastBanner = msg
@@ -1997,6 +2262,20 @@ final class PixelModel: ObservableObject {
         case "desk-presence":
             let cur = probeDeskPresenceSync()
             let sub = parts.count > 1 ? parts[1].lowercased() : "toggle"
+            if sub == "sleep" || sub == "sleep-toggle" || sub == "sleep-on" || sub == "sleep-off" {
+                let targetSleep: Bool
+                switch sub {
+                case "sleep-on": targetSleep = true
+                case "sleep-off": targetSleep = false
+                default: targetSleep = !cur.sleepMode
+                }
+                let (sSnap, sMsg) = setDeskPresenceSleepModeSync(targetSleep)
+                DispatchQueue.main.async {
+                    self.deskPresence = sSnap
+                    self.lastBanner = sMsg
+                }
+                return "OK: \(sMsg)"
+            }
             let targetEnable: Bool
             switch sub {
             case "pause", "off": targetEnable = false

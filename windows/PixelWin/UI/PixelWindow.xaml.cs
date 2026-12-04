@@ -167,6 +167,7 @@ public partial class PixelWindow : Window
     private void WarpCursor_Click(object sender, RoutedEventArgs e) => _ = _vm.WarpCursorToPixelAsync();
     private void RestartWarpPeer_Click(object sender, RoutedEventArgs e) => _ = _vm.RestartWarpPeerAsync();
     private void ToggleDeskPresence_Click(object sender, RoutedEventArgs e) => _ = _vm.ToggleDeskPresencePauseAsync();
+    private void ToggleDeskSleepMode_Click(object sender, RoutedEventArgs e) => _ = _vm.ToggleDeskPresenceSleepModeAsync();
     private void ToggleBeamAudio_Click(object sender, RoutedEventArgs e) => _ = _vm.ToggleBeamAudioAsync();
 
     private void WakeSleep_Click(object sender, RoutedEventArgs e) => _ = _vm.ToggleWakeSleepAsync();
