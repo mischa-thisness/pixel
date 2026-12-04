@@ -16,11 +16,12 @@ jobs:
   verify:
     name: Windows WPF Build + MCP Self-Test + Cross-OS Parity + PII Hygiene
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "8.0.x"
 
@@ -133,8 +134,9 @@ jobs:
     name: macOS Swift Build (Tags & Manual Dispatch)
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-14
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compile macOS Pixel.app (staged verification)
         run: |
           chmod +x macos/PixelApp/build.sh
