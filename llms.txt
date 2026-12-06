@@ -1,6 +1,6 @@
 # Pixel — Cross-Platform Android & Pixel Companion Suite (v1.4.0)
 
-> Zero-cloud desktop companion, scrcpy mirroring/Flex Display/webcam controller, Android Termux/Tasker mesh suite, and native embedded MCP / REST / OpenAPI 3.1 / SSE AI agent server across macOS, Windows 11, Linux, and Android.
+> Cross-OS Swift/WPF Android & Pixel desktop companion: AV1/H.264 scrcpy mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon ADB self-heal, Android Termux/Tasker mesh suite, and native embedded MCP / REST / OpenAPI 3.1 / SSE AI agent server across macOS, Windows 11, Linux, and Android.
 
 ## Quick AI Agent Connection
 

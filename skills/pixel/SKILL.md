@@ -1,6 +1,6 @@
 ---
 name: pixel
-description: Control Android and Google Pixel devices over local USB/LAN/Tailscale ADB, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, clipboard, apps, safe /sdcard/ file transfers, and Termux peer mesh via embedded MCP (:18434/mcp), REST/SSE, or CLI with zero cloud dependency.
+description: Control Android and Google Pixel devices over local USB/LAN/Tailscale ADB, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, clipboard, apps, safe /sdcard/ file transfers, and Termux peer mesh via pinned ADB, AV1/H.264 scrcpy, DeskBeacon (:1822), embedded MCP (:18434/mcp), REST/SSE, or CLI.
 ---
 
 # Pixel Companion Suite — Portable AI Agent Skill

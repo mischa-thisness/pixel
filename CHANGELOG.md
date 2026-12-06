@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Cortex Workspace Retrieval Overrides (`.agents/cortex.json`):** Added per-repo `.agents/cortex.json` normalizing workspace identity (`pixel`) with SovereignDeck, DeskPresence, scrcpy, ADB, and BLE signal keywords.
 
 ### Changed
+- **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
 - **Documentation & Sovereign Studio Visuals (`2026-12-05`):** Updated `README.md` (`v1.5.0`) to document the unified 3-tab `Pixel | Displays | Alerts` DeskLux consolidation, dual embedded MCP servers (`:18434` & `:18432`), `desk` CLI parity, DeskBeacon Wireless ADB/Wi-Fi self-heal, and Bedtime Sleep Mode parity; refreshed `docs/assets/architecture.png` and added `docs/assets/showcase-unified.png`.
 
 ## [v1.5.0] — 2026-12-04

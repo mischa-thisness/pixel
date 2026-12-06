@@ -2,7 +2,7 @@
 
 ## Security Architecture & Guardrails
 
-`pixel` is designed as a **zero-cloud, local-first** Android/Pixel companion and AI agent control suite:
+`pixel` operates directly over USB, private LAN, and authenticated Tailscale links with loopback-bound MCP servers (`:18434` & `:18432`):
 
 - **Loopback-Only by Default (`127.0.0.1:18434`):** Both embedded desktop MCP servers (`Pixel.app` on macOS, `PixelWin.exe` on Windows) and `mcp/pixel_mcp.py --http` bind strictly to `127.0.0.1` by default.
 - **Browser CSRF / DNS-Rebinding Protection:** Every HTTP endpoint rejects requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and emits `Cache-Control: no-store`.

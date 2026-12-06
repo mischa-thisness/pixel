@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`pixel` v1.4.0)
 
-`pixel` ships as a **first-class, AI-agent-native Android & Pixel companion platform** with zero cloud dependencies. Whenever `Pixel.app` (macOS), `PixelWin.exe` (Windows), or `python3 mcp/pixel_mcp.py --http` is running, it exposes:
+`pixel` ships with dual embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE servers** (`:18434` device control & `:18432` display luminance). Whenever `Pixel.app` (macOS), `PixelWin.exe` (Windows), or `python3 mcp/pixel_mcp.py --http` is running, it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18434/mcp` (zero runtime dependencies)
 - **Universal Stdio MCP:** `python3 mcp/pixel_mcp.py` (macOS / Windows / Linux, pure Python 3.9+ stdlib, proxies live `:18434/mcp` and falls back to standalone ADB/scrcpy/Beam/config execution when the desktop app is closed)

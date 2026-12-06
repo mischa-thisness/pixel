@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
   <img src="docs/assets/hero-banner.png" alt="Pixel Suite — ANDROID CONTINUITY ENGINE" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # Pixel — Unified Android Companion & 3-Display Nits Suite (v1.5.0)
 
@@ -11,9 +11,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20%7C%20Android-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20ADB-16A34A?style=flat-square)](#security-model)
+[![Mirroring](https://img.shields.io/badge/Mirroring-AV1_%2F_H.264_scrcpy_%C2%B7_Dual_MCP-00F5D4?style=flat-square)](#highlights)
 
-Zero-cloud unified desktop companion combining **Google Pixel / Android control** (`scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Termux/Tasker mesh) with **built-in DeskLux 3-display nits-calibrated brightness sync** (Calibration Patch Studio + keep-awake Display-Off) and **dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`)** across **macOS**, **Windows 11**, **Linux**, and **Android**.
+Cross-OS native desktop companion (Swift + C# WPF) combining **Google Pixel / Android control** (`scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Termux/Tasker mesh) with **built-in DeskLux 3-display nits-calibrated brightness sync** (Calibration Patch Studio + keep-awake Display-Off) and **dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`)** across **macOS**, **Windows 11**, **Linux**, and **Android**.
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configpixelconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
@@ -21,7 +21,7 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
@@ -31,7 +31,7 @@ Licensed under the [MIT License](LICENSE).
 <p align="center">
   <img src="docs/assets/showcase-unified.png" alt="Pixel v1.5.0 — Unified 3-Tab Displays Control, Dual Embedded MCP & DeskBeacon Wireless ADB Self-Heal" width="100%" />
 </p>
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -140,13 +140,13 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer auth, and self-test 
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="Pixel Suite Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -270,7 +270,7 @@ Both `Pixel.app`, `PixelWin.exe`, and `mcp/pixel_mcp.py` share the exact same co
 
 ## Security Model
 
-- **Zero Cloud:** All ADB, `scrcpy`, Tasker/Termux, and MCP/REST/SSE traffic stays strictly on USB, your local LAN, or your private Tailscale mesh.
+- **Direct USB / LAN / Tailscale Transport:** All ADB, `scrcpy`, DeskBeacon (`:1822`), Termux, and dual MCP/REST/SSE (`:18434` & `:18432`) traffic runs directly over USB, private LAN, or Tailscale.
 - **Loopback-Only Default & CSRF Defense:** All HTTP endpoints bind to `127.0.0.1` by default, reject browser `Origin:` headers (`403 browser_origin_forbidden`), and send `Cache-Control: no-store`.
 - **Least-Privilege Guardrails & Secret Redaction:** `pixel_files` enforces strict `/sdcard/` sandboxing with traversal checks, `pixel_input` is gated by `agent_allow_input`, and `pixel://config` / `GET /api/v1/config` automatically redact secret tokens.
 - **User-Isolated IPC:** macOS uses a `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`); Windows uses a user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`).
