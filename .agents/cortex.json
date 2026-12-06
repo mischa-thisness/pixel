@@ -1,0 +1,25 @@
+{
+  "workspace_name": "pixel",
+  "ws_memories_cap": 4,
+  "ws_artifacts_cap": 2,
+  "workspace_entity_hints": {
+    "pixel": [
+      "Pixel 10 Pro XL",
+      "SovereignDeck",
+      "DeskPresence",
+      "PixelWin",
+      "Pixel.app",
+      "m-pixel"
+    ]
+  },
+  "signal_keywords": [
+    "mustang",
+    "sovereigndeck",
+    "scrcpy",
+    "adb",
+    "deskpresence",
+    "ble",
+    "hmac",
+    "rssi"
+  ]
+}

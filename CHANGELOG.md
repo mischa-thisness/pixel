@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Cortex Workspace Retrieval Overrides (`.agents/cortex.json`):** Added per-repo `.agents/cortex.json` normalizing workspace identity (`pixel`) with SovereignDeck, DeskPresence, scrcpy, ADB, and BLE signal keywords.
+
 ### Changed
 - **Documentation & Sovereign Studio Visuals (`2026-12-05`):** Updated `README.md` (`v1.5.0`) to document the unified 3-tab `Pixel | Displays | Alerts` DeskLux consolidation, dual embedded MCP servers (`:18434` & `:18432`), `desk` CLI parity, DeskBeacon Wireless ADB/Wi-Fi self-heal, and Bedtime Sleep Mode parity; refreshed `docs/assets/architecture.png` and added `docs/assets/showcase-unified.png`.
 
