@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# Pixel — Cross-Platform Android & Pixel Companion Suite (v1.4.0)
+# Pixel — Unified Android Companion & 3-Display Nits Suite (v1.5.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/pixel?style=flat-square)](https://github.com/mischa-thisness/pixel/releases)
 [![CI](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml)
@@ -13,7 +13,7 @@
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
 [![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20ADB-16A34A?style=flat-square)](#security-model)
 
-Zero-cloud desktop companion, `scrcpy` mirroring / Flex Virtual Display / webcam controller, Android Termux/Tasker mesh companion, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** for **Google Pixel** and Android devices across **macOS**, **Windows 11**, **Linux**, and **Android**.
+Zero-cloud unified desktop companion combining **Google Pixel / Android control** (`scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Termux/Tasker mesh) with **built-in DeskLux 3-display nits-calibrated brightness sync** (Calibration Patch Studio + keep-awake Display-Off) and **dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`)** across **macOS**, **Windows 11**, **Linux**, and **Android**.
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configpixelconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
@@ -25,7 +25,11 @@ Licensed under the [MIT License](LICENSE).
 ## Visual Showcase
 
 <p align="center">
-  <img src="docs/assets/showcase-desktop.png" alt="Pixel Suite Visual Showcase" width="100%" />
+  <img src="docs/assets/showcase-desktop.png" alt="Pixel Suite Visual Showcase — macOS Pixel.app & Windows 11 PixelWin" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/showcase-unified.png" alt="Pixel v1.5.0 — Unified 3-Tab Displays Control, Dual Embedded MCP & DeskBeacon Wireless ADB Self-Heal" width="100%" />
 </p>
 <!-- sovereign-studio:showcase:end -->
 
@@ -33,19 +37,20 @@ Licensed under the [MIT License](LICENSE).
 
 ## Highlights
 
-- **AI-Native / Full Read & Write MCP Control (Zero Dependencies):**
-  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18434/mcp`):** Built directly into both macOS `Pixel.app` (Swift) and Windows `PixelWin.exe` (C# / .NET 8) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node install.
-  - **Universal Stdio & Standalone HTTP MCP:** Zero-dependency Python 3.9+ stdlib server (`mcp/pixel_mcp.py`, macOS/Windows/Linux, proxying live `:18434/mcp` with full standalone ADB/scrcpy/Beam/config fallback) + native zero-Python `PixelWin.exe --mcp` (Windows) and `pixel mcp` (macOS).
-  - **12 Intent-Shaped Tools + 4 Live Resources + 3 Prompts:** Full read/write control over ADB connections, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, 3-tier clipboard sync, apps/URLs, guarded touch/key input, screenshots/UI XML capture, sandboxed `/sdcard/` file transfers, device system toggles, peer mesh hosts, and config guardrails.
-  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/pixel/SKILL.md](skills/pixel/SKILL.md).
+- **AI-Native / Full Read & Write Dual Embedded MCP Control (Zero Dependencies):**
+  - **Dual Embedded Streamable HTTP MCP (`http://127.0.0.1:18434/mcp` & `http://127.0.0.1:18432/mcp`):** Built directly into both macOS `Pixel.app` (Swift) and Windows `PixelWin.exe` (C# / .NET 8) — exposing **12 Pixel tools** on `:18434` and **10 DeskLux display-sync tools** on `:18432` from one resident process with zero Python/Node install.
+  - **Universal Stdio & Standalone HTTP MCP:** Zero-dependency Python 3.9+ stdlib server (`mcp/pixel_mcp.py`, macOS/Windows/Linux, proxying live `:18434/mcp` with full standalone ADB/scrcpy/Beam/config fallback) + native zero-Python `PixelWin.exe --mcp` / `PixelWin.exe desk --mcp` (Windows) and `pixel mcp` (macOS).
+  - **12 Pixel Tools + 10 DeskLux Display Tools + Live Resources & Prompts:** Full read/write control over ADB connections, scrcpy mirroring/Flex Display/webcam, Beam audio bridge, notifications, 3-tier clipboard sync, apps/URLs, guarded touch/key input, screenshots/UI XML capture, sandboxed `/sdcard/` file transfers, device system toggles, peer mesh hosts, multi-display nits brightness/presets/calibration/display-off, and config guardrails.
+  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream on both `:18434` and `:18432`, plus repo-root [llms.txt](llms.txt) and portable [skills/pixel/SKILL.md](skills/pixel/SKILL.md).
   - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF blocking (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agent_remote_token`), master kill switch (`agent_mcp_enabled`), `agent_allow_input` / `agent_allow_shell` (default `false`) / `/sdcard/` sandbox, and automatic secret redaction.
 
-- **1:1 Cross-OS Desktop Control Center (macOS `Pixel.app` + Windows `PixelWin`):**
-  - Unified 400×708 dark-glass popover/flyout and 4-state SF Symbol menu bar / system tray icons across macOS and Windows 11.
+- **Unified 3-Tab Cross-OS Desktop Control Center (macOS `Pixel.app` + Windows `PixelWin` — v1.5.0):**
+  - Unified 400×708 dark-glass 3-tab popover/flyout (**`Pixel | Displays | Alerts`**) and 4-state SF Symbol menu bar / system tray icons across macOS and Windows 11, consolidating **DeskLux** directly into `Pixel.app` and `PixelWin` to eliminate a redundant resident tray/menu-bar daemon while keeping `DeskPresence` (`:18431`) strictly isolated.
+  - **Built-In DeskLux 3-Display Nits Brightness Sync (`Displays` Tab + `desk` CLI):** Synchronizes perceptual nits across external 4K OLED (`HDR SDR-White` / `DDC/CI`), MacBook Pro XDR (`BetterDisplay`), and laptop OLED (`WMI` + calibrated LUT), with `Control` and `Calibrate` sub-views, Calibration Patch Studio, native OSD pill, keep-awake `Displays Off` / `Wake`, global hotkeys (`Ctrl+Alt+D / - / = / L` on Windows, zero-TCC Carbon `⌃⌥⌘D` on macOS), and unified `PixelWin.exe desk <status|set|step|preset|sync|calibrate|displays-off|wake>` CLI commands.
   - **Mirroring Modes (`scrcpy`):** Screen-Off Mirror, Screen-On Mirror, Flex Virtual Display (`1280x960/240`), and 1080p60 Back Camera Webcam — with 3-way codec selector (`AV1` / `H.265` / `H.264`), non-invasive `--keep-active`, and instant startup diagnostics. Uses flicker-free OpenGL on macOS (`--hwdec=disabled --render-driver=opengl`) and hardware D3D11/NVDEC on Windows 11 (`--hwdec=auto`).
-  - **Auto-Discovery ADB Reconnect:** Automatically picks USB devices first (or a pinned `device_serial`), then discovers rotating Android Wireless Debugging TLS ports via `adb mdns services` / `dns-sd`, falling back to configured LAN and Tailscale IPs.
-  - **Unified Local IPC & CLI (`pixel` on macOS / `PixelWin.exe` on Windows):** Secured via `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`) and user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`) with 1:1 CI-enforced CLI and JSON schema parity.
-  - **Ecosystem Integrations:** Works seamlessly alongside **WarpKM** direct cursor ([`mischa-thisness/warpkm`](https://github.com/mischa-thisness/warpkm)), **DeskPresence** BLE proximity ([`mischa-thisness/desk-presence`](https://github.com/mischa-thisness/desk-presence)), and **Sonos Beam** 48 kHz raw-PCM Pixel audio mixer ([`mischa-thisness/sonos-beam`](https://github.com/mischa-thisness/sonos-beam)).
+  - **Auto-Discovery & DeskBeacon Wireless ADB/Wi-Fi Self-Heal:** Automatically picks USB devices first (or a pinned `device_serial`), discovers rotating Android Wireless Debugging TLS ports via `adb mdns services` / `dns-sd`, prioritizes Tailscale IP for the Android HTTP bridge (with Tailscale HTTP ATS enabled in `Pixel.app`), and self-heals dropped Wireless ADB / wrong-SSID Wi-Fi via **DeskBeacon** (`:1822` `POST /adb/enable` + optional Termux Wi-Fi recovery).
+  - **Bedtime Sleep Mode Parity & Unified Local IPC/CLI (`pixel` on macOS / `PixelWin.exe` on Windows):** Full UI and CLI parity for DeskPresence Bedtime Sleep Mode (`desk-presence sleep-on|sleep-off|sleep-toggle`), secured via `0600` Unix domain socket (`/tmp/pixelapp-<uid>.sock`) and user-SID ACL Named Pipe (`\\.\pipe\PixelWin_IPC_v1`) with 1:1 CI-enforced CLI and JSON schema parity.
+  - **Ecosystem Integrations:** Works seamlessly alongside **WarpKM** direct cursor ([`mischa-thisness/warpkm`](https://github.com/mischa-thisness/warpkm)), **DeskPresence** BLE proximity & Tailscale `:1822` bridge ([`mischa-thisness/desk-presence`](https://github.com/mischa-thisness/desk-presence)), standalone **DeskLux** ([`mischa-thisness/desklux`](https://github.com/mischa-thisness/desklux)), and **Sonos Beam** 48 kHz raw-PCM Pixel audio mixer ([`mischa-thisness/sonos-beam`](https://github.com/mischa-thisness/sonos-beam)).
   - **Zero-Exposure Automatic Updates & Termux Mesh:** Rollback-safe Git `--ff-only` updaters across macOS, Windows, and Android Termux, plus config-driven Termux `mesh` CLI, Termux:Widget shortcuts, and Termux:Tasker scripts.
 
 ---
@@ -67,7 +72,7 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http", "url": "http://127.0.0.1:18434/mcp" } }`.
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "pixel": { "type": "http", "url": "http://127.0.0.1:18434/mcp" } }`. The embedded DeskLux display-sync server is also served simultaneously on `http://127.0.0.1:18432/mcp` (exposing 10 `desklux_*` tools — see [`mischa-thisness/desklux`](https://github.com/mischa-thisness/desklux) for the full schema).
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python):**
 - **Cross-platform Python 3.9+ stdlib** (proxies live `:18434/mcp`, falls back to standalone ADB/scrcpy if desktop app is closed):
@@ -156,14 +161,14 @@ pixel/
 ├── skills/
 │   └── pixel/SKILL.md            # Portable cross-agent skill definition
 ├── macos/
-│   ├── PixelApp/                 # Native SwiftUI/AppKit macOS menu bar app + Unix IPC + Embedded MCP
+│   ├── PixelApp/                 # Native SwiftUI/AppKit 3-tab app (Pixel + Sources/DeskLux/), IPC & Dual MCP (:18434 & :18432)
 │   ├── update.sh                 # Zero-exposure Git-pull auto-updater (rollback-safe)
 │   ├── install-autoupdate.sh     # One-command macOS LaunchAgent bootstrap (5-min poll)
 │   ├── hammerspoon/              # Optional Flex Display, Full Mirror, AirPods handoff & ADB kill-switch
 │   ├── launchagents/             # us.thisness.pixelapp.plist + us.thisness.pixel-updater.plist
 │   └── raycast/                  # pixel-hud.sh Raycast launcher
 ├── windows/
-│   ├── PixelWin/                 # Native .NET 8 WPF tray app + Named Pipe IPC + Embedded MCP
+│   ├── PixelWin/                 # Native .NET 8 WPF 3-tab app (Pixel + Services/DeskLux/), IPC & Dual MCP (:18434 & :18432)
 │   ├── update.ps1                # Zero-exposure Git-pull auto-updater (rollback-safe)
 │   ├── install-autoupdate.ps1    # One-command Windows Scheduled Task bootstrap (5-min poll)
 │   ├── bin/                      # Dynamic WinGet adb.cmd & scrcpy.cmd shims (single ADB daemon)

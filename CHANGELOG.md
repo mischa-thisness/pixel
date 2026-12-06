@@ -6,7 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Documentation & Sovereign Studio Visuals (`2026-12-05`):** Updated `README.md` (`v1.5.0`) to document the unified 3-tab `Pixel | Displays | Alerts` DeskLux consolidation, dual embedded MCP servers (`:18434` & `:18432`), `desk` CLI parity, DeskBeacon Wireless ADB/Wi-Fi self-heal, and Bedtime Sleep Mode parity; refreshed `docs/assets/architecture.png` and added `docs/assets/showcase-unified.png`.
+
 ## [v1.5.0] — 2026-12-04
+
+### Highlights
+- **CI & Repo Hygiene (`cf5d6c2`):** Upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
 
 ### Added
 - **Unified Pixel + DeskLux Companion (Windows `PixelWin` & macOS `Pixel.app`):** Consolidated 3-display nits-calibrated brightness sync (`ASUS PG32UCDP`, `MacBook Pro XDR`, `Legion Pro 7 OLED`), native OSD pill, Calibration Studio, keep-awake `Displays Off` / `Wake`, global hotkeys (`Ctrl+Alt+D/-/=/L` on Windows, zero-TCC Carbon `⌃⌥⌘D` on macOS), embedded `DeskLuxAgentServer` (`127.0.0.1:18432`, 10 MCP tools + REST v1 + SSE), and unified `desk` CLI subcommand directly into `PixelWin` and `Pixel.app`, eliminating a redundant resident tray/menu-bar process on both platforms while keeping `DeskPresence` (`:18431`) strictly isolated.
