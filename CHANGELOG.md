@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Couch-to-Pixel Autonomous App Builder (`windows/pixel_vibe_deploy.py`):** Added config-driven Gradle APK builder and zero-popup Shizuku UID 2000 deployer/auto-launcher (`:1822/shizuku/action` `install_apk` + `launch_pkg` with automatic ADB fallback) for voice-driven mobile app build loops.
+- **Android 17 AVF Debian Linux Terminal Supercharger & Offline Field AI (`android/setup/supercharge-pixel-linux.sh`):** Added zero-secret idempotent provisioning script for Android 17's native pKVM Debian Linux Terminal (`com.android.virtualization.terminal`) with Android 16/17 shared-path auto-detection (`/mnt/shared/Download`), modern dev/agent toolchains (`git`, `rg`, `fd`, `fzf`, `tmux`, `python3`, `uv`, `node`, `mosh`, `openssh-server`), key-only SSH on port `2222`, Tailscale (`ts-up`), `pixel-bridge` CLI helper, and 100% Offline Field AI (`Ollama` ARM64 listening on `0.0.0.0:11434`, RAM-aware `qwen2.5` model pull, `offline-ai`, `offline-transcribe`, and RAM-safe `-j2` `whisper.cpp` NEON build).
 - **Cortex Workspace Retrieval Overrides (`.agents/cortex.json`):** Added per-repo `.agents/cortex.json` normalizing workspace identity (`pixel`) with SovereignDeck, DeskPresence, scrcpy, ADB, and BLE signal keywords.
 
 ### Changed
