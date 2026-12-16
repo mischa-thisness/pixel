@@ -1,19 +1,20 @@
-# Pixel — Cross-Platform Android & Pixel Companion Suite (v1.4.0)
+# Pixel — Unified Android Companion & 3-Display Nits Suite (v1.6.0)
 
-> Cross-OS Swift/WPF Android & Pixel desktop companion: AV1/H.264 scrcpy mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon ADB self-heal, Android Termux/Tasker mesh suite, and native embedded MCP / REST / OpenAPI 3.1 / SSE AI agent server across macOS, Windows 11, Linux, and Android.
+> Cross-OS Swift/WPF Android & Pixel desktop companion with consolidated DeskLux 3-display nits brightness sync (`Pixel | Displays | Alerts` 3-tab UI + `desk` CLI), AV1/H.264 `scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon (`:1822`) Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Android 17 AVF Debian Linux Terminal + 100% Offline Field AI (`Ollama` ARM64 `:11434`, `qwen2.5`, `whisper.cpp` NEON), Couch-to-Pixel Gradle APK builder & Shizuku UID 2000 deployer, Android Termux/Tasker mesh, and dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`) across macOS, Windows 11, Linux, and Android.
 
 ## Quick AI Agent Connection
 
-- **Streamable HTTP MCP (embedded in Pixel.app & PixelWin):** `http://127.0.0.1:18434/mcp`
-- **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/pixel_mcp.py`
-- **Standalone HTTP MCP (cross-platform Python 3 stdlib):** `python3 mcp/pixel_mcp.py --http --port 18434`
-- **Stdio MCP (Windows native, zero Python):** `PixelWin.exe --mcp`
+- **Streamable HTTP MCP — Pixel Device Control (embedded in `Pixel.app` & `PixelWin.exe`):** `http://127.0.0.1:18434/mcp` (12 tools)
+- **Streamable HTTP MCP — DeskLux Display Sync (embedded in `Pixel.app` & `PixelWin.exe`):** `http://127.0.0.1:18432/mcp` (10 `desklux_*` tools)
+- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps):** `python3 mcp/pixel_mcp.py`
+- **Standalone HTTP MCP (cross-platform Python 3.9+ stdlib):** `python3 mcp/pixel_mcp.py --http --port 18434`
+- **Stdio MCP (Windows native, zero Python):** `PixelWin.exe --mcp` (Pixel) / `PixelWin.exe desk --mcp` (DeskLux)
 - **Stdio MCP (macOS native, zero Python):** `/Applications/Pixel.app/Contents/MacOS/Pixel mcp`
-- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18434/openapi.json`
-- **Live SSE State Stream:** `http://127.0.0.1:18434/api/v1/events`
-- **Agent Discovery Manifest:** `http://127.0.0.1:18434/.well-known/agent.json`
+- **OpenAPI 3.1 Schemas:** `http://127.0.0.1:18434/openapi.json` & `http://127.0.0.1:18432/openapi.json`
+- **Live SSE State Streams:** `http://127.0.0.1:18434/api/v1/events` & `http://127.0.0.1:18432/api/v1/events`
+- **Agent Discovery Manifests:** `http://127.0.0.1:18434/.well-known/agent.json` & `http://127.0.0.1:18432/.well-known/agent.json`
 
-## MCP Tools (12)
+## Pixel MCP Tools (`:18434`, 12 Tools)
 - `pixel_status` (read-only): Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions, and guardrails
 - `pixel_sessions`: Start/stop/toggle/inspect `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge`
 - `pixel_adb_connection`: `list_devices`, `connect_wireless`, `switch_usb`, `reconnect`, `pin_serial`
@@ -27,20 +28,23 @@
 - `pixel_mesh_command`: `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts
 - `pixel_config`: `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails
 
-## MCP Resources (4)
-- `pixel://status`
-- `pixel://sessions`
-- `pixel://devices`
-- `pixel://config` (secrets redacted)
+## Pixel MCP Resources (4) & Prompts (3)
+- **Resources:** `pixel://status`, `pixel://sessions`, `pixel://devices`, `pixel://config` (secrets redacted)
+- **Prompts:** `start-flex-workspace`, `diagnose-adb-and-scrcpy`, `capture-and-triage-phone`
 
-## MCP Prompts (3)
-- `start-flex-workspace`
-- `diagnose-adb-and-scrcpy`
-- `capture-and-triage-phone`
+## Embedded DeskLux Display Sync (`:18432` & `Displays` Tab — v1.5.0+)
+- Consolidated directly into `Pixel.app` (`macos/PixelApp/Sources/DeskLux/`) and `PixelWin.exe` (`windows/PixelWin/Services/DeskLux/`) under the unified 3-tab `Pixel | Displays | Alerts` UI (`Control` + `Calibrate` sub-views, Calibration Patch Studio, native OSD pill, keep-awake `Displays Off` / `Wake`, global hotkeys) while keeping `DeskPresence` (`:18431`) strictly isolated.
+- Exposes 10 `desklux_*` MCP tools, REST v1 (`/api/v1/{status,displays,calibration,config,diagnostics,events,brightness,preset,power,peers,sync,schedule}`), OpenAPI 3.1, and SSE on `http://127.0.0.1:18432`, plus unified `desk <status|set|step|preset|sync|calibrate|displays-off|wake>` CLI parity and `desk-presence sleep-on|sleep-off|sleep-toggle` Bedtime Sleep Mode parity.
+
+## Android 17 AVF Linux VM, Offline Field AI & Autonomous APK Deploy (`v1.6.0`)
+- **`android/setup/supercharge-pixel-linux.sh`:** Idempotent, zero-secret provisioning for Android 17's native pKVM Debian Linux Terminal (`com.android.virtualization.terminal`): shared-path auto-detection (`/mnt/shared/Download`), dev/agent toolchain (`git`, `rg`, `fd`, `fzf`, `tmux`, `python3`, `uv`, `node`, `mosh`), key-only SSH (`:2222`), Tailscale `ts-up` (kernel TUN or userspace `:1055`), `pixel-bridge` CLI (`:1822`), and 100% Offline Field AI (`Ollama` ARM64 on `0.0.0.0:11434`, RAM-aware `qwen2.5` / `llama3.2` pulls, `offline-ai`, `offline-transcribe`, and `-j2` `whisper.cpp` ARM64 NEON build).
+- **`windows/pixel_vibe_deploy.py`:** Config-driven Gradle APK builder (`gradlew assembleDebug`/`assembleRelease` or `--apk`) and silent Shizuku UID 2000 deployer/auto-launcher via DeskBeacon `:1822/shizuku/action` (`install_apk` + `launch_pkg`) with automatic `adb install -r -t` + `monkey` fallback and `--json` output.
 
 ## Key Documentation
-- [README.md](README.md): Overview, quick start, features, and configuration
-- [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, and security guardrails
+- [README.md](README.md): Overview, highlights, quick start, configuration, and security model
+- [mcp/README.md](mcp/README.md): MCP client configs, 12 Pixel tools, REST/SSE API, and security guardrails
 - [skills/pixel/SKILL.md](skills/pixel/SKILL.md): Portable cross-agent skill instructions
+- [AGENTS.md](AGENTS.md): Workspace architecture, dual-MCP map, and cross-OS parity verification rules
+- [CHANGELOG.md](CHANGELOG.md): Release history (`v1.4.0` through `v1.6.0`)
 - [config/config.example.json](config/config.example.json): Shared `~/.config/pixel/config.json` schema
 - [SECURITY.md](SECURITY.md): Security model and capability guardrails

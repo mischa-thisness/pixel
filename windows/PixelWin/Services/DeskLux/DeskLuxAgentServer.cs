@@ -2096,7 +2096,7 @@ public sealed class DeskLuxAgentServer : IDisposable
         {
             title = "DeskLux Local AI Agent & Control API",
             version = ServerVersion,
-            description = "Zero-cloud local HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power."
+            description = "Direct loopback HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power."
         },
         servers = new[] { new { url = $"http://127.0.0.1:{Port}" } },
         paths = new Dictionary<string, object>

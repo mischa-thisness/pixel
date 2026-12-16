@@ -4,7 +4,7 @@
 </p>
 <!-- oled-neon:hero:end -->
 
-# Pixel — Unified Android Companion & 3-Display Nits Suite (v1.5.0)
+# Pixel — Unified Android Companion & 3-Display Nits Suite (v1.6.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/pixel?style=flat-square)](https://github.com/mischa-thisness/pixel/releases)
 [![CI](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/pixel/actions/workflows/ci.yml)
@@ -13,7 +13,7 @@
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
 [![Mirroring](https://img.shields.io/badge/Mirroring-AV1_%2F_H.264_scrcpy_%C2%B7_Dual_MCP-00F5D4?style=flat-square)](#highlights)
 
-Cross-OS native desktop companion (Swift + C# WPF) combining **Google Pixel / Android control** (`scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Termux/Tasker mesh) with **built-in DeskLux 3-display nits-calibrated brightness sync** (Calibration Patch Studio + keep-awake Display-Off) and **dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`)** across **macOS**, **Windows 11**, **Linux**, and **Android**.
+Cross-OS native desktop companion (Swift + C# WPF) combining **Google Pixel / Android control** (`scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Android 17 AVF Debian Linux Terminal + Offline Field AI, Couch-to-Pixel autonomous Gradle APK builder/deployer, Termux/Tasker mesh) with **built-in DeskLux 3-display nits-calibrated brightness sync** (Calibration Patch Studio + keep-awake Display-Off) and **dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`)** across **macOS**, **Windows 11**, **Linux**, and **Android**.
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configpixelconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
@@ -29,7 +29,7 @@ Licensed under the [MIT License](LICENSE).
 </p>
 
 <p align="center">
-  <img src="docs/assets/showcase-unified.png" alt="Pixel v1.5.0 — Unified 3-Tab Displays Control, Dual Embedded MCP & DeskBeacon Wireless ADB Self-Heal" width="100%" />
+  <img src="docs/assets/showcase-unified.png" alt="Pixel v1.6.0 — Unified 3-Tab Displays Control, Dual Embedded MCP & DeskBeacon Wireless ADB Self-Heal" width="100%" />
 </p>
 <!-- oled-neon:showcase:end -->
 
@@ -44,7 +44,16 @@ Licensed under the [MIT License](LICENSE).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream on both `:18434` and `:18432`, plus repo-root [llms.txt](llms.txt) and portable [skills/pixel/SKILL.md](skills/pixel/SKILL.md).
   - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1`) default, browser `Origin:` CSRF blocking (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agent_remote_token`), master kill switch (`agent_mcp_enabled`), `agent_allow_input` / `agent_allow_shell` (default `false`) / `/sdcard/` sandbox, and automatic secret redaction.
 
-- **Unified 3-Tab Cross-OS Desktop Control Center (macOS `Pixel.app` + Windows `PixelWin` — v1.5.0):**
+- **Android 17 AVF Debian Linux Terminal Supercharger & 100% Offline Field AI (`android/setup/supercharge-pixel-linux.sh` — v1.6.0):**
+  - Zero-secret, idempotent provisioning script for Android 17's native pKVM Debian Linux Terminal (`com.android.virtualization.terminal`) with automatic Android 16/17 shared-storage detection (`/mnt/shared/Download` → `~/shared`) and a modern dev/agent toolchain (`git`, `rg`, `fd`, `fzf`, `tmux`, `python3`, `uv`, `node`, `mosh`, `openssh-server`).
+  - **100% Offline Field AI:** Installs `Ollama` ARM64 listening on `0.0.0.0:11434` (exporting the private AVF TAP IP to `.pixel-linux-ip`), pulls RAM-aware `qwen2.5` (`qwen2.5:3b` / `llama3.2:1b` / `qwen2.5:0.5b`) via `offline-ai-setup`, compiles `whisper.cpp` with ARM64 NEON (`-j2` on low-RAM VMs) for offline speech-to-text, and exposes `offline-ai` and `offline-transcribe` helpers.
+  - **Direct Remote Access & Host Bridge:** Configures key-only OpenSSH on port `2222`, installs Tailscale (`ts-up` with automatic kernel `/dev/net/tun` or userspace SOCKS5/HTTP `:1055` fallback), and ships a `pixel-bridge` CLI helper for authenticating to the Android host `:1822` bridge (`status`, `shizuku`, `agy`, `notify`).
+
+- **Couch-to-Pixel Autonomous Gradle APK Builder & Shizuku UID 2000 Deployer (`windows/pixel_vibe_deploy.py` — v1.6.0):**
+  - Config-driven Python CLI that builds any Gradle Android project (`gradlew assembleDebug` / `assembleRelease`) or accepts a pre-built `--apk`, auto-detects the package ID (`aapt2` / `build.gradle(.kts)`), resolves USB or DeskBeacon-healed Wireless ADB targets, and pushes the APK to `/sdcard/Download/`.
+  - Silently installs and auto-launches the app via DeskBeacon `:1822/shizuku/action` (`install_apk` + `launch_pkg` under Shizuku UID 2000) with automatic `adb install -r -t` + `monkey` fallback, temporary APK cleanup (`--keep-apk` optional), and structured `--json` output for autonomous coding-agent build loops.
+
+- **Unified 3-Tab Cross-OS Desktop Control Center (macOS `Pixel.app` + Windows `PixelWin`):**
   - Unified 400×708 dark-glass 3-tab popover/flyout (**`Pixel | Displays | Alerts`**) and 4-state SF Symbol menu bar / system tray icons across macOS and Windows 11, consolidating **DeskLux** directly into `Pixel.app` and `PixelWin` to eliminate a redundant resident tray/menu-bar daemon while keeping `DeskPresence` (`:18431`) strictly isolated.
   - **Built-In DeskLux 3-Display Nits Brightness Sync (`Displays` Tab + `desk` CLI):** Synchronizes perceptual nits across external 4K OLED (`HDR SDR-White` / `DDC/CI`), MacBook Pro XDR (`BetterDisplay`), and laptop OLED (`WMI` + calibrated LUT), with `Control` and `Calibrate` sub-views, Calibration Patch Studio, native OSD pill, keep-awake `Displays Off` / `Wake`, global hotkeys (`Ctrl+Alt+D / - / = / L` on Windows, zero-TCC Carbon `⌃⌥⌘D` on macOS), and unified `PixelWin.exe desk <status|set|step|preset|sync|calibrate|displays-off|wake>` CLI commands.
   - **Mirroring Modes (`scrcpy`):** Screen-Off Mirror, Screen-On Mirror, Flex Virtual Display (`1280x960/240`), and 1080p60 Back Camera Webcam — with 3-way codec selector (`AV1` / `H.265` / `H.264`), non-invasive `--keep-active`, and instant startup diagnostics. Uses flicker-free OpenGL on macOS (`--hwdec=disabled --render-driver=opengl`) and hardware D3D11/NVDEC on Windows 11 (`--hwdec=auto`).
@@ -172,6 +181,7 @@ pixel/
 │   ├── update.ps1                # Zero-exposure Git-pull auto-updater (rollback-safe)
 │   ├── install-autoupdate.ps1    # One-command Windows Scheduled Task bootstrap (5-min poll)
 │   ├── bin/                      # Dynamic WinGet adb.cmd & scrcpy.cmd shims (single ADB daemon)
+│   ├── pixel_vibe_deploy.py      # Couch-to-Pixel Gradle APK builder & Shizuku UID 2000 deployer (:1822 + ADB fallback)
 │   ├── raycast/                  # pixel-hud.ps1 Raycast launcher
 │   └── build.ps1                 # Atomic publish, verification, rollback & tray restart
 ├── android/
@@ -183,8 +193,8 @@ pixel/
 │   │   ├── update.sh             # Zero-exposure Termux updater (read-only deploy key, secret-safe)
 │   │   ├── install-autoupdate.sh # Termux cronie + deploy-key bootstrap
 │   │   └── termux.properties.example
-│   └── setup/                    # Provisioning helpers (finish_pixel_install.sh, linux-setup.sh,
-│                                 # ai-voice-bridge/voice_bridge.py, legacy-sovereign-unlock/)
+│   └── setup/                    # Provisioning helpers (supercharge-pixel-linux.sh AVF Debian VM + Offline AI,
+│                                 # finish_pixel_install.sh, linux-setup.sh, ai-voice-bridge/voice_bridge.py)
 ├── shared_icons/                 # Exported monochrome SF Symbols PNGs + SharedSymbolAssets.cs
 ├── config/
 │   ├── config.example.json       # Shared ~/.config/pixel/config.json schema (NO secrets)
@@ -247,6 +257,22 @@ mkdir -p ~/.config/pixel-mesh
 cp config/pixel-mesh.env.example ~/.config/pixel-mesh/config.env
 # Edit ~/.config/pixel-mesh/config.env with your own peer URLs, then bootstrap:
 bash ~/pixel/android/termux/install-autoupdate.sh
+```
+
+#### Android 17 AVF Debian Linux Terminal & Offline Field AI
+Push `android/setup/supercharge-pixel-linux.sh` to `/sdcard/Download/` (plus optional `pixel-linux-authorized_keys.pub` and `pixel-linux-env.sh`), then run inside Android 17's Linux Terminal (`com.android.virtualization.terminal`):
+```bash
+bash /mnt/shared/Download/supercharge-pixel-linux.sh
+offline-ai-setup                  # Pulls RAM-aware qwen2.5/llama3.2 + builds whisper.cpp NEON
+ts-up pixel-linux                 # Connects VM to Tailscale (kernel TUN or userspace :1055)
+```
+
+#### Couch-to-Pixel Autonomous Gradle APK Builder & Shizuku Deployer
+```bash
+# Build Gradle debug APK, push to /sdcard/Download/, install via DeskBeacon :1822 Shizuku (or ADB fallback), and launch:
+python3 windows/pixel_vibe_deploy.py --project /path/to/android-app --json
+# Or deploy a pre-built APK directly:
+python3 windows/pixel_vibe_deploy.py --apk /path/to/app-debug.apk --package com.example.app
 ```
 
 ---

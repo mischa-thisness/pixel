@@ -28,7 +28,7 @@ public sealed class PixelAgentServer : IDisposable
 {
     public const string ServerName = "pixel";
     public const string ServerTitle = "Pixel Companion Suite (ADB, scrcpy, Notifications & Mesh Control)";
-    public const string ServerVersion = "1.4.0";
+    public const string ServerVersion = "1.6.0";
     public const int DefaultPort = 18434;
 
     private static readonly HashSet<string> SupportedProtocols = new(StringComparer.Ordinal)

@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`pixel` v1.4.0)
+# MCP & AI Agent Integration (`pixel` v1.6.0)
 
 `pixel` ships with dual embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE servers** (`:18434` device control & `:18432` display luminance). Whenever `Pixel.app` (macOS), `PixelWin.exe` (Windows), or `python3 mcp/pixel_mcp.py --http` is running, it exposes:
 

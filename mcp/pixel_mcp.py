@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pixel_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for Pixel Suite (v1.4.0).
+pixel_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for Pixel Suite (v1.6.0).
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live Desktop App): In stdio mode, proxies MCP JSON-RPC 2.0 to the embedded
@@ -42,7 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "pixel"
 SERVER_TITLE = "Pixel Companion Suite (ADB, scrcpy, Notifications & Mesh Control)"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.6.0"
 DEFAULT_MCP_PORT = 18434
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
 
@@ -1723,7 +1723,7 @@ def build_agent_manifest(port: int) -> Dict[str, Any]:
         "name": SERVER_NAME,
         "title": SERVER_TITLE,
         "version": SERVER_VERSION,
-        "description": "Zero-cloud, cross-platform Android/Pixel companion MCP, REST, OpenAPI 3.1, and SSE server.",
+        "description": "Direct USB/LAN/Tailscale cross-platform Android/Pixel companion MCP, REST, OpenAPI 3.1, and SSE server.",
         "mcp": {
             "transport": "streamable-http",
             "endpoint": f"{base}/mcp",

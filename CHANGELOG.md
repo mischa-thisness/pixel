@@ -6,14 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-16
+
 ### Added
 - **Couch-to-Pixel Autonomous App Builder (`windows/pixel_vibe_deploy.py`):** Added config-driven Gradle APK builder and zero-popup Shizuku UID 2000 deployer/auto-launcher (`:1822/shizuku/action` `install_apk` + `launch_pkg` with automatic ADB fallback) for voice-driven mobile app build loops.
 - **Android 17 AVF Debian Linux Terminal Supercharger & Offline Field AI (`android/setup/supercharge-pixel-linux.sh`):** Added zero-secret idempotent provisioning script for Android 17's native pKVM Debian Linux Terminal (`com.android.virtualization.terminal`) with Android 16/17 shared-path auto-detection (`/mnt/shared/Download`), modern dev/agent toolchains (`git`, `rg`, `fd`, `fzf`, `tmux`, `python3`, `uv`, `node`, `mosh`, `openssh-server`), key-only SSH on port `2222`, Tailscale (`ts-up`), `pixel-bridge` CLI helper, and 100% Offline Field AI (`Ollama` ARM64 listening on `0.0.0.0:11434`, RAM-aware `qwen2.5` model pull, `offline-ai`, `offline-transcribe`, and RAM-safe `-j2` `whisper.cpp` NEON build).
 - **Cortex Workspace Retrieval Overrides (`.agents/cortex.json`):** Added per-repo `.agents/cortex.json` normalizing workspace identity (`pixel`) with SovereignDeck, DeskPresence, scrcpy, ADB, and BLE signal keywords.
 
 ### Changed
+- **Documentation, AI Discovery & MCP Metadata Alignment (`v1.6.0`):** Updated `README.md`, `llms.txt`, `AGENTS.md`, `mcp/README.md`, `mcp/pixel_mcp.py`, `PixelAgentServer.cs`, and `PixelAgentServer.swift` to `v1.6.0` — documenting both the `v1.5.0` unified 3-tab DeskLux `Displays` tab / `:18432` dual MCP consolidation and the `v1.6.0` Android 17 AVF Debian VM + Offline Field AI and Couch-to-Pixel APK deployer, and scrubbing marketing copy from OpenAPI/agent metadata and issue templates.
 - **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
-- **Documentation & Sovereign Studio Visuals (`2026-12-05`):** Updated `README.md` (`v1.5.0`) to document the unified 3-tab `Pixel | Displays | Alerts` DeskLux consolidation, dual embedded MCP servers (`:18434` & `:18432`), `desk` CLI parity, DeskBeacon Wireless ADB/Wi-Fi self-heal, and Bedtime Sleep Mode parity; refreshed `docs/assets/architecture.png` and added `docs/assets/showcase-unified.png`.
+- **Documentation & Visual Suite Refresh (`2026-12-05`):** Updated `README.md` (`v1.5.0`) to document the unified 3-tab `Pixel | Displays | Alerts` DeskLux consolidation, dual embedded MCP servers (`:18434` & `:18432`), `desk` CLI parity, DeskBeacon Wireless ADB/Wi-Fi self-heal, and Bedtime Sleep Mode parity; refreshed `docs/assets/architecture.png` and added `docs/assets/showcase-unified.png`.
 
 ## [v1.5.0] — 2026-12-04
 
@@ -29,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Tailscale Android HTTP Bridge Priority & ATS (`2e05690`):** Allowed Tailscale HTTP App Transport Security in `Pixel.app` and prioritized the device Tailscale IP first when connecting to the Android HTTP bridge.
 
 ### Changed
-- **Documentation & Sovereign Studio Visuals (`b82c9da`, `698849e`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.
+- **Documentation & Visual Assets (`b82c9da`, `698849e`):** Added visual-suite hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.
 
 ## [v1.4.0] — 2026-11-29
 

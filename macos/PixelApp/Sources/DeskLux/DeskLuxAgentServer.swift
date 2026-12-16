@@ -1460,7 +1460,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "info": [
                 "title": "DeskLux Local AI Agent & Control API",
                 "version": Self.serverVersion,
-                "description": "Zero-cloud local HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power.",
+                "description": "Direct loopback HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power.",
             ],
             "servers": [["url": "http://127.0.0.1:\(port)"]],
             "paths": [
