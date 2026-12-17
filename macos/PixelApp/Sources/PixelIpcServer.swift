@@ -520,13 +520,11 @@ final class PixelIpcServer {
     }
 
     private static let helpText = """
-    Pixel — Unified Pixel & DeskLux macOS Menu Bar, Mirroring, 3-Display Sync & MCP Suite (v1.5.0)
+    Pixel — Native macOS Menu Bar, Flicker-Free Mirroring & MCP Suite for Android/Pixel (v2.0.0)
 
     Usage:
       pixel toggle                                    Toggle Pixel menu bar popover
       pixel status [--json]                           Show live Pixel, Mirror, Beam Audio & DeskPresence status
-      pixel desk <status|set|step|preset|sync|calibrate|calibrate-ui|displays-off|displays-wake|--toggle|mcp-config>
-                                                      Unified DeskLux 3-display nits brightness & power CLI
       pixel mirror [off|on|flex|cam] [--codec av1|h265|h264]
                                                       Launch flicker-free OpenGL scrcpy mirror window
       pixel flex [--codec av1|h265|h264]              Launch scrcpy Flex Display (1280x960/240)
@@ -545,8 +543,7 @@ final class PixelIpcServer {
                                                       Print ready-to-paste MCP client JSON snippet
 
     Global Hotkeys (when Pixel.app is running):
-      ⌃⌥⌘P                                            Toggle Pixel Tab
-      ⌃⌥⌘D                                            Toggle Displays (DeskLux) Tab
+      ⌃⌥⌘P                                            Toggle Pixel Popover
 
     """
 }

@@ -14,7 +14,7 @@ import Foundation
 final class PixelAgentServer: @unchecked Sendable {
     static let serverName = "pixel"
     static let serverTitle = "Pixel Companion Suite (ADB, scrcpy, Notifications & Mesh Control)"
-    static let serverVersion = "1.6.0"
+    static let serverVersion = "2.0.0"
     static let defaultPort: UInt16 = 18434
 
     static let supportedProtocols: Set<String> = [

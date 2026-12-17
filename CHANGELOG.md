@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-17
+
+### Added
+- **Native Android Companion Consolidation (`android/Homelab`, `v3.7.0`):** Consolidated the native Compose/Glance Android Homelab companion (DeskBeacon signed BLE, `:1822` Tailscale HTTP/MCP bridge, Shizuku UID 2000 shell bridge, SMS/MMS/RCS sync engine, 9 Material You widgets, 7 Quick Settings tiles) into `android/Homelab/`, parameterizing all personal hostnames, IPs, and endpoints into runtime `SharedPreferences` / `ProvisionReceiver` / `POST :1822/provision` with zero PII in source.
+- **Warp for Android (`android/Warp`, `v1.0.0`, `us.thisness.warp`):** Added a focused `#000000` OLED Material 3 4-tab Android remote cockpit (`Inputs | Displays | Sound | Room`) featuring an interactive multi-touch `WKM1` 26-byte UDP `:48890` trackpad + keyboard bar + `/dev/uhid` status, 1-tap `Display Off & Mute` and calibrated nits presets via WARP `:18433`, local Sonos Beam UPnP `:1400` + `BeamPixel` launch, Home Assistant lights/plugs with safety locks, whole-room scenes (`Focus`, `Cinema`, `Sleep`), and `WarpTileService`.
+- **BeamPixel Audio Streamer (`android/BeamPixel`):** Added the `us.thisness.beampixel` low-latency `BLNK` UDP `:18422` audio streamer and Sonos Beam UPnP module under `android/BeamPixel/`.
+- **Unified 18-Tool `pixel_mcp.py` (`v2.0.0`):** Unified all 12 `:18434` desktop proxy tools with 6 `:1822` Homelab/Shizuku/UI-tree/AirPods/guardrailed-shell tools (`pixel_ui_tree`, `pixel_bridge_call`, `pixel_shizuku_inspect`, `pixel_airpods_handoff`, `pixel_adb_shell`, `pixel_termux_exec`), updated default bridge port `1821 -> 1822`, added `Content-Length` + newline stdio framing, and dropped retired `pixel_sms_*` tools (owned by `messages-mesh`).
+- **Automation Scripts (`scripts/`):** Moved `pixel_vibe_deploy.py` to `scripts/pixel_vibe_deploy.py` (keeping a compatibility shim at `windows/pixel_vibe_deploy.py`) and added the sanitized, config-driven `scripts/pixel_drift_audit.py` posture & telemetry diff engine.
+
+### Removed
+- **Extracted Embedded DeskLux (`12.3k` LOC) Out of `pixel`:** Removed `macos/PixelApp/Sources/DeskLux/`, `windows/PixelWin/Services/DeskLux/`, `DeskLuxViewModel.cs`, `CalibrationPatchWindow`, `OsdWindow`, the `Displays` tab, and `:18432` DeskLux wiring from both `Pixel.app` and `PixelWin`, returning desktop apps to a clean 2-tab (`Pixel | Alerts`) Android-focused suite.
+- **Removed Dead Legacy Unlock Daemon:** Deleted deprecated `android/setup/legacy-sovereign-unlock/` (superseded by DeskBeacon BLE + `android/Homelab`).
+
 ## [1.6.0] - 2026-12-16
 
 ### Added

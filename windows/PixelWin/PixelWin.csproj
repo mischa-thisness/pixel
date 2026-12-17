@@ -11,8 +11,8 @@
     <ApplicationIcon>Assets\pixel.ico</ApplicationIcon>
     <AssemblyName>PixelWin</AssemblyName>
     <RootNamespace>PixelWin</RootNamespace>
-    <Version>1.5.0</Version>
-    <Product>PixelWin — Unified Pixel &amp; DeskLux Desktop Control, Mirroring, 3-Display Nits Sync &amp; MCP Suite</Product>
+    <Version>2.0.0</Version>
+    <Product>PixelWin — Native Windows 11 Android/Pixel Tray, Mirroring &amp; MCP Control Suite</Product>
   </PropertyGroup>
 
   <ItemGroup>

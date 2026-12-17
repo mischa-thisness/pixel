@@ -1,0 +1,455 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+
+    <!-- Mesh, Bridge & Telemetry Permissions -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_MMS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+
+    <!-- DeskBeacon BLE Proximity, Foreground Bridge & System Controls -->
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+
+    <queries>
+        <package android:name="com.limelight.noir" />
+        <package android:name="com.limelight" />
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="com.android.virtualization.terminal" />
+        <package android:name="com.ttxapps.drivesync" />
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.SovereignDeck"
+        android:windowSoftInputMode="adjustResize">
+
+        <!-- Companion Dashboard & One-Tap Widget Pinner -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Full-Screen Antigravity Agent Studio (Voice, Chat, 4-Node Mesh, Live Phone/Homelab Tools) -->
+        <activity
+            android:name=".AntigravityAgentActivity"
+            android:exported="true"
+            android:label="@string/antigravity_app_name"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.SovereignDeck" />
+
+        <!-- Dedicated Home-Screen Launcher Icon for Antigravity Agent Studio -->
+        <activity-alias
+            android:name=".AntigravityLauncher"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_antigravity_launcher"
+            android:label="@string/antigravity_app_name"
+            android:roundIcon="@mipmap/ic_antigravity_launcher"
+            android:targetActivity=".AntigravityAgentActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- F3: Zero-Friction Antigravity Voice Trampoline (for Pixel Quick Tap double-tap back) -->
+        <activity
+            android:name=".AntigravityVoiceActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/antigravity_voice_app_name"
+            android:theme="@style/Theme.SovereignDeck.Translucent" />
+
+        <activity-alias
+            android:name=".AntigravityVoiceLauncher"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_antigravity_launcher"
+            android:label="@string/antigravity_voice_app_name"
+            android:roundIcon="@mipmap/ic_antigravity_launcher"
+            android:targetActivity=".AntigravityVoiceActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- F2: Floating "See My Screen" Vision & UI Action Agent Orb -->
+        <service
+            android:name=".overlay.ScreenAgentOverlayService"
+            android:exported="false" />
+
+        <!-- F4: Real-Time Notification & Sensor Event Bus (OTP Clipboard Mirror & Urgent Life Capture) -->
+        <service
+            android:name=".bus.SovereignNotificationListener"
+            android:exported="true"
+            android:label="Homelab Event Bus (OTP &amp; Alerts)"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Phase 1: 1-Tap Share Target for Pixel Call Notes & Google Recorder -> Cortex / Life -->
+        <activity
+            android:name=".ShareIngestActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="Homelab Call / Note Archive"
+            android:theme="@style/Theme.SovereignDeck.Translucent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Phase 2: Pre-Ring AI CallScreeningService (ROLE_CALL_SCREENING) -->
+        <service
+            android:name=".voice.SovereignCallScreeningService"
+            android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
+
+        <!-- Phase 2: SelfManaged ConnectionService for AI Voice Bridge WebRTC/SIP Barge-In -->
+        <service
+            android:name=".voice.SovereignVoiceConnectionService"
+            android:exported="true"
+            android:label="Homelab AI Voice"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
+
+        <!-- Shizuku Binder Provider (UID 2000 zero-root shell bridge) -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Floating Quick-Ask Antigravity Dialog (launched from widgets or shortcut) -->
+        <activity
+            android:name=".QuickAskActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.SovereignDeck.Translucent" />
+
+        <!-- Floating Room Lights Slider & Scene Sheet (launched from Room Lights widget header) -->
+        <activity
+            android:name=".LightsSheetActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.SovereignDeck.Translucent" />
+
+        <!-- DeskBeacon Foreground BLE Presence & Tailscale :1822 HTTP Bridge -->
+        <service
+            android:name=".beacon.DeskBeaconService"
+            android:directBootAware="true"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Real-Time SMS/MMS Broadcast Wakeup for SmsMmsSyncEngine -->
+        <receiver
+            android:name=".bus.SmsBroadcastReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+                <action android:name="android.provider.Telephony.WAP_PUSH_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Auto-start DeskBeaconService on Boot / Package Replace -->
+        <receiver
+            android:name=".beacon.BootReceiver"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Non-exported Provisioning Receiver (ADB shell / internal only) -->
+        <receiver
+            android:name=".beacon.ProvisionReceiver"
+            android:directBootAware="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="us.thisness.sovereigndeck.ACTION_PROVISION" />
+                <action android:name="us.thisness.sovereigndeck.RELOAD_CONFIG" />
+                <action android:name="us.thisness.deskbeacon.ACTION_PROVISION" />
+                <action android:name="us.thisness.deskbeacon.RELOAD_CONFIG" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Optional Device Admin Receiver (for opt-in force-lock on undock) -->
+        <receiver
+            android:name=".beacon.DeskAdminReceiver"
+            android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Widget 1: Homelab Remote Deck (Mac, Windows, BookCast, Artemis, Virtual 20:9, Phone/Desk, Wake, Ask) -->
+        <receiver
+            android:name=".widgets.RemoteDeckWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_remote_deck_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_remote_deck" />
+        </receiver>
+
+        <!-- Widget 2: Quick-Ask Antigravity Search/Voice Bar -->
+        <receiver
+            android:name=".widgets.QuickAskWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_quick_ask_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_quick_ask" />
+        </receiver>
+
+        <!-- Widget 3: Sonos Beam & Desk Audio Controller -->
+        <receiver
+            android:name=".widgets.SonosDeskWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_sonos_desk_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_sonos_desk" />
+        </receiver>
+
+        <!-- Widget 4: Peer Mesh Live Monitor (RTT, Active Jobs + 1-Tap Kill, SSH, Recent Feed, Displays Off / Wake) -->
+        <receiver
+            android:name=".widgets.MeshMonitorWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_mesh_monitor_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_mesh_monitor" />
+        </receiver>
+
+        <!-- Widget 5: Desk Sleep Toggle (Bedtime Sleep Mode over signed BLE) -->
+        <receiver
+            android:name=".beacon.SleepToggleWidgetProvider"
+            android:directBootAware="true"
+            android:exported="true"
+            android:label="@string/widget_sleep_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/sleep_toggle_widget_info" />
+        </receiver>
+
+        <!-- Widget 6: Room Lights (Local Home Assistant Bulbs, RGB & Schedules) -->
+        <receiver
+            android:name=".widgets.RoomLightsWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_room_lights_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_room_lights" />
+        </receiver>
+
+        <!-- Widget 7: Smart Plugs & Power Analytics (Live Watts, Safety Lock, Vampire Off & Histogram) -->
+        <receiver
+            android:name=".widgets.SmartPlugsWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_smart_plugs_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_smart_plugs" />
+        </receiver>
+
+        <!-- Widget 8: Homelab Stack (Always-On WAN, ZimaBoard, Slate 7, AdGuard Pause 5m & WoL) -->
+        <receiver
+            android:name=".widgets.HomelabStackWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_homelab_stack_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_homelab_stack" />
+        </receiver>
+
+        <!-- Widget 9 (F7): Life & Cortex Standing Intents Glance Widget -->
+        <receiver
+            android:name=".widgets.LifeOsWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_life_os_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_life_os" />
+        </receiver>
+
+        <!-- Native Quick Settings Tile 1: Launch BookCast -->
+        <service
+            android:name=".tiles.BookCastTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_bookcast"
+            android:label="BookCast"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Native Quick Settings Tile 2: Toggle macOS Virtual 20:9 Display -->
+        <service
+            android:name=".tiles.VirtualDisplayTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_virtual_display"
+            android:label="Mac Virtual"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Native Quick Settings Tile 3: Toggle macOS Phone / Desk Resolution -->
+        <service
+            android:name=".tiles.PhoneResTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_phone_res"
+            android:label="Mac Res"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Native Quick Settings Tile 4: Bedtime Desk Sleep Mode -->
+        <service
+            android:name=".beacon.SleepModeTileService"
+            android:directBootAware="true"
+            android:exported="true"
+            android:icon="@drawable/ic_sleep_moon"
+            android:label="@string/tile_sleep_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Native Quick Settings Tile 5: Room Lights Toggle -->
+        <service
+            android:name=".tiles.RoomLightsTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_lightbulb"
+            android:label="@string/tile_room_lights_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Native Quick Settings Tile 6: Antigravity Agent Studio -->
+        <service
+            android:name=".tiles.AntigravityTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_ask"
+            android:label="@string/antigravity_app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Native Quick Settings Tile 7 (F2): Floating Screen Agent Orb -->
+        <service
+            android:name=".tiles.ScreenOrbTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_ask"
+            android:label="@string/tile_screen_orb_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

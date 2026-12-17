@@ -102,7 +102,7 @@ fi
 cat > "$HOME/bin/ts-up" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-HOSTNAME_ARG="${1:-m-pixel-linux}"
+HOSTNAME_ARG="${1:-pixel-linux}"
 if [[ -c /dev/net/tun ]]; then
   echo "[ts-up] Kernel TUN available — starting native tailscaled..."
   sudo systemctl enable --now tailscaled >/dev/null 2>&1 || (sudo tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &)
@@ -303,4 +303,4 @@ echo "  IP:       $(hostname -I 2>/dev/null | xargs || echo 'local')"
 echo "  SSH:      port 2222 (key-only; enable Port 2222 in Terminal -> Settings -> Port forwarding)"
 echo "  Shared:   ~/shared -> $SHARED_DIR"
 echo "  Tools:    python3 $(python3 --version | awk '{print $2}'), node $(node -v 2>/dev/null || echo n/a), uv $("$HOME/.local/bin/uv" --version 2>/dev/null || echo n/a), rg, fd, tmux, fzf"
-echo "  Next:     Run 'ts-up m-pixel-linux' to connect this Debian VM directly to your tailnet!"
+echo "  Next:     Run 'ts-up pixel-linux' to connect this Debian VM directly to your tailnet!"

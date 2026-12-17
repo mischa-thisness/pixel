@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-pixel_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for Pixel Suite (v1.6.0).
+pixel_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for Pixel Suite (v2.0.0).
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
-  1. Fast Path (Live Desktop App): In stdio mode, proxies MCP JSON-RPC 2.0 to the embedded
+  1. Fast Path (Live Desktop App): In stdio mode, proxies the 12 core desktop tools to the embedded
      Streamable HTTP MCP endpoint inside Pixel.app (macOS) or PixelWin.exe (Windows) at
      http://127.0.0.1:18434/mcp (override via PIXEL_MCP_URL and optional PIXEL_MCP_TOKEN).
-  2. Standalone Fallback & HTTP Mode: Directly controls Android devices via ADB, scrcpy,
-     Beam audio HTTP (:18420), Tasker/Termux clipboard sync, and ~/.config/pixel/config.json
-     when the desktop tray app is closed or when run with --http.
+  2. Unified :1822 Homelab Companion / Shizuku / UI-Tree / AirPods / ADB / Termux Tools:
+     Directly orchestrates the Android Homelab companion HTTP bridge (:1822), UID 2000 Shizuku
+     telemetry & posture inspection, fast UI/Accessibility trees (:1822 -> Portal -> android-cli),
+     AirPods handoff, guardrailed ADB/Termux shells, Beam audio HTTP (:18420), and standalone
+     fallback when the desktop tray app is closed or when run with --http.
 
 Usage:
   python3 mcp/pixel_mcp.py                                # Start MCP stdio server
@@ -41,10 +43,44 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "pixel"
-SERVER_TITLE = "Pixel Companion Suite (ADB, scrcpy, Notifications & Mesh Control)"
-SERVER_VERSION = "1.6.0"
+SERVER_TITLE = "Pixel Companion Suite (ADB, scrcpy, :1822 Homelab Bridge, Shizuku & Mesh Control)"
+SERVER_VERSION = "2.0.0"
 DEFAULT_MCP_PORT = 18434
+DEFAULT_BRIDGE_PORT = 1822
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
+
+DESKTOP_PROXY_TOOLS = {
+    "pixel_status",
+    "pixel_sessions",
+    "pixel_adb_connection",
+    "pixel_notifications",
+    "pixel_clipboard",
+    "pixel_apps",
+    "pixel_input",
+    "pixel_capture",
+    "pixel_files",
+    "pixel_system",
+    "pixel_mesh_command",
+    "pixel_config",
+}
+
+SHIZUKU_INSPECT_TARGETS = (
+    "status",
+    "system_perf",
+    "security_posture",
+    "reliability_logs",
+    "live_logs",
+    "tmobile_cellular",
+    "bluetooth_full",
+    "wifi_network",
+    "calls_comms_sensors",
+    "telemetry_catalog",
+    "storage",
+    "battery",
+    "top",
+    "drivesync",
+    "linux_vm",
+)
 
 SECRET_KEY_MARKERS = ("token", "secret", "password", "passwd", "api_key", "apikey", "private_key")
 PKG_RE = re.compile(r"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+$")
@@ -61,6 +97,7 @@ ALLOWED_CONFIG_KEYS = {
     "tailscale_ip",
     "tailscale_dns",
     "adb_port",
+    "bridge_port",
     "tasker_port",
     "portal_http_port",
     "portal_ws_port",
@@ -87,7 +124,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tailscale_ip": "",
     "tailscale_dns": "",
     "adb_port": 5555,
-    "tasker_port": 1821,
+    "bridge_port": DEFAULT_BRIDGE_PORT,
+    "tasker_port": DEFAULT_BRIDGE_PORT,
     "portal_http_port": 8080,
     "portal_ws_port": 8081,
     "termux_ssh_port": 8022,
@@ -206,7 +244,22 @@ def configured_token(cfg: Optional[Dict[str, Any]] = None) -> str:
     return str(c.get("agent_remote_token", "")).strip()
 
 
+def resolve_bridge_port(cfg: Optional[Dict[str, Any]] = None) -> int:
+    c = cfg if cfg is not None else load_config()
+    raw = c.get("bridge_port") or c.get("tasker_port") or DEFAULT_BRIDGE_PORT
+    try:
+        p = int(raw)
+        if p == 1821:
+            return DEFAULT_BRIDGE_PORT
+        return p if 1 <= p <= 65535 else DEFAULT_BRIDGE_PORT
+    except Exception:
+        return DEFAULT_BRIDGE_PORT
+
+
 def load_tasker_token() -> str:
+    env_tok = os.environ.get("PIXEL_BRIDGE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
     for p in (
         Path.home() / ".config" / "pixel" / "secrets.json",
         Path.home() / ".config" / "pixel-bridge" / "secrets.json",
@@ -214,12 +267,106 @@ def load_tasker_token() -> str:
         if p.exists():
             try:
                 doc = json.loads(p.read_text(encoding="utf-8"))
-                tok = str(doc.get("tasker_token", "")).strip()
+                tok = str(doc.get("bridge_token") or doc.get("tasker_token") or "").strip()
                 if tok:
                     return tok
             except Exception:
                 pass
     return ""
+
+
+def _audit_log(tool: str, args: Dict[str, Any], status: str, detail: str = "") -> None:
+    if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+        return
+    try:
+        audit_path = Path.home() / ".local" / "state" / "pixel-bridge" / "audit.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tool": tool,
+            "args": redact_secrets(args),
+            "status": status,
+            "detail": detail[:400],
+        }
+        with audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+        if os.name != "nt":
+            os.chmod(audit_path, 0o600)
+    except Exception:
+        pass
+
+
+def _resolve_bridge_host(cfg: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    ts_ip = str(cfg.get("tailscale_ip") or "").strip()
+    if ts_ip:
+        return ts_ip, None
+    lan_ip = str(cfg.get("lan_ip") or "").strip()
+    if lan_ip:
+        return lan_ip, f"Falling back to LAN HTTP ({lan_ip}); configure tailscale_ip for Tailscale encryption."
+    return "", "Neither tailscale_ip nor lan_ip is configured in ~/.config/pixel/config.json"
+
+
+def bridge_request(
+    path: str,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 6.0,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, Any, Optional[str]]:
+    if os.environ.get("PIXEL_SELFTEST_OFFLINE") == "1":
+        return False, {"ok": False, "error": "offline_selftest_mode"}, None
+    c = cfg if cfg is not None else load_config()
+    host, warn = _resolve_bridge_host(c)
+    if not host:
+        return False, {"ok": False, "error": warn or "bridge_host_unconfigured"}, None
+    port = resolve_bridge_port(c)
+    tok = load_tasker_token()
+    clean_path = path if path.startswith("/") else f"/{path}"
+    url = f"http://{host}:{port}{clean_path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+        headers["X-Token"] = tok
+    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return True, json.loads(raw), warn
+            except Exception:
+                return True, raw, warn
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            err_body = json.loads(raw)
+        except Exception:
+            err_body = raw[:400]
+        return False, {"ok": False, "http_status": e.code, "error": err_body}, warn
+    except Exception as e:
+        return False, {"ok": False, "error": str(e)}, warn
+
+
+def _truncate_json_tree(source: str, tree: Any, max_chars: int = 38000, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    base: Dict[str, Any] = {"ok": True, "source": source, **(extra or {}), "tree": tree}
+    if len(json.dumps(base)) <= max_chars:
+        return base
+    if isinstance(tree, list):
+        lo, hi = 0, len(tree)
+        best = tree[:0]
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = {"ok": True, "source": source, **(extra or {}), "truncated": True, "total_nodes": len(tree), "returned_nodes": mid, "tree": tree[:mid]}
+            if len(json.dumps(cand)) <= max_chars:
+                best = tree[:mid]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return {"ok": True, "source": source, **(extra or {}), "truncated": True, "total_nodes": len(tree), "returned_nodes": len(best), "tree": best}
+    raw_str = json.dumps(tree) if not isinstance(tree, str) else tree
+    return {"ok": True, "source": source, **(extra or {}), "truncated": True, "tree_preview": raw_str[: max(1000, max_chars - 512)]}
 
 
 def load_mesh_hosts(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
@@ -469,7 +616,7 @@ def _try_heal_via_desk_bridge(cfg: Dict[str, Any]) -> Optional[str]:
         return None
     ts_ip = str(cfg.get("tailscale_ip") or "").strip()
     lan_ip = str(cfg.get("lan_ip") or "").strip()
-    port = int(cfg.get("tasker_port") or 1821)
+    port = resolve_bridge_port(cfg)
     hosts = [h for h in (ts_ip, lan_ip) if h]
     if not hosts:
         return None
@@ -1004,6 +1151,81 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         read_only=False,
         idempotent=True,
     ),
+    _tool(
+        "pixel_ui_tree",
+        "Fetch Fast Structured UI / Accessibility Tree",
+        "Fetch structured UI/Accessibility tree of the Android screen: tries Homelab :1822 Shizuku /ui/tree -> Mobilerun Portal HTTP (:8080) -> Portal ADB ContentProvider -> android-cli -> uiautomator fallback.",
+        {
+            "backend": {"type": "string", "enum": ["auto", "bridge", "portal_http", "portal_adb", "android_cli", "uiautomator"], "default": "auto"},
+            "flat": {"type": "boolean", "default": True},
+            "full": {"type": "boolean", "default": False},
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool(
+        "pixel_bridge_call",
+        "Call Authenticated Homelab Android Bridge (:1822) REST Endpoint",
+        "Call any authenticated REST endpoint on the Android Homelab companion HTTP bridge (:1822) over Tailscale or LAN (e.g. /status, /shizuku/status, /shizuku/action, /telemetry/sync, /notify, /bt/devices, /location).",
+        {
+            "path": {"type": "string", "description": "Endpoint path starting with '/', e.g. '/status' or '/shizuku/status'."},
+            "method": {"type": "string", "enum": ["GET", "POST"], "default": "GET"},
+            "payload": {"type": "object", "description": "Optional JSON request body for POST."},
+            "timeout": {"type": "number", "minimum": 1, "maximum": 60, "default": 10},
+        },
+        required=["path"],
+        read_only=False,
+        idempotent=False,
+    ),
+    _tool(
+        "pixel_shizuku_inspect",
+        "Inspect Read-Only UID 2000 Shizuku Telemetry & Security Posture",
+        "Run a read-only UID 2000 Shizuku telemetry, thermal, cellular RF, Bluetooth, Wi-Fi, crash-log, or security posture audit via the Android Homelab bridge (:1822).",
+        {
+            "target": {"type": "string", "enum": list(SHIZUKU_INSPECT_TARGETS), "default": "status"},
+            "raw": {"type": "boolean", "default": False, "description": "Fetch raw text output (/shizuku/inspect-raw/<target>) instead of JSON summary."},
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool(
+        "pixel_airpods_handoff",
+        "Deterministic Bidirectional AirPods Handoff (macOS <-> Pixel)",
+        "Switch AirPods between macOS (blueutil + SwitchAudioSource pinning local mic) and Android/Pixel via the Homelab :1822 bridge (/airpods/connect and /airpods/disconnect).",
+        {
+            "direction": {"type": "string", "enum": ["to_mac", "to_pixel"]},
+            "airpods_mac": {"type": "string", "description": "Optional Bluetooth MAC address override."},
+        },
+        required=["direction"],
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool(
+        "pixel_adb_shell",
+        "Run Guardrailed ADB Shell Command",
+        "Execute an adb shell command on the connected Android device (requires agent_allow_shell=true in ~/.config/pixel/config.json; audited to audit.jsonl).",
+        {
+            "command": {"type": "string", "description": "Shell command to run via adb shell."},
+            "timeout": {"type": "number", "minimum": 1, "maximum": 60, "default": 15},
+        },
+        required=["command"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+    ),
+    _tool(
+        "pixel_termux_exec",
+        "Run Guardrailed Termux SSH (:8022) Command",
+        "Execute a command on Android Termux over Tailscale/LAN OpenSSH (:8022) (requires agent_allow_shell=true in ~/.config/pixel/config.json; audited to audit.jsonl).",
+        {
+            "command": {"type": "string", "description": "Command to execute over Termux SSH."},
+            "timeout": {"type": "number", "minimum": 1, "maximum": 60, "default": 15},
+        },
+        required=["command"],
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+    ),
 ]
 
 RESOURCES_SPEC: List[Dict[str, Any]] = [
@@ -1159,7 +1381,7 @@ def _start_standalone_scrcpy(session: str, args: Dict[str, Any]) -> Tuple[bool, 
 def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     hosts = [h for h in (str(cfg.get("tailscale_ip") or ""), str(cfg.get("lan_ip") or "")) if h]
-    tasker_port = int(cfg.get("tasker_port") or 1821)
+    tasker_port = resolve_bridge_port(cfg)
     tok = load_tasker_token()
     for host in hosts:
         try:
@@ -1175,7 +1397,7 @@ def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
             )
             with urllib.request.urlopen(req, timeout=1.5) as resp:
                 if 200 <= resp.status < 300:
-                    return True, {"ok": True, "tier": "tasker", "chars": len(text)}
+                    return True, {"ok": True, "tier": "bridge_1822", "chars": len(text)}
         except Exception:
             pass
 
@@ -1189,13 +1411,13 @@ def _clipboard_set(text: str) -> Tuple[bool, Dict[str, Any]]:
         if rc2 == 0:
             return True, {"ok": True, "tier": "adb_cmd", "chars": len(text)}
 
-    return False, {"ok": False, "error": "clipboard_set_failed", "hint": "Ensure Tasker HTTP (:1821), Termux SSH, or Droidrun Portal is reachable."}
+    return False, {"ok": False, "error": "clipboard_set_failed", "hint": "Ensure Homelab bridge (:1822), Termux SSH, or Droidrun Portal is reachable."}
 
 
 def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     hosts = [h for h in (str(cfg.get("tailscale_ip") or ""), str(cfg.get("lan_ip") or "")) if h]
-    tasker_port = int(cfg.get("tasker_port") or 1821)
+    tasker_port = resolve_bridge_port(cfg)
     tok = load_tasker_token()
     for host in hosts:
         try:
@@ -1212,7 +1434,7 @@ def _clipboard_get() -> Tuple[bool, Dict[str, Any]]:
                         val = str(doc.get("text") or doc.get("clipboard") or "")
                     else:
                         val = raw
-                    return True, {"ok": True, "tier": "tasker", "text": val, "chars": len(val)}
+                    return True, {"ok": True, "tier": "bridge_1822", "text": val, "chars": len(val)}
         except Exception:
             pass
 
@@ -1640,12 +1862,14 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
                         rejected.append(k)
                         continue
                     cfg[k] = pv
-                elif k in ("adb_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port"):
+                elif k in ("adb_port", "bridge_port", "tasker_port", "portal_http_port", "portal_ws_port", "termux_ssh_port"):
                     pv = int(v)
                     if not (1 <= pv <= 65535):
                         rejected.append(k)
                         continue
                     cfg[k] = pv
+                    if k == "bridge_port":
+                        cfg["tasker_port"] = pv
                 elif k in ("unredacted_notifications", "agent_mcp_enabled", "agent_allow_input", "agent_allow_shell", "agent_allow_file_transfer"):
                     cfg[k] = bool(v)
                 elif k == "mesh_hosts":
@@ -1663,6 +1887,182 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]
             saved = save_config(cfg)
             return True, {"ok": True, "path": str(saved), "applied": redact_secrets(applied), "rejected": rejected, "config": redact_secrets(cfg)}
         return False, {"ok": False, "error": f"invalid_action: {action}"}
+
+    if name == "pixel_ui_tree":
+        backend = str(args.get("backend") or "auto").lower()
+        if backend in ("auto", "bridge"):
+            ok_b, res_b, warn_b = bridge_request("/ui/tree", method="GET", timeout=5.0, cfg=cfg)
+            if ok_b:
+                extra = {"transport_warning": warn_b} if warn_b else None
+                return True, _truncate_json_tree("homelab_bridge_1822", res_b, extra=extra)
+            if backend == "bridge":
+                return False, res_b if isinstance(res_b, dict) else {"ok": False, "error": str(res_b)}
+
+        if backend in ("auto", "portal_http") and os.environ.get("PIXEL_SELFTEST_OFFLINE") != "1":
+            host, warn = _resolve_bridge_host(cfg)
+            if host:
+                try:
+                    p_port = int(cfg.get("portal_http_port") or 8080)
+                    req = urllib.request.Request(f"http://{host}:{p_port}/a11y_tree", headers={"Accept": "application/json"}, method="GET")
+                    with urllib.request.urlopen(req, timeout=2.5) as resp:
+                        raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    extra = {"transport_warning": warn} if warn else None
+                    return True, _truncate_json_tree("mobilerun_portal_http", raw, extra=extra)
+                except Exception as e:
+                    if backend == "portal_http":
+                        return False, {"ok": False, "error": str(e)}
+
+        if backend in ("auto", "portal_adb"):
+            serial = resolve_or_reconnect_adb(allow_discovery=True)
+            if serial:
+                rc, out, err = run_adb(["-s", serial, "shell", "content", "query", "--uri", "content://com.mobilerun.portal/a11y_tree"], timeout=5.0)
+                if rc == 0 and out and "no result found" not in out.lower() and "could not find provider" not in out.lower():
+                    try:
+                        parsed_tree = json.loads(out)
+                    except Exception:
+                        parsed_tree = out
+                    return True, _truncate_json_tree("mobilerun_portal_adb", parsed_tree)
+                if backend == "portal_adb":
+                    return False, {"ok": False, "error": err or out or "portal_adb_unavailable"}
+
+        if backend in ("auto", "android_cli") and os.environ.get("PIXEL_SELFTEST_OFFLINE") != "1":
+            acli = shutil.which("android") or str(Path.home() / ".local" / "bin" / ("android.exe" if os.name == "nt" else "android"))
+            if acli and Path(acli).exists():
+                cmd = [acli, "layout", "--no-idle"]
+                serial = resolve_or_reconnect_adb(allow_discovery=False)
+                if serial:
+                    cmd.extend(["--device", serial])
+                if bool(args.get("flat", True)):
+                    cmd.append("--flat")
+                if bool(args.get("full", False)):
+                    cmd.append("--full")
+                rc, out, err = run_cmd(cmd, timeout=15.0)
+                if rc == 0 and out:
+                    try:
+                        parsed_tree = json.loads(out)
+                    except Exception:
+                        parsed_tree = out
+                    return True, _truncate_json_tree("android_cli", parsed_tree)
+                if backend == "android_cli":
+                    return False, {"ok": False, "error": err or "android_cli_failed"}
+
+        return execute_tool("pixel_capture", {"mode": "ui_xml", "include_xml": True})
+
+    if name == "pixel_bridge_call":
+        path = str(args.get("path") or "").strip()
+        if not path.startswith("/") or any(c in path for c in ("\r", "\n", " ")):
+            return False, {"ok": False, "error": "invalid_path (must start with '/')"}
+        method = str(args.get("method") or "GET").upper()
+        if method not in ("GET", "POST"):
+            return False, {"ok": False, "error": "method must be GET or POST"}
+        payload = args.get("payload") if isinstance(args.get("payload"), dict) else None
+        timeout = max(1.0, min(60.0, float(args.get("timeout") or 10.0)))
+        ok_b, res_b, warn_b = bridge_request(path, method=method, payload=payload, timeout=timeout, cfg=cfg)
+        _audit_log(name, {"path": path, "method": method}, "ok" if ok_b else "error")
+        out_obj: Dict[str, Any] = res_b if isinstance(res_b, dict) else {"ok": ok_b, "result": res_b}
+        if warn_b:
+            out_obj["transport_warning"] = warn_b
+        return ok_b, out_obj
+
+    if name == "pixel_shizuku_inspect":
+        target = str(args.get("target") or "status").strip()
+        if target not in SHIZUKU_INSPECT_TARGETS:
+            return False, {"ok": False, "error": f"invalid_target (allowed: {', '.join(SHIZUKU_INSPECT_TARGETS)})"}
+        raw_mode = bool(args.get("raw", False))
+        if target == "status":
+            ep = "/shizuku/status"
+        else:
+            ep = f"/shizuku/inspect-raw/{target}" if raw_mode else f"/shizuku/inspect/{target}"
+        ok_b, res_b, warn_b = bridge_request(ep, method="GET", timeout=30.0, cfg=cfg)
+        out_obj = res_b if isinstance(res_b, dict) else {"ok": ok_b, "target": target, "output": str(res_b)[:32000]}
+        if warn_b:
+            out_obj["transport_warning"] = warn_b
+        return ok_b, out_obj
+
+    if name == "pixel_airpods_handoff":
+        direction = str(args.get("direction") or "").lower()
+        if direction not in ("to_mac", "to_pixel"):
+            return False, {"ok": False, "error": "direction must be 'to_mac' or 'to_pixel'"}
+        if direction == "to_mac":
+            if sys.platform != "darwin":
+                return False, {"ok": False, "error": "to_mac_requires_macos", "hint": "Invoke pixel_airpods_handoff(direction='to_mac') on the macOS host."}
+            mac = str(args.get("airpods_mac") or cfg.get("airpods_mac") or "").strip()
+            if not mac:
+                return False, {"ok": False, "error": "airpods_mac not configured in ~/.config/pixel/config.json"}
+            blueutil = shutil.which("blueutil") or "/opt/homebrew/bin/blueutil"
+            switch_audio = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
+            res_map: Dict[str, Any] = {"ok": True, "direction": direction, "airpods_mac": mac}
+            ok_disc, disc_res, _ = bridge_request("/airpods/disconnect", method="POST", payload={}, timeout=2.5, cfg=cfg)
+            res_map["pixel_disconnect"] = "sent" if ok_disc else f"skipped ({disc_res})"
+            rc, out, err = run_cmd([blueutil, "--connect", mac], timeout=10.0)
+            if rc != 0:
+                return False, {"ok": False, "error": f"blueutil connect failed: {err or out}"}
+            time.sleep(0.8)
+            mic_name = str(cfg.get("studio_mic_name") or "MacBook Pro Microphone")
+            rc_m, _, err_m = run_cmd([switch_audio, "-t", "input", "-s", mic_name], timeout=5.0)
+            res_map["mic_pinned"] = mic_name if rc_m == 0 else f"failed ({err_m})"
+            _audit_log(name, {"direction": direction}, "ok")
+            return True, res_map
+
+        res_map = {"ok": True, "direction": direction}
+        if sys.platform == "darwin":
+            mac = str(args.get("airpods_mac") or cfg.get("airpods_mac") or "").strip()
+            if mac:
+                blueutil = shutil.which("blueutil") or "/opt/homebrew/bin/blueutil"
+                run_cmd([blueutil, "--disconnect", mac], timeout=8.0)
+                time.sleep(0.4)
+        ok_c, conn_res, warn_c = bridge_request("/airpods/connect", method="POST", payload={}, timeout=5.0, cfg=cfg)
+        res_map["ok"] = ok_c
+        res_map["pixel_connect"] = conn_res
+        if warn_c:
+            res_map["transport_warning"] = warn_c
+        _audit_log(name, {"direction": direction}, "ok" if ok_c else "error")
+        return ok_c, res_map
+
+    if name == "pixel_adb_shell":
+        if not bool(cfg.get("agent_allow_shell", False)):
+            return False, {
+                "ok": False,
+                "error": "agent_shell_disabled",
+                "hint": "Set agent_allow_shell=true in ~/.config/pixel/config.json to allow adb shell execution.",
+            }
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return False, {"ok": False, "error": "command is required"}
+        timeout = max(1.0, min(60.0, float(args.get("timeout") or 15.0)))
+        serial = resolve_or_reconnect_adb(allow_discovery=True)
+        if not serial:
+            return False, {"ok": False, "error": "device_offline"}
+        rc, out, err = run_adb(["-s", serial, "shell", command], timeout=timeout)
+        _audit_log(name, {"command": "<redacted>", "chars": len(command)}, "ok" if rc == 0 else "error", f"rc={rc}")
+        return rc == 0, {"ok": rc == 0, "returncode": rc, "stdout": out[:32000], "stderr": err[:4000]}
+
+    if name == "pixel_termux_exec":
+        if not bool(cfg.get("agent_allow_shell", False)):
+            return False, {
+                "ok": False,
+                "error": "agent_shell_disabled",
+                "hint": "Set agent_allow_shell=true in ~/.config/pixel/config.json to allow Termux SSH execution.",
+            }
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return False, {"ok": False, "error": "command is required"}
+        host = str(cfg.get("tailscale_ip") or cfg.get("lan_ip") or "").strip()
+        if not host:
+            return False, {"ok": False, "error": "tailscale_ip or lan_ip not configured"}
+        timeout = max(1.0, min(60.0, float(args.get("timeout") or 15.0)))
+        user = str(cfg.get("termux_user") or "").strip()
+        target = f"{user}@{host}" if user else host
+        ssh_port = str(int(cfg.get("termux_ssh_port") or 8022))
+        ssh_bin = shutil.which("ssh") or "ssh"
+        ssh_args = [ssh_bin, "-p", ssh_port, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new"]
+        mesh_key = Path.home() / ".ssh" / "id_ed25519_mesh"
+        if mesh_key.exists():
+            ssh_args.extend(["-i", str(mesh_key), "-o", "IdentitiesOnly=yes"])
+        ssh_args.extend([target, command])
+        rc, out, err = run_cmd(ssh_args, timeout=timeout)
+        _audit_log(name, {"command": "<redacted>", "chars": len(command)}, "ok" if rc == 0 else "error", f"rc={rc}")
+        return rc == 0, {"ok": rc == 0, "returncode": rc, "stdout": out[:32000], "stderr": err[:4000]}
 
     return False, {"ok": False, "error": f"unknown_tool: {name}"}
 
@@ -2097,36 +2497,93 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         return None
 
 
+def _write_stdio_msg(payload: Any, use_cl: bool) -> None:
+    encoded = (payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))).encode("utf-8")
+    if use_cl:
+        sys.stdout.buffer.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
+    else:
+        sys.stdout.buffer.write(encoded + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def _read_exact(stream: Any, n: int) -> bytes:
+    chunks: List[bytes] = []
+    remaining = n
+    while remaining > 0:
+        part = stream.read(remaining)
+        if not part:
+            break
+        chunks.append(part)
+        remaining -= len(part)
+    return b"".join(chunks)
+
+
 def serve_stdio() -> int:
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
+    stdin = sys.stdin.buffer
+    while True:
+        raw_line = stdin.readline()
+        if not raw_line:
+            break
+        stripped = raw_line.strip()
+        if not stripped:
             continue
-        proxied = proxy_to_desktop_mcp(line)
-        if proxied is not None:
-            status, body = proxied
-            if status == 202 or not body.strip():
-                continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
+        use_cl = False
+        line = ""
+        try:
+            if stripped.lower().startswith(b"content-length:") or stripped.lower().startswith(b"content-type:"):
+                use_cl = True
+                headers: Dict[str, str] = {}
+                cur = stripped
+                while cur:
+                    if b":" in cur:
+                        k, v = cur.split(b":", 1)
+                        headers[k.decode("ascii", errors="ignore").strip().lower()] = v.decode("ascii", errors="ignore").strip()
+                    nxt = stdin.readline()
+                    if not nxt or nxt in (b"\r\n", b"\n"):
+                        break
+                    cur = nxt.strip()
+                length = int(headers.get("content-length", "0"))
+                if length <= 0:
+                    continue
+                body = _read_exact(stdin, length)
+                if len(body) < length:
+                    break
+                line = body.decode("utf-8")
+            else:
+                line = stripped.decode("utf-8")
+        except Exception:
             continue
 
         try:
             req = json.loads(line)
         except Exception as e:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
-            sys.stdout.flush()
+            _write_stdio_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}, use_cl)
             continue
 
         if not isinstance(req, dict):
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}) + "\n")
-            sys.stdout.flush()
+            _write_stdio_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}, use_cl)
             continue
+
+        method = str(req.get("method") or "")
+        should_proxy = False
+        if method == "tools/call":
+            tname = str((req.get("params") or {}).get("name") or "")
+            should_proxy = tname in DESKTOP_PROXY_TOOLS
+        elif method in ("resources/read",):
+            should_proxy = True
+
+        if should_proxy:
+            proxied = proxy_to_desktop_mcp(line)
+            if proxied is not None:
+                status, body_str = proxied
+                if status == 202 or not body_str.strip():
+                    continue
+                _write_stdio_msg(body_str.strip(), use_cl)
+                continue
 
         resp = handle_jsonrpc(req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            _write_stdio_msg(resp, use_cl)
     return 0
 
 
@@ -2193,7 +2650,11 @@ def run_self_test() -> int:
 
             tools_r = handle_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
             tools = tools_r["result"]["tools"]
-            assert len(tools) == 12, f"Expected 12 tools, got {len(tools)}"
+            assert len(tools) == 18, f"Expected 18 unified tools, got {len(tools)}"
+            tool_names = {t["name"] for t in tools}
+            assert not any(n.startswith("pixel_sms_") for n in tool_names), "Retired pixel_sms_* tools must not be exposed!"
+            assert {"pixel_ui_tree", "pixel_bridge_call", "pixel_shizuku_inspect", "pixel_airpods_handoff", "pixel_adb_shell", "pixel_termux_exec"}.issubset(tool_names)
+            assert resolve_bridge_port() == 1822, f"Expected default bridge port 1822, got {resolve_bridge_port()}"
             for t in tools:
                 assert "annotations" in t and "inputSchema" in t
 
@@ -2220,6 +2681,14 @@ def run_self_test() -> int:
             assert inp_blocked and inp_blocked["result"]["isError"]
             assert inp_blocked["result"]["structuredContent"]["error"] == "agent_input_disabled"
 
+            # 2b. Shell guardrail tests (agent_allow_shell defaults to False)
+            sh_blocked = handle_jsonrpc({"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"name": "pixel_adb_shell", "arguments": {"command": "id"}}})
+            assert sh_blocked and sh_blocked["result"]["isError"]
+            assert sh_blocked["result"]["structuredContent"]["error"] == "agent_shell_disabled"
+            tx_blocked = handle_jsonrpc({"jsonrpc": "2.0", "id": 72, "method": "tools/call", "params": {"name": "pixel_termux_exec", "arguments": {"command": "id"}}})
+            assert tx_blocked and tx_blocked["result"]["isError"]
+            assert tx_blocked["result"]["structuredContent"]["error"] == "agent_shell_disabled"
+
             # 3. Safe /sdcard/ path traversal block
             trav = handle_jsonrpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "pixel_files", "arguments": {"action": "list", "remote_path": "/sdcard/../../etc"}}})
             assert trav and trav["result"]["isError"]
@@ -2242,7 +2711,7 @@ def run_self_test() -> int:
                     assert r.status == 200
                     assert r.headers.get("Cache-Control") == "no-store"
                     man = json.loads(r.read().decode("utf-8"))
-                    assert man["mcp"]["tools_count"] == 12
+                    assert man["mcp"]["tools_count"] == 18
                 with urllib.request.urlopen(f"{base}/openapi.json", timeout=3) as r:
                     oa = json.loads(r.read().decode("utf-8"))
                     assert oa["openapi"] == "3.1.0"
@@ -2258,7 +2727,7 @@ def run_self_test() -> int:
                 with urllib.request.urlopen(req_mcp, timeout=3) as r:
                     assert r.headers.get("Mcp-Session-Id")
                     body = json.loads(r.read().decode("utf-8"))
-                    assert len(body["result"]["tools"]) == 12
+                    assert len(body["result"]["tools"]) == 18
 
                 # Origin header MUST be rejected with 403
                 origin_blocked = False
@@ -2282,7 +2751,7 @@ def run_self_test() -> int:
                 httpd.server_close()
 
             print("[PASS] initialize (2026-01-26), notifications/initialized, ping")
-            print("[PASS] tools/list (12 tools with annotations & inputSchemas)")
+            print("[PASS] tools/list (18 unified tools with annotations & inputSchemas, :1822 bridge default, 0 retired SMS tools)")
             print("[PASS] resources/list & resources/read (4 resources, secret redaction verified)")
             print("[PASS] prompts/list & prompts/get (3 prompts)")
             print("[PASS] guardrails: agent_allow_input=false, /sdcard/ path validation, Origin: 403, kill switch 503")

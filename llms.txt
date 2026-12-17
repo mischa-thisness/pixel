@@ -1,50 +1,49 @@
-# Pixel — Unified Android Companion & 3-Display Nits Suite (v1.6.0)
+# Pixel — Cross-OS Android-to-Mesh Companion Suite (v2.0.0)
 
-> Cross-OS Swift/WPF Android & Pixel desktop companion with consolidated DeskLux 3-display nits brightness sync (`Pixel | Displays | Alerts` 3-tab UI + `desk` CLI), AV1/H.264 `scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon (`:1822`) Wireless ADB/Wi-Fi self-heal, Bedtime Sleep Mode parity, Android 17 AVF Debian Linux Terminal + 100% Offline Field AI (`Ollama` ARM64 `:11434`, `qwen2.5`, `whisper.cpp` NEON), Couch-to-Pixel Gradle APK builder & Shizuku UID 2000 deployer, Android Termux/Tasker mesh, and dual native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent servers (`:18434` & `:18432`) across macOS, Windows 11, Linux, and Android.
+> Pure Android-to-Mesh suite uniting native macOS (`Pixel.app`) and Windows 11 (`PixelWin`) 2-tab (`Pixel | Alerts`) companions, three focused native Android apps (`android/Homelab`, `android/Warp`, `android/BeamPixel`), AV1/H.264 `scrcpy` mirroring, Flex Virtual Display, 1080p60 webcam, DeskBeacon (`:1822`) Wireless ADB self-heal, Android 17 AVF Debian Linux Terminal + Offline Field AI, autonomous Gradle APK deploy & drift-audit scripts, and a unified 18-tool MCP / REST / OpenAPI 3.1 / SSE server (`:18434` + `:1822`).
 
 ## Quick AI Agent Connection
 
-- **Streamable HTTP MCP — Pixel Device Control (embedded in `Pixel.app` & `PixelWin.exe`):** `http://127.0.0.1:18434/mcp` (12 tools)
-- **Streamable HTTP MCP — DeskLux Display Sync (embedded in `Pixel.app` & `PixelWin.exe`):** `http://127.0.0.1:18432/mcp` (10 `desklux_*` tools)
-- **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps):** `python3 mcp/pixel_mcp.py`
-- **Standalone HTTP MCP (cross-platform Python 3.9+ stdlib):** `python3 mcp/pixel_mcp.py --http --port 18434`
-- **Stdio MCP (Windows native, zero Python):** `PixelWin.exe --mcp` (Pixel) / `PixelWin.exe desk --mcp` (DeskLux)
-- **Stdio MCP (macOS native, zero Python):** `/Applications/Pixel.app/Contents/MacOS/Pixel mcp`
-- **OpenAPI 3.1 Schemas:** `http://127.0.0.1:18434/openapi.json` & `http://127.0.0.1:18432/openapi.json`
-- **Live SSE State Streams:** `http://127.0.0.1:18434/api/v1/events` & `http://127.0.0.1:18432/api/v1/events`
-- **Agent Discovery Manifests:** `http://127.0.0.1:18434/.well-known/agent.json` & `http://127.0.0.1:18432/.well-known/agent.json`
+- **Unified Stdio MCP (18 tools — proxies 12 core tools to `:18434/mcp` + 6 `:1822` Homelab/Shizuku/UI-tree/AirPods/ADB tools):** `python3 mcp/pixel_mcp.py`
+- **Streamable HTTP MCP — Embedded Desktop Server (`Pixel.app` & `PixelWin.exe`, 12 core tools):** `http://127.0.0.1:18434/mcp`
+- **Standalone HTTP MCP (Python 3.9+ stdlib, all 18 tools):** `python3 mcp/pixel_mcp.py --http --port 18434`
+- **Native Zero-Python Stdio MCP:** `PixelWin.exe --mcp` (Windows) / `/Applications/Pixel.app/Contents/MacOS/Pixel mcp` (macOS)
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18434/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18434/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18434/.well-known/agent.json`
 
-## Pixel MCP Tools (`:18434`, 12 Tools)
-- `pixel_status` (read-only): Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions, and guardrails
-- `pixel_sessions`: Start/stop/toggle/inspect `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge`
-- `pixel_adb_connection`: `list_devices`, `connect_wireless`, `switch_usb`, `reconnect`, `pin_serial`
-- `pixel_notifications`: `list` active notifications, `post` local notification, or `dismiss` by key
-- `pixel_clipboard`: `get` or `set` Android clipboard via 3-tier bridge (Tasker -> Termux SSH -> Portal)
-- `pixel_apps`: `list_installed`, `foreground`, `launch`, `force_stop`, `open_url`
-- `pixel_input`: `tap`, `swipe`, `text`, `keyevent` (gated by `agent_allow_input` guardrail)
-- `pixel_capture` (read-only): Capture PNG `screenshot` (`screencap`) or accessibility `ui_xml` (`uiautomator dump`)
-- `pixel_files`: Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/`
-- `pixel_system`: `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume`
-- `pixel_mesh_command`: `list_hosts`, `set_host`, `remove_host`, and non-destructive `probe_status` for peer mesh hosts
-- `pixel_config`: `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails
+## Unified Pixel MCP Tools (`v2.0.0`, 18 Tools)
+- **Core Desktop / ADB (`:18434` proxy + standalone fallback, 12 tools):**
+  - `pixel_status` (read-only): Unified ADB state, battery %, charging, thermal °C, screen/lock, foreground app, IP/Tailscale IP, active sessions & guardrails
+  - `pixel_sessions`: Start/stop/toggle/inspect `mirror`, `screen_off_mirror`, `flex_display`, `webcam`, and Beam `audio_bridge`
+  - `pixel_adb_connection`: `list_devices`, `connect_wireless`, `switch_usb`, `reconnect`, `pin_serial`
+  - `pixel_notifications`: `list`, `post`, or `dismiss` active Android notifications
+  - `pixel_clipboard`: `get` or `set` Android clipboard via `:1822` bridge -> Portal -> ADB
+  - `pixel_apps`: `list_installed`, `foreground`, `launch`, `force_stop`, `open_url`
+  - `pixel_input`: `tap`, `swipe`, `text`, `keyevent` (gated by `agent_allow_input`)
+  - `pixel_capture` (read-only): Capture PNG `screenshot` (`screencap`) or accessibility `ui_xml`
+  - `pixel_files`: Safe `list`, `push`, `pull` strictly scoped to `/sdcard/` or `/storage/emulated/0/`
+  - `pixel_system`: `wifi`, `bluetooth`, `dnd`, `brightness`, `stay_awake`, `wake`, `sleep`, `volume`
+  - `pixel_mesh_command`: `list_hosts`, `set_host`, `remove_host`, `probe_status`
+  - `pixel_config`: `get` (secrets redacted) or `set` `~/.config/pixel/config.json` settings & guardrails
+- **Homelab `:1822`, Shizuku, UI-Tree, AirPods & Guardrailed Shell (6 tools):**
+  - `pixel_ui_tree` (read-only): Fast UI/Accessibility tree (`:1822/ui/tree` -> Portal HTTP/ADB -> `android-cli` -> `uiautomator`)
+  - `pixel_bridge_call`: Authenticated REST calls to Android Homelab companion bridge (`:1822`)
+  - `pixel_shizuku_inspect` (read-only): UID 2000 Shizuku telemetry, thermal, RF, BT, Wi-Fi, crash-log, and security posture audits
+  - `pixel_airpods_handoff`: Bidirectional AirPods handoff (`to_mac` / `to_pixel`)
+  - `pixel_adb_shell`: Guardrailed `adb shell` (requires `agent_allow_shell=true`; audited)
+  - `pixel_termux_exec`: Guardrailed Termux SSH `:8022` execution (requires `agent_allow_shell=true`; audited)
 
-## Pixel MCP Resources (4) & Prompts (3)
+## Resources (4) & Prompts (3)
 - **Resources:** `pixel://status`, `pixel://sessions`, `pixel://devices`, `pixel://config` (secrets redacted)
 - **Prompts:** `start-flex-workspace`, `diagnose-adb-and-scrcpy`, `capture-and-triage-phone`
 
-## Embedded DeskLux Display Sync (`:18432` & `Displays` Tab — v1.5.0+)
-- Consolidated directly into `Pixel.app` (`macos/PixelApp/Sources/DeskLux/`) and `PixelWin.exe` (`windows/PixelWin/Services/DeskLux/`) under the unified 3-tab `Pixel | Displays | Alerts` UI (`Control` + `Calibrate` sub-views, Calibration Patch Studio, native OSD pill, keep-awake `Displays Off` / `Wake`, global hotkeys) while keeping `DeskPresence` (`:18431`) strictly isolated.
-- Exposes 10 `desklux_*` MCP tools, REST v1 (`/api/v1/{status,displays,calibration,config,diagnostics,events,brightness,preset,power,peers,sync,schedule}`), OpenAPI 3.1, and SSE on `http://127.0.0.1:18432`, plus unified `desk <status|set|step|preset|sync|calibrate|displays-off|wake>` CLI parity and `desk-presence sleep-on|sleep-off|sleep-toggle` Bedtime Sleep Mode parity.
-
-## Android 17 AVF Linux VM, Offline Field AI & Autonomous APK Deploy (`v1.6.0`)
-- **`android/setup/supercharge-pixel-linux.sh`:** Idempotent, zero-secret provisioning for Android 17's native pKVM Debian Linux Terminal (`com.android.virtualization.terminal`): shared-path auto-detection (`/mnt/shared/Download`), dev/agent toolchain (`git`, `rg`, `fd`, `fzf`, `tmux`, `python3`, `uv`, `node`, `mosh`), key-only SSH (`:2222`), Tailscale `ts-up` (kernel TUN or userspace `:1055`), `pixel-bridge` CLI (`:1822`), and 100% Offline Field AI (`Ollama` ARM64 on `0.0.0.0:11434`, RAM-aware `qwen2.5` / `llama3.2` pulls, `offline-ai`, `offline-transcribe`, and `-j2` `whisper.cpp` ARM64 NEON build).
-- **`windows/pixel_vibe_deploy.py`:** Config-driven Gradle APK builder (`gradlew assembleDebug`/`assembleRelease` or `--apk`) and silent Shizuku UID 2000 deployer/auto-launcher via DeskBeacon `:1822/shizuku/action` (`install_apk` + `launch_pkg`) with automatic `adb install -r -t` + `monkey` fallback and `--json` output.
+## Android Apps & Automation Scripts
+- **`android/Homelab` (`us.thisness.sovereigndeck`, `v3.7.0`):** Compose Material 3 + Glance companion, DeskBeacon BLE, `:1822` bridge, Shizuku UID 2000, SMS/MMS sync, 9 widgets, 7 QS tiles.
+- **`android/Warp` (`us.thisness.warp`, `v1.0.0`):** True `#000000` OLED Material 3 4-tab remote (`WKM1` 26-byte UDP `:48890` trackpad, Displays `:18433`, Sonos `:1400`, HA Room/Scenes, QS tile).
+- **`android/BeamPixel` (`us.thisness.beampixel`):** Low-latency `BLNK` UDP `:18422` PCM audio streamer + Sonos UPnP controller.
+- **`scripts/pixel_vibe_deploy.py`:** Gradle APK builder & Shizuku UID 2000 deployer (`:1822` + ADB fallback).
+- **`scripts/pixel_drift_audit.py`:** Config-driven posture & 24h telemetry drift audit engine.
 
 ## Key Documentation
-- [README.md](README.md): Overview, highlights, quick start, configuration, and security model
-- [mcp/README.md](mcp/README.md): MCP client configs, 12 Pixel tools, REST/SSE API, and security guardrails
-- [skills/pixel/SKILL.md](skills/pixel/SKILL.md): Portable cross-agent skill instructions
-- [AGENTS.md](AGENTS.md): Workspace architecture, dual-MCP map, and cross-OS parity verification rules
-- [CHANGELOG.md](CHANGELOG.md): Release history (`v1.4.0` through `v1.6.0`)
-- [config/config.example.json](config/config.example.json): Shared `~/.config/pixel/config.json` schema
-- [SECURITY.md](SECURITY.md): Security model and capability guardrails
+- [README.md](README.md) · [mcp/README.md](mcp/README.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md) · [SECURITY.md](SECURITY.md) · [skills/pixel/SKILL.md](skills/pixel/SKILL.md)

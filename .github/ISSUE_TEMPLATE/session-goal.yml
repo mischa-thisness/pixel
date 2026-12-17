@@ -1,0 +1,42 @@
+name: Session Goal
+description: Track a scoped multi-step implementation or verification goal for the Pixel Android-to-Mesh suite (v2.0.0)
+title: "[Goal]: "
+labels: ["goal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to define a clear, verifiable engineering goal across `android/Homelab`, `android/Warp`, `android/BeamPixel`, `macos/PixelApp`, `windows/PixelWin`, `scripts/`, or `mcp/pixel_mcp.py`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component(s)
+      multiple: true
+      options:
+        - android/Homelab (v3.7.0 Compose/Glance, :1822 Bridge, BLE, Shizuku)
+        - android/Warp (v1.0.0 OLED Remote, WKM1 UDP :48890)
+        - android/BeamPixel (BLNK UDP :18422 Audio Streamer)
+        - macos/PixelApp (SwiftUI/AppKit, :18434 MCP)
+        - windows/PixelWin (.NET 8 WPF, :18434 MCP)
+        - mcp/pixel_mcp.py (v2.0.0 18-Tool Unified MCP)
+        - scripts/ (pixel_vibe_deploy.py / pixel_drift_audit.py)
+        - android/setup & android/termux
+    validations:
+      required: true
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective & Acceptance Criteria
+      description: Concrete deliverables and measurable exit conditions.
+    validations:
+      required: true
+  - type: checkboxes
+    id: verification
+    attributes:
+      label: Required Verification Gates
+      options:
+        - label: "`dotnet build windows/PixelWin/PixelWin.csproj -c Release -p:EnableWindowsTargeting=true` passes with 0 errors"
+        - label: "`./gradlew assembleDebug --no-daemon` passes for modified Android module(s)"
+        - label: "`python3 mcp/pixel_mcp.py --self-test` passes (18 unified tools)"
+        - label: Cross-OS macOS <-> Windows IPC/JSON schema parity check passes
+        - label: Zero-PII & zero-hardcoded-host hygiene scan passes

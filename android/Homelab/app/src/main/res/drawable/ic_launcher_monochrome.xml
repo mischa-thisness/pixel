@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist Homelab pentagonal monolith outline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28 L76,47 L76,77 L32,77 L32,47 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineJoin="round" />
+    <!-- Top lighting bar -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M45,45 L63,45"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Bottom 3-node telemetry bar -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M38,67 L44,67 M51,67 L57,67 M64,67 L70,67"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Local LAN services (Homelab API, Sonos UPnP :1400, Home Assistant) operate over user-provisioned LAN HTTP -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
