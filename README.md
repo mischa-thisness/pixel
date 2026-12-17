@@ -17,7 +17,7 @@
 
 *(Display luminance sync now lives exclusively in the dedicated WARP / DeskLux suite — keeping `pixel` 100% focused on Android and Pixel continuity.)*
 
-[Highlights](#highlights) · [Android Companion Apps](#android-companion-apps) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configpixelconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout)
+[Highlights](#highlights) · [Android Companion Apps](#android-companion-apps) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configpixelconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Changelog](CHANGELOG.md)
 
 Licensed under the [MIT License](LICENSE).
 

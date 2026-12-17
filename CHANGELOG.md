@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-17
+## [2.0.0] - 2026-12-16
 
 ### Added
 - **Native Android Companion Consolidation (`android/Homelab`, `v3.7.0`):** Consolidated the native Compose/Glance Android Homelab companion (DeskBeacon signed BLE, `:1822` Tailscale HTTP/MCP bridge, Shizuku UID 2000 shell bridge, SMS/MMS/RCS sync engine, 9 Material You widgets, 7 Quick Settings tiles) into `android/Homelab/`, parameterizing all personal hostnames, IPs, and endpoints into runtime `SharedPreferences` / `ProvisionReceiver` / `POST :1822/provision` with zero PII in source.
