@@ -215,6 +215,11 @@ class SovereignNotificationListener : NotificationListenerService() {
         activeInstance = this
     }
 
+    override fun onInterruptionFilterChanged(interruptionFilter: Int) {
+        super.onInterruptionFilterChanged(interruptionFilter)
+        runCatching { DeskBeaconService.requestBedtimeCheck(applicationContext) }
+    }
+
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
         scope.cancel()

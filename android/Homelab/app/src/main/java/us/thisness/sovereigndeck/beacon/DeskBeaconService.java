@@ -28,11 +28,13 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.database.ContentObserver;
 import android.graphics.drawable.Icon;
 import android.hardware.Sensor;
 import android.hardware.SensorManager;
 import android.hardware.TriggerEvent;
 import android.hardware.TriggerEventListener;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.IBinder;
@@ -49,9 +51,13 @@ import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import us.thisness.sovereigndeck.MainActivity;
 import us.thisness.sovereigndeck.R;
+import us.thisness.sovereigndeck.data.SovereignClient;
 import us.thisness.sovereigndeck.shizuku.ShizukuManager;
 import us.thisness.sovereigndeck.telemetry.TelemetryCollector;
 import us.thisness.sovereigndeck.voice.SovereignVoiceConnectionService;
@@ -64,6 +70,9 @@ public class DeskBeaconService extends Service {
     private static final String PREFS_NAME = "deskbeacon_prefs";
     private static final String KEY_SLEEP_MODE = "sleep_mode";
     private static final String KEY_SLEEP_MODE_CHANGED_MS = "sleep_mode_changed_ms";
+    private static final String KEY_SLEEP_MODE_SOURCE = "sleep_mode_source";
+    private static final String KEY_SYNC_ANDROID_BEDTIME = "sync_android_bedtime";
+    private static final String KEY_SLEEP_SYNC_LIGHTS = "sleep_sync_lights";
     private static final String KEY_PROXIMAL_PEERS = "proximal_peers";
     private static final String KEY_HMAC_SECRET_HEX = "hmac_secret_hex";
     private static final String KEY_BRIDGE_TOKEN = "bridge_token";
@@ -73,6 +82,8 @@ public class DeskBeaconService extends Service {
     public static final String ACTION_PROVISION = "us.thisness.sovereigndeck.ACTION_PROVISION";
     public static final String ACTION_TOGGLE_SLEEP_MODE = "us.thisness.sovereigndeck.TOGGLE_SLEEP_MODE";
     public static final String ACTION_SET_SLEEP_MODE = "us.thisness.sovereigndeck.SET_SLEEP_MODE";
+    public static final String ACTION_SET_SLEEP_CONFIG = "us.thisness.sovereigndeck.SET_SLEEP_CONFIG";
+    public static final String ACTION_CHECK_BEDTIME = "us.thisness.sovereigndeck.CHECK_BEDTIME";
     public static final String ACTION_HEAL_ADB = "us.thisness.sovereigndeck.HEAL_ADB";
     public static final String ACTION_STATUS_UPDATED = "us.thisness.sovereigndeck.BEACON_STATUS_UPDATED";
 
@@ -84,6 +95,9 @@ public class DeskBeaconService extends Service {
     public static final String LEGACY_SET_SLEEP_MODE = "us.thisness.deskbeacon.SET_SLEEP_MODE";
 
     public static final String EXTRA_SLEEP_MODE = "sleep_mode";
+    public static final String EXTRA_SKIP_SIDE_EFFECTS = "skip_side_effects";
+    public static final String EXTRA_SYNC_ANDROID_BEDTIME = "sync_android_bedtime";
+    public static final String EXTRA_SLEEP_SYNC_LIGHTS = "sleep_sync_lights";
     public static final String EXTRA_SECRET_HEX = "secret_hex";
     public static final String EXTRA_BRIDGE_TOKEN = "bridge_token";
 
@@ -107,14 +121,51 @@ public class DeskBeaconService extends Service {
     }
 
     public static void setSleepMode(Context ctx, boolean active) {
+        setSleepMode(ctx, active, false);
+    }
+
+    public static void setSleepMode(Context ctx, boolean active, boolean skipSideEffects) {
         Intent i = new Intent(ctx, DeskBeaconService.class);
         i.setAction(ACTION_SET_SLEEP_MODE);
         i.putExtra(EXTRA_SLEEP_MODE, active);
+        i.putExtra(EXTRA_SKIP_SIDE_EFFECTS, skipSideEffects);
         try {
             ctx.startForegroundService(i);
         } catch (Exception e) {
             Log.e(TAG, "Failed to send set sleep mode", e);
         }
+    }
+
+    public static void setSyncAndroidBedtime(Context ctx, boolean enabled) {
+        dpPrefs(ctx).edit().putBoolean(KEY_SYNC_ANDROID_BEDTIME, enabled).apply();
+        Intent i = new Intent(ctx, DeskBeaconService.class);
+        i.setAction(ACTION_SET_SLEEP_CONFIG);
+        i.putExtra(EXTRA_SYNC_ANDROID_BEDTIME, enabled);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to update syncAndroidBedtime", e);
+        }
+    }
+
+    public static void setSleepSyncLights(Context ctx, boolean enabled) {
+        dpPrefs(ctx).edit().putBoolean(KEY_SLEEP_SYNC_LIGHTS, enabled).apply();
+        Intent i = new Intent(ctx, DeskBeaconService.class);
+        i.setAction(ACTION_SET_SLEEP_CONFIG);
+        i.putExtra(EXTRA_SLEEP_SYNC_LIGHTS, enabled);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to update sleepSyncLights", e);
+        }
+    }
+
+    public static void requestBedtimeCheck(Context ctx) {
+        Intent i = new Intent(ctx, DeskBeaconService.class);
+        i.setAction(ACTION_CHECK_BEDTIME);
+        try {
+            ctx.startForegroundService(i);
+        } catch (Exception ignored) {}
     }
 
     public static void togglePause(Context ctx) {
@@ -211,6 +262,18 @@ public class DeskBeaconService extends Service {
         return dpPrefs(ctx).getBoolean(KEY_SLEEP_MODE, false);
     }
 
+    public static boolean isSyncAndroidBedtimeEnabled(Context ctx) {
+        return dpPrefs(ctx).getBoolean(KEY_SYNC_ANDROID_BEDTIME, true);
+    }
+
+    public static boolean isSleepSyncLightsEnabled(Context ctx) {
+        return dpPrefs(ctx).getBoolean(KEY_SLEEP_SYNC_LIGHTS, true);
+    }
+
+    public static String getSleepModeSource(Context ctx) {
+        return dpPrefs(ctx).getString(KEY_SLEEP_MODE_SOURCE, "none");
+    }
+
     public static int getProximalPeerCount(Context ctx) {
         return dpPrefs(ctx).getInt(KEY_PROXIMAL_PEERS, 0);
     }
@@ -300,6 +363,18 @@ public class DeskBeaconService extends Service {
     // Live device state
     private boolean sleepMode = false;
     private long sleepModeChangedMs = 0L;
+    private String sleepModeSource = "none";
+    private boolean syncAndroidBedtime = true;
+    private boolean sleepSyncLights = true;
+    private boolean androidBedtimeActive = false;
+    private String androidBedtimeRule = "";
+    private boolean bedtimeManualOverride = false;
+    private int lastZenMode = 0;
+    private String lastZenEtag = "";
+    private long lastBedtimePollElapsedMs = 0L;
+    private final ExecutorService bedtimeExec = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean bedtimeCheckInFlight = new AtomicBoolean(false);
+    private ContentObserver zenSettingsObserver;
     private int lastWidgetPeerCount = -1;
     private boolean rawWirelessNow = false;
     private boolean wirelessDocked = false;
@@ -439,6 +514,11 @@ public class DeskBeaconService extends Service {
                         stopScanning();
                     }
                     break;
+                case NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED:
+                case NotificationManager.ACTION_NOTIFICATION_POLICY_CHANGED:
+                case "android.app.action.AUTOMATIC_ZEN_RULE_STATUS_CHANGED":
+                    checkAndroidBedtimeAsync("broadcast_" + action, true);
+                    break;
             }
         }
     };
@@ -457,6 +537,7 @@ public class DeskBeaconService extends Service {
                 }
                 pollBatterySticky();
                 updateScreenAndLockState();
+                maybePollAndroidBedtimeOnTick();
                 evaluateState("tick");
                 refreshAdvertisement(false);
                 if (telemetryCollector != null) {
@@ -487,6 +568,9 @@ public class DeskBeaconService extends Service {
         SharedPreferences prefs = dpPrefs(this);
         sleepMode = prefs.getBoolean(KEY_SLEEP_MODE, false);
         sleepModeChangedMs = prefs.getLong(KEY_SLEEP_MODE_CHANGED_MS, 0L);
+        sleepModeSource = prefs.getString(KEY_SLEEP_MODE_SOURCE, sleepMode ? "manual" : "none");
+        syncAndroidBedtime = prefs.getBoolean(KEY_SYNC_ANDROID_BEDTIME, true);
+        sleepSyncLights = prefs.getBoolean(KEY_SLEEP_SYNC_LIGHTS, true);
 
         createNotificationChannel();
         try {
@@ -522,11 +606,13 @@ public class DeskBeaconService extends Service {
         ensureBridgeRunning();
         agyManager.onServiceUnlockedOrTick();
         registerReceivers();
+        registerZenSettingsObserver();
         pollBatterySticky();
         updateScreenAndLockState();
         startAdvertising();
         ensureScanning(true);
         evaluateState("startup");
+        checkAndroidBedtimeAsync("startup", true);
         writeStatusJson();
         updateNotification();
         SleepToggleWidgetProvider.updateAllWidgets(this);
@@ -546,10 +632,32 @@ public class DeskBeaconService extends Service {
                 writeStatusJson();
                 updateNotification();
             } else if (ACTION_TOGGLE_SLEEP_MODE.equals(action) || LEGACY_TOGGLE_SLEEP_MODE.equals(action)) {
-                applySleepModeChange(!sleepMode, "toggle");
+                applySleepModeChange(!sleepMode, "toggle", true);
             } else if (ACTION_SET_SLEEP_MODE.equals(action) || LEGACY_SET_SLEEP_MODE.equals(action)) {
                 boolean target = intent.getBooleanExtra(EXTRA_SLEEP_MODE, false);
-                applySleepModeChange(target, "set");
+                boolean skipEffects = intent.getBooleanExtra(EXTRA_SKIP_SIDE_EFFECTS, false);
+                applySleepModeChange(target, "set", !skipEffects);
+            } else if (ACTION_SET_SLEEP_CONFIG.equals(action)) {
+                if (intent.hasExtra(EXTRA_SYNC_ANDROID_BEDTIME)) {
+                    syncAndroidBedtime = intent.getBooleanExtra(EXTRA_SYNC_ANDROID_BEDTIME, true);
+                    dpPrefs(this).edit().putBoolean(KEY_SYNC_ANDROID_BEDTIME, syncAndroidBedtime).apply();
+                    saveConfigOverride("syncAndroidBedtime", syncAndroidBedtime);
+                    if (syncAndroidBedtime) {
+                        bedtimeManualOverride = false;
+                        checkAndroidBedtimeAsync("config_enabled", true);
+                    }
+                }
+                if (intent.hasExtra(EXTRA_SLEEP_SYNC_LIGHTS)) {
+                    sleepSyncLights = intent.getBooleanExtra(EXTRA_SLEEP_SYNC_LIGHTS, true);
+                    dpPrefs(this).edit().putBoolean(KEY_SLEEP_SYNC_LIGHTS, sleepSyncLights).apply();
+                    saveConfigOverride("sleepSyncLights", sleepSyncLights);
+                }
+                writeStatusJson();
+                updateNotification();
+                SleepToggleWidgetProvider.updateAllWidgets(this);
+                SleepModeTileService.requestSync(this);
+            } else if (ACTION_CHECK_BEDTIME.equals(action)) {
+                checkAndroidBedtimeAsync("notif_listener", true);
             } else if (ACTION_HEAL_ADB.equals(action)) {
                 if (hasWriteSecureSettings()) {
                     try {
@@ -593,14 +701,28 @@ public class DeskBeaconService extends Service {
     }
 
     private void applySleepModeChange(boolean active, String reason) {
+        applySleepModeChange(active, reason, true);
+    }
+
+    private void applySleepModeChange(boolean active, String reason, boolean runSideEffects) {
+        boolean wasActive = sleepMode;
         sleepMode = active;
         sleepModeChangedMs = System.currentTimeMillis();
+        boolean fromBedtime = reason != null && reason.startsWith("android_bedtime");
+        if (!active && androidBedtimeActive && !fromBedtime) {
+            bedtimeManualOverride = true;
+        } else if (active) {
+            bedtimeManualOverride = false;
+        }
+        sleepModeSource = active ? (fromBedtime ? "android_bedtime" : (reason != null ? reason : "manual")) : "none";
         dpPrefs(this).edit()
                 .putBoolean(KEY_SLEEP_MODE, sleepMode)
                 .putLong(KEY_SLEEP_MODE_CHANGED_MS, sleepModeChangedMs)
+                .putString(KEY_SLEEP_MODE_SOURCE, sleepModeSource)
                 .apply();
         saveConfigOverride("sleepMode", sleepMode);
-        Log.i(TAG, "Sleep Mode -> " + sleepMode + " (reason=" + reason + ")");
+        Log.i(TAG, "Sleep Mode -> " + sleepMode + " (reason=" + reason
+                + ", source=" + sleepModeSource + ", lightsSync=" + sleepSyncLights + ")");
 
         // Push updated FLAG_SLEEP_MODE over BLE immediately (0 restart gap on AdvertisingSet)
         refreshAdvertisement(true);
@@ -608,6 +730,144 @@ public class DeskBeaconService extends Service {
         updateNotification();
         SleepToggleWidgetProvider.updateAllWidgets(this);
         SleepModeTileService.requestSync(this);
+
+        if (runSideEffects && (wasActive != active || "bridge_api".equals(reason))) {
+            try {
+                SovereignClient.dispatchSleepSideEffectsAsync(
+                        getApplicationContext(),
+                        active,
+                        sleepSyncLights,
+                        true,
+                        reason != null ? reason : "sleep_mode");
+            } catch (Throwable t) {
+                Log.w(TAG, "Sleep side-effects dispatch failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private void registerZenSettingsObserver() {
+        if (zenSettingsObserver != null) return;
+        zenSettingsObserver = new ContentObserver(handler) {
+            @Override
+            public void onChange(boolean selfChange, Uri uri) {
+                checkAndroidBedtimeAsync("settings_observer", true);
+            }
+        };
+        try {
+            getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor("zen_mode"), false, zenSettingsObserver);
+            getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor("zen_mode_config_etag"), false, zenSettingsObserver);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed registering Zen ContentObserver: " + e.getMessage());
+        }
+    }
+
+    private void maybePollAndroidBedtimeOnTick() {
+        long nowElapsed = SystemClock.elapsedRealtime();
+        String curEtag = "";
+        int curZen = lastZenMode;
+        try {
+            String et = Settings.Global.getString(getContentResolver(), "zen_mode_config_etag");
+            if (et != null) curEtag = et;
+            curZen = Settings.Global.getInt(getContentResolver(), "zen_mode", 0);
+        } catch (Exception ignored) {}
+        boolean changed = !curEtag.equals(lastZenEtag) || curZen != lastZenMode;
+        boolean periodicDue = lastBedtimePollElapsedMs == 0L || (nowElapsed - lastBedtimePollElapsedMs) >= 30_000L;
+        if (changed || periodicDue) {
+            checkAndroidBedtimeAsync(changed ? "etag_change" : "periodic_30s", changed);
+        }
+    }
+
+    private void checkAndroidBedtimeAsync(String trigger, boolean force) {
+        if (shizukuManager == null || !shizukuManager.isBinderAlive() || !shizukuManager.hasPermission()) {
+            return;
+        }
+        long nowElapsed = SystemClock.elapsedRealtime();
+        if (!force && lastBedtimePollElapsedMs > 0L && (nowElapsed - lastBedtimePollElapsedMs) < 3_000L) {
+            return;
+        }
+        if (!bedtimeCheckInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        bedtimeExec.execute(() -> {
+            try {
+                JSONObject res = shizukuManager.queryAndroidBedtimeState();
+                lastBedtimePollElapsedMs = SystemClock.elapsedRealtime();
+                if (res != null && res.optBoolean("ok", false)) {
+                    boolean active = res.optBoolean("bedtime_active", false);
+                    String rule = res.optString("matched_rule", "");
+                    int zenMode = res.optInt("zen_mode", 0);
+                    String etag = res.optString("zen_etag", "");
+                    handler.post(() -> reconcileAndroidBedtimeState(active, rule, zenMode, etag, trigger));
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Android Bedtime check failed (" + trigger + "): " + t.getMessage());
+            } finally {
+                bedtimeCheckInFlight.set(false);
+            }
+        });
+    }
+
+    private void reconcileAndroidBedtimeState(
+            boolean newBedtimeActive,
+            String matchedRule,
+            int zenMode,
+            String etag,
+            String trigger
+    ) {
+        boolean prevBedtime = androidBedtimeActive;
+        boolean changed = (prevBedtime != newBedtimeActive)
+                || !matchedRule.equals(androidBedtimeRule)
+                || (zenMode != lastZenMode);
+        androidBedtimeActive = newBedtimeActive;
+        androidBedtimeRule = matchedRule != null ? matchedRule : "";
+        lastZenMode = zenMode;
+        if (etag != null && !etag.isEmpty()) {
+            lastZenEtag = etag;
+        }
+
+        if (!syncAndroidBedtime) {
+            if (changed) writeStatusJson();
+            return;
+        }
+
+        if (newBedtimeActive) {
+            if (!prevBedtime) {
+                // Fresh Bedtime activation always clears any prior manual override
+                bedtimeManualOverride = false;
+            }
+            if (!bedtimeManualOverride) {
+                if (!sleepMode) {
+                    Log.i(TAG, "Android Bedtime Mode active (" + androidBedtimeRule
+                            + ", trigger=" + trigger + ") -> enabling Sleep Mode + Lights Off");
+                    applySleepModeChange(true, "android_bedtime", true);
+                    return;
+                } else if (!prevBedtime && !"android_bedtime".equals(sleepModeSource)) {
+                    sleepModeSource = "android_bedtime";
+                    dpPrefs(this).edit().putString(KEY_SLEEP_MODE_SOURCE, sleepModeSource).apply();
+                    changed = true;
+                }
+            }
+        } else {
+            bedtimeManualOverride = false;
+            if (prevBedtime && sleepMode) {
+                Log.i(TAG, "Android Bedtime Mode ended (trigger=" + trigger + ") -> waking & unmuting desk");
+                applySleepModeChange(false, "android_bedtime_ended", true);
+                return;
+            } else if (sleepMode && "android_bedtime".equals(sleepModeSource) && !"startup".equals(trigger)) {
+                Log.i(TAG, "Android Bedtime Mode inactive while synced -> clearing Sleep Mode");
+                applySleepModeChange(false, "android_bedtime_clear", true);
+                return;
+            }
+        }
+
+        if (changed) {
+            writeStatusJson();
+            updateNotification();
+            SleepToggleWidgetProvider.updateAllWidgets(this);
+            SleepModeTileService.requestSync(this);
+        }
     }
 
     @Override
@@ -630,6 +890,11 @@ public class DeskBeaconService extends Service {
             bridgeServer = null;
         }
         try { unregisterReceiver(systemReceiver); } catch (Exception ignored) {}
+        if (zenSettingsObserver != null) {
+            try { getContentResolver().unregisterContentObserver(zenSettingsObserver); } catch (Exception ignored) {}
+            zenSettingsObserver = null;
+        }
+        bedtimeExec.shutdownNow();
         stopAdvertising();
         stopScanning();
         if (dockUnlockActive) {
@@ -653,6 +918,9 @@ public class DeskBeaconService extends Service {
         f.addAction(Intent.ACTION_USER_PRESENT);
         f.addAction(Intent.ACTION_USER_UNLOCKED);
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        f.addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED);
+        f.addAction(NotificationManager.ACTION_NOTIFICATION_POLICY_CHANGED);
+        f.addAction("android.app.action.AUTOMATIC_ZEN_RULE_STATUS_CHANGED");
         registerReceiver(systemReceiver, f, Context.RECEIVER_NOT_EXPORTED);
     }
 
@@ -763,6 +1031,13 @@ public class DeskBeaconService extends Service {
         JSONObject db = new JSONObject();
         db.put("enabled", enabled);
         db.put("sleep_mode", sleepMode);
+        db.put("sleep_mode_source", sleepModeSource);
+        db.put("android_bedtime_active", androidBedtimeActive);
+        db.put("android_bedtime_rule", androidBedtimeRule);
+        db.put("android_bedtime_sync_enabled", syncAndroidBedtime);
+        db.put("sleep_sync_lights_enabled", sleepSyncLights);
+        db.put("bedtime_manual_override", bedtimeManualOverride);
+        db.put("zen_mode", lastZenMode);
         db.put("advertising", advertisingActive);
         db.put("scanning", scanningActive);
         db.put("secret_loaded", secretKey != null);
@@ -789,6 +1064,13 @@ public class DeskBeaconService extends Service {
                     double tempC = Math.round(batteryTempTenths) / 10.0;
                     o.put("enabled", enabled);
                     o.put("sleep_mode", sleepMode);
+                    o.put("sleep_mode_source", sleepModeSource);
+                    o.put("android_bedtime_active", androidBedtimeActive);
+                    o.put("android_bedtime_rule", androidBedtimeRule);
+                    o.put("android_bedtime_sync_enabled", syncAndroidBedtime);
+                    o.put("sleep_sync_lights_enabled", sleepSyncLights);
+                    o.put("bedtime_manual_override", bedtimeManualOverride);
+                    o.put("zen_mode", lastZenMode);
                     o.put("advertising", advertisingActive);
                     o.put("scanning", scanningActive);
                     o.put("secret_loaded", secretKey != null);
@@ -818,7 +1100,41 @@ public class DeskBeaconService extends Service {
 
             @Override
             public void toggleSleepModeFromBridge(String reason) {
-                handler.post(() -> applySleepModeChange(!sleepMode, reason));
+                handler.post(() -> applySleepModeChange(!sleepMode, reason, true));
+            }
+
+            @Override
+            public void setSleepConfigFromBridge(Boolean syncBedtime, Boolean syncLights) {
+                handler.post(() -> {
+                    if (syncBedtime != null) {
+                        syncAndroidBedtime = syncBedtime;
+                        dpPrefs(DeskBeaconService.this).edit().putBoolean(KEY_SYNC_ANDROID_BEDTIME, syncAndroidBedtime).apply();
+                        saveConfigOverride("syncAndroidBedtime", syncAndroidBedtime);
+                        if (syncAndroidBedtime) {
+                            bedtimeManualOverride = false;
+                            checkAndroidBedtimeAsync("bridge_config", true);
+                        }
+                    }
+                    if (syncLights != null) {
+                        sleepSyncLights = syncLights;
+                        dpPrefs(DeskBeaconService.this).edit().putBoolean(KEY_SLEEP_SYNC_LIGHTS, sleepSyncLights).apply();
+                        saveConfigOverride("sleepSyncLights", sleepSyncLights);
+                    }
+                    writeStatusJson();
+                    updateNotification();
+                    SleepToggleWidgetProvider.updateAllWidgets(DeskBeaconService.this);
+                    SleepModeTileService.requestSync(DeskBeaconService.this);
+                });
+            }
+
+            @Override
+            public boolean isSyncAndroidBedtimeEnabled() {
+                return syncAndroidBedtime;
+            }
+
+            @Override
+            public boolean isSleepSyncLightsEnabled() {
+                return sleepSyncLights;
             }
 
             @Override
@@ -938,6 +1254,14 @@ public class DeskBeaconService extends Service {
             if (obj.has("deskSubnetPrefix")) deskSubnetPrefix = obj.optString("deskSubnetPrefix", deskSubnetPrefix);
             if (obj.has("airpodsMac")) airpodsMac = obj.optString("airpodsMac", airpodsMac);
             if (obj.has("airpodsName")) airpodsName = obj.optString("airpodsName", airpodsName);
+            if (obj.has("syncAndroidBedtime")) {
+                syncAndroidBedtime = obj.getBoolean("syncAndroidBedtime");
+                dpPrefs(this).edit().putBoolean(KEY_SYNC_ANDROID_BEDTIME, syncAndroidBedtime).apply();
+            }
+            if (obj.has("sleepSyncLights")) {
+                sleepSyncLights = obj.getBoolean("sleepSyncLights");
+                dpPrefs(this).edit().putBoolean(KEY_SLEEP_SYNC_LIGHTS, sleepSyncLights).apply();
+            }
         } catch (Exception e) {
             Log.w(TAG, "Invalid config.json: " + e.getMessage());
         }
@@ -1357,7 +1681,15 @@ public class DeskBeaconService extends Service {
         long now = SystemClock.elapsedRealtime();
         StringBuilder sb = new StringBuilder();
         if (sleepMode) {
-            sb.append("Displays off & muted · Tap Wake & Unmute to resume");
+            if ("android_bedtime".equals(sleepModeSource)) {
+                sb.append(sleepSyncLights
+                        ? "Android Bedtime · Displays off, muted & lights off"
+                        : "Android Bedtime · Displays off & muted");
+            } else {
+                sb.append(sleepSyncLights
+                        ? "Displays off, muted & lights off · Tap Wake"
+                        : "Displays off & muted · Tap Wake & Unmute");
+            }
         } else if (!enabled) {
             sb.append("Paused");
         } else if (dockUnlockActive) {
@@ -1389,6 +1721,13 @@ public class DeskBeaconService extends Service {
             obj.put("enabled", enabled);
             obj.put("sleep_mode", sleepMode);
             obj.put("sleep_mode_changed_ms", sleepModeChangedMs);
+            obj.put("sleep_mode_source", sleepModeSource);
+            obj.put("android_bedtime_active", androidBedtimeActive);
+            obj.put("android_bedtime_rule", androidBedtimeRule);
+            obj.put("android_bedtime_sync_enabled", syncAndroidBedtime);
+            obj.put("sleep_sync_lights_enabled", sleepSyncLights);
+            obj.put("bedtime_manual_override", bedtimeManualOverride);
+            obj.put("zen_mode", lastZenMode);
             obj.put("secret_loaded", secretKey != null);
             obj.put("advertising", advertisingActive);
             obj.put("scanning", scanningActive);

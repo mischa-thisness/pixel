@@ -74,6 +74,11 @@ data class BeaconUiState(
     val loaded: Boolean = false,
     val enabled: Boolean = true,
     val sleepMode: Boolean = false,
+    val sleepModeSource: String = "none",
+    val androidBedtimeActive: Boolean = false,
+    val androidBedtimeRule: String = "",
+    val syncAndroidBedtime: Boolean = true,
+    val sleepSyncLights: Boolean = true,
     val advertising: Boolean = false,
     val scanning: Boolean = false,
     val secretLoaded: Boolean = false,
@@ -106,6 +111,9 @@ fun readBeaconUiState(ctx: Context): BeaconUiState {
         ?: return BeaconUiState(
             loaded = false,
             sleepMode = DeskBeaconService.isSleepModeActive(ctx),
+            sleepModeSource = DeskBeaconService.getSleepModeSource(ctx),
+            syncAndroidBedtime = DeskBeaconService.isSyncAndroidBedtimeEnabled(ctx),
+            sleepSyncLights = DeskBeaconService.isSleepSyncLightsEnabled(ctx),
         )
     val mac = obj.optJSONObject("mac")
     val win = obj.optJSONObject("windows")
@@ -113,6 +121,11 @@ fun readBeaconUiState(ctx: Context): BeaconUiState {
         loaded = true,
         enabled = obj.optBoolean("enabled", true),
         sleepMode = obj.optBoolean("sleep_mode", DeskBeaconService.isSleepModeActive(ctx)),
+        sleepModeSource = obj.optString("sleep_mode_source", DeskBeaconService.getSleepModeSource(ctx)),
+        androidBedtimeActive = obj.optBoolean("android_bedtime_active", false),
+        androidBedtimeRule = obj.optString("android_bedtime_rule", ""),
+        syncAndroidBedtime = obj.optBoolean("android_bedtime_sync_enabled", DeskBeaconService.isSyncAndroidBedtimeEnabled(ctx)),
+        sleepSyncLights = obj.optBoolean("sleep_sync_lights_enabled", DeskBeaconService.isSleepSyncLightsEnabled(ctx)),
         advertising = obj.optBoolean("advertising", false),
         scanning = obj.optBoolean("scanning", false),
         secretLoaded = obj.optBoolean("secret_loaded", false),

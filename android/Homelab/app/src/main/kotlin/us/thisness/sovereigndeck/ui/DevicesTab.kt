@@ -101,6 +101,8 @@ fun DevicesModuleContent(
     val scope = rememberCoroutineScope()
     var syncSonosOnAll by remember { mutableStateOf(true) }
     var syncPixelOnAll by remember { mutableStateOf(false) }
+    var syncBedtimeMode by remember(beacon.syncAndroidBedtime) { mutableStateOf(beacon.syncAndroidBedtime) }
+    var syncLightsOnSleep by remember(beacon.sleepSyncLights) { mutableStateOf(beacon.sleepSyncLights) }
     var pixelMuted by remember { mutableStateOf(SovereignClient.isPixelMediaMuted(ctx)) }
     var pixelDnd by remember { mutableStateOf(SovereignClient.isPixelDndOn(ctx)) }
     var sonosVol by remember(snap.sonosVolume) { mutableFloatStateOf(snap.sonosVolume.coerceIn(0, 100).toFloat()) }
@@ -124,16 +126,30 @@ fun DevicesModuleContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("All Devices · Display Off & Mute", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        text = if (allSilenced) "Displays off & audio muted across desk" else "Independent or fleet-wide screen & audio control",
+                        text = when {
+                            allSilenced && beacon.sleepModeSource == "android_bedtime" ->
+                                if (syncLightsOnSleep) "Android Bedtime synced · Displays off, muted & lights off"
+                                else "Android Bedtime synced · Displays off & muted"
+                            allSilenced ->
+                                if (syncLightsOnSleep) "Displays off, audio muted & room lights off"
+                                else "Displays off & audio muted across desk"
+                            syncBedtimeMode ->
+                                "Synced to Android Bedtime · Screens, audio & lights"
+                            else -> "Independent or fleet-wide screen & audio control"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 StatusPill(
-                    text = if (allSilenced) "OFF & MUTED" else "ACTIVE",
+                    text = when {
+                        allSilenced && beacon.androidBedtimeActive -> "BEDTIME"
+                        allSilenced -> "OFF & MUTED"
+                        else -> "ACTIVE"
+                    },
                     active = allSilenced,
                     accent = MaterialTheme.colorScheme.tertiary,
                 )
@@ -149,6 +165,7 @@ fun DevicesModuleContent(
                             enable = nextEnable,
                             includeSonos = syncSonosOnAll,
                             includePixelAudio = syncPixelOnAll,
+                            includeLights = syncLightsOnSleep,
                         )
                         pixelMuted = SovereignClient.isPixelMediaMuted(ctx)
                         onSnapUpdated(MeshStateStore.read(ctx))
@@ -211,6 +228,29 @@ fun DevicesModuleContent(
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = syncBedtimeMode,
+                    onClick = {
+                        val next = !syncBedtimeMode
+                        syncBedtimeMode = next
+                        DeskBeaconService.setSyncAndroidBedtime(ctx, next)
+                        onBeaconUpdated(beacon.copy(syncAndroidBedtime = next))
+                        onStatusMessage(if (next) "Android Bedtime sync enabled" else "Android Bedtime sync disabled")
+                    },
+                    leadingIcon = { Icon(Icons.Rounded.Bedtime, null, Modifier.size(16.dp)) },
+                    label = { Text("Sync Android Bedtime") },
+                )
+                FilterChip(
+                    selected = syncLightsOnSleep,
+                    onClick = {
+                        val next = !syncLightsOnSleep
+                        syncLightsOnSleep = next
+                        DeskBeaconService.setSleepSyncLights(ctx, next)
+                        onBeaconUpdated(beacon.copy(sleepSyncLights = next))
+                        onStatusMessage(if (next) "Lights off on Bedtime/Sleep enabled" else "Lights off on Bedtime/Sleep disabled")
+                    },
+                    label = { Text("Turn Off Lights") },
+                )
                 FilterChip(
                     selected = syncSonosOnAll,
                     onClick = { syncSonosOnAll = !syncSonosOnAll },

@@ -860,11 +860,179 @@ public final class ShizukuManager {
                 cmd = "ip neigh show 2>/dev/null | head -n 30";
                 timeoutSec = 8;
                 break;
+            case "bedtime":
+                cmd = "echo '===ZEN-SETTINGS==='; "
+                        + "echo \"zen_mode=$(settings get global zen_mode)\"; "
+                        + "echo \"zen_mode_config_etag=$(settings get global zen_mode_config_etag)\"; "
+                        + "echo \"daltonizer=$(settings get secure accessibility_display_daltonizer_enabled)\"; "
+                        + "echo '===DUMPSYS-ZEN==='; "
+                        + "dumpsys notification | awk '/Zen Mode:/{flag=1} /mSuppressedEffects=|Zen Log:/{if(flag) exit} flag{print}'";
+                timeoutSec = 10;
+                break;
             default:
-                cmd = "id; getprop ro.product.model; getprop ro.build.display.id; uptime; echo 'targets: system_perf security_posture reliability_logs live_logs tmobile_cellular bluetooth_full wifi_network calls_comms_sensors telemetry_catalog storage battery top drivesync linux_vm'";
+                cmd = "id; getprop ro.product.model; getprop ro.build.display.id; uptime; echo 'targets: system_perf security_posture reliability_logs live_logs tmobile_cellular bluetooth_full wifi_network calls_comms_sensors telemetry_catalog storage battery top drivesync linux_vm bedtime'";
                 break;
         }
         return execUid2000(new String[]{"sh", "-c", cmd}, timeoutSec);
+    }
+
+    private static final Pattern ZEN_TYPE_BEDTIME_PAT =
+            Pattern.compile("(?i)\\btype=(?:3|BEDTIME|TYPE_BEDTIME)\\b");
+    private static final Pattern ZEN_RULE_NAME_PAT =
+            Pattern.compile("\\bname=([^,\\]]+)");
+    private static final Pattern ZEN_RULE_ID_PAT =
+            Pattern.compile("\\bid=([^,\\]]+)");
+    private static final Pattern ZEN_RULE_PKG_PAT =
+            Pattern.compile("\\bpkg=([^,\\]]+)");
+    private static final Pattern ZEN_RULE_COND_ID_PAT =
+            Pattern.compile("\\bconditionId=([^,\\]]+)");
+    private static final Pattern ZEN_RULE_ENABLED_PAT =
+            Pattern.compile("(?i)\\benabled=true\\b");
+    private static final Pattern ZEN_RULE_SNOOZING_PAT =
+            Pattern.compile("(?i)\\bsnoozing=true\\b");
+    private static final Pattern ZEN_RULE_OVERRIDE_FALSE_PAT =
+            Pattern.compile("(?i)\\bconditionOverride=OVERRIDE_FALSE\\b");
+    private static final Pattern ZEN_RULE_OVERRIDE_TRUE_PAT =
+            Pattern.compile("(?i)\\bconditionOverride=OVERRIDE_TRUE\\b");
+    private static final Pattern ZEN_RULE_ACTIVE_PAT =
+            Pattern.compile("(?i)(?:\\bstate=STATE_TRUE\\b|\\bstate=1[,\\]]|\\bisAutomaticActive=true\\b|\\bactive=true\\b)");
+
+    /**
+     * Queries Android's authoritative live ZenModeConfig (strictly excluding historical Zen Log entries)
+     * via Shizuku UID 2000 to detect whether native Android Bedtime Mode is actively engaged right now.
+     */
+    public JSONObject queryAndroidBedtimeState() {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject r = execUid2000(new String[]{
+                    "sh", "-c",
+                    "echo \"ZEN_MODE=$(settings get global zen_mode)\"; "
+                            + "echo \"ZEN_ETAG=$(settings get global zen_mode_config_etag)\"; "
+                            + "dumpsys notification | awk '/Zen Mode:/{flag=1} /mSuppressedEffects=|Zen Log:/{if(flag) exit} flag{print}'"
+            }, 8);
+            if (!r.optBoolean("ok", false)) {
+                out.put("ok", false);
+                out.put("error", r.optString("error", "shizuku_bedtime_query_failed"));
+                return out;
+            }
+            return parseBedtimeZenDump(r.optString("stdout", ""));
+        } catch (Exception e) {
+            try {
+                out.put("ok", false);
+                out.put("error", "bedtime_query_err:" + e.getMessage());
+            } catch (Exception ignored) {}
+            return out;
+        }
+    }
+
+    public static JSONObject parseBedtimeZenDump(String raw) {
+        JSONObject res = new JSONObject();
+        int zenMode = 0;
+        String zenEtag = "";
+        boolean bedtimeActive = false;
+        String matchedRule = "";
+        int rulesScanned = 0;
+        int bedtimeRulesFound = 0;
+        try {
+            String fullText = raw != null ? raw : "";
+            for (String line : fullText.split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("ZEN_MODE=")) {
+                    String v = trimmed.substring("ZEN_MODE=".length()).trim();
+                    try { zenMode = Integer.parseInt(v); } catch (NumberFormatException ignored) {}
+                } else if (trimmed.startsWith("ZEN_ETAG=")) {
+                    String v = trimmed.substring("ZEN_ETAG=".length()).trim();
+                    if (!"null".equalsIgnoreCase(v)) zenEtag = v;
+                }
+            }
+
+            // Strictly isolate live mConfig (never scan historical Zen Log snapshots or deletedRules)
+            String text = fullText;
+            int logCut = text.indexOf("Zen Log:");
+            if (logCut >= 0) text = text.substring(0, logCut);
+            int supCut = text.indexOf("mSuppressedEffects=");
+            if (supCut >= 0) text = text.substring(0, supCut);
+            int mConfigIdx = text.indexOf("mConfig=ZenModeConfig[");
+            if (mConfigIdx >= 0) text = text.substring(mConfigIdx);
+            int deletedCut = text.indexOf("deletedRules=");
+            if (deletedCut >= 0) text = text.substring(0, deletedCut);
+
+            // Scan every balanced ZenRule[...] block in the live automaticRules / manualRule section
+            int idx = 0;
+            while (idx < text.length()) {
+                int start = text.indexOf("ZenRule[", idx);
+                if (start < 0) break;
+                int depth = 0;
+                int end = start + "ZenRule[".length() - 1;
+                for (int i = end; i < text.length(); i++) {
+                    char c = text.charAt(i);
+                    if (c == '[') depth++;
+                    else if (c == ']') {
+                        depth--;
+                        if (depth == 0) {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                }
+                if (end <= start) end = Math.min(text.length(), start + 1200);
+                String block = text.substring(start, end);
+                idx = end;
+                rulesScanned++;
+
+                Matcher mName = ZEN_RULE_NAME_PAT.matcher(block);
+                String ruleName = mName.find() ? mName.group(1).trim() : "";
+                Matcher mId = ZEN_RULE_ID_PAT.matcher(block);
+                String ruleId = mId.find() ? mId.group(1).trim() : "";
+                Matcher mPkg = ZEN_RULE_PKG_PAT.matcher(block);
+                String rulePkg = mPkg.find() ? mPkg.group(1).trim() : "";
+                Matcher mCondId = ZEN_RULE_COND_ID_PAT.matcher(block);
+                String condId = mCondId.find() ? mCondId.group(1).trim() : "";
+
+                String lowerName = ruleName.toLowerCase(Locale.US);
+                String lowerId = ruleId.toLowerCase(Locale.US);
+                String lowerCond = condId.toLowerCase(Locale.US);
+                String lowerPkg = rulePkg.toLowerCase(Locale.US);
+
+                boolean isBedtimeRule = ZEN_TYPE_BEDTIME_PAT.matcher(block).find()
+                        || lowerName.contains("bedtime")
+                        || lowerName.contains("sleep")
+                        || lowerId.contains("bedtime")
+                        || lowerId.contains("wellbeing_bedtime")
+                        || lowerId.contains("every_night")
+                        || (lowerPkg.contains("wellbeing")
+                        && (lowerCond.contains("winddown") || lowerCond.contains("bedtime") || lowerCond.contains("sleep")));
+
+                if (!isBedtimeRule) continue;
+                bedtimeRulesFound++;
+
+                boolean enabled = ZEN_RULE_ENABLED_PAT.matcher(block).find();
+                boolean snoozing = ZEN_RULE_SNOOZING_PAT.matcher(block).find();
+                boolean overrideFalse = ZEN_RULE_OVERRIDE_FALSE_PAT.matcher(block).find();
+                boolean overrideTrue = ZEN_RULE_OVERRIDE_TRUE_PAT.matcher(block).find();
+                boolean condActive = overrideTrue || ZEN_RULE_ACTIVE_PAT.matcher(block).find();
+
+                if (enabled && !snoozing && !overrideFalse && condActive) {
+                    bedtimeActive = true;
+                    matchedRule = !ruleName.isEmpty() ? ruleName : (!ruleId.isEmpty() ? ruleId : "Bedtime");
+                    break;
+                }
+            }
+
+            res.put("ok", true);
+            res.put("bedtime_active", bedtimeActive);
+            res.put("matched_rule", matchedRule);
+            res.put("zen_mode", zenMode);
+            res.put("zen_etag", zenEtag);
+            res.put("rules_scanned", rulesScanned);
+            res.put("bedtime_rules_found", bedtimeRulesFound);
+        } catch (Exception e) {
+            try {
+                res.put("ok", false);
+                res.put("error", "parse_err:" + e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return res;
     }
 
     public JSONObject dispatchAction(JSONObject body) {

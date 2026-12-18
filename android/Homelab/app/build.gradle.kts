@@ -21,8 +21,8 @@ android {
     applicationId = "us.thisness.sovereigndeck"
     minSdk = 33
     targetSdk = 36
-    versionCode = 16
-    versionName = "3.7.0"
+    versionCode = 17
+    versionName = "3.8.0"
   }
 
   signingConfigs {

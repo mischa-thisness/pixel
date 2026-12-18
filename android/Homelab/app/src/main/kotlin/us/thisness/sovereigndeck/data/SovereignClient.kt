@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -490,7 +491,7 @@ object SovereignClient {
             "all_off" -> {
                 coroutineScope {
                     val l = async { HomeAssistantClient.turnOffAll(context) }
-                    val d = async { setAllDisplayOffAndMute(context, enable = true, includeSonos = true, includePixelAudio = false) }
+                    val d = async { setAllDisplayOffAndMute(context, enable = true, includeSonos = true, includePixelAudio = false, includeLights = false) }
                     val v = async { HomeAssistantClient.vampireOffPlugs(context, idleThresholdWatts = 5.0) }
                     l.await(); d.await(); v.await()
                 }
@@ -519,19 +520,86 @@ object SovereignClient {
         }
 
     /**
+     * Background sleep-mode side-effect dispatcher invoked by DeskBeaconService whenever
+     * Sleep Mode transitions (e.g. Android Bedtime Mode sync, Quick Settings tile, widget, or :1822 API).
+     *
+     * On activate: turns off all Home Assistant lights (when includeLights=true), mutes Sonos Beam,
+     * and dispatches anti-race display_off_mute to macOS first then Windows over Tailscale Mesh
+     * as a redundant backstop alongside the instant signed-BLE FLAG_SLEEP_MODE broadcast.
+     *
+     * On deactivate: unmutes Sonos Beam and wakes/unmutes workstations without turning lights on.
+     */
+    @JvmStatic
+    fun dispatchSleepSideEffectsAsync(
+        context: Context,
+        enable: Boolean,
+        includeLights: Boolean = true,
+        includeSonos: Boolean = true,
+        reason: String = "sleep_mode",
+    ) {
+        val appCtx = context.applicationContext
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                val lightsDef = if (enable && includeLights) {
+                    async { HomeAssistantClient.turnOffAll(appCtx) }
+                } else null
+                val sonosDef = if (includeSonos) {
+                    async { SonosUpnpClient.setMute(enable, appCtx) }
+                } else null
+                val token = MeshStateStore.getToken(appCtx)
+                var okHosts = 0
+                if (token.isNotEmpty()) {
+                    val act = if (enable) "display_off_mute" else "wake_unmute"
+                    val (mc, mj) = postMobileControl(appCtx, "workstation-mac", token, act, readTimeoutMs = 10000)
+                    if (mc == 200 && (mj?.optBoolean("ok", false) == true)) okHosts++
+                    if (enable) delay(250)
+                    val (lc, lj) = postMobileControl(appCtx, "workstation-win", token, act, readTimeoutMs = 10000)
+                    if (lc == 200 && (lj?.optBoolean("ok", false) == true)) okHosts++
+                }
+                val lightsRes = lightsDef?.await()
+                val sonosOk = sonosDef?.await() ?: false
+                val prefix = if (reason.startsWith("android_bedtime")) {
+                    if (enable) "Android Bedtime" else "Bedtime ended"
+                } else {
+                    if (enable) "Display Off & Mute" else "Awake & Unmuted"
+                }
+                val parts = buildList {
+                    add(prefix)
+                    if (okHosts > 0) add("$okHosts/2 PCs")
+                    if (includeSonos && sonosOk) add(if (enable) "Beam muted" else "Beam live")
+                    if (enable && includeLights && lightsRes != null && !lightsRes.contains("unreachable", true)) {
+                        add("Lights off")
+                    }
+                }
+                val msg = parts.joinToString(" · ")
+                MeshStateStore.update(appCtx) {
+                    if (includeSonos && sonosOk) putBoolean("sonos_muted", enable)
+                    putString("last_action_status", msg)
+                }
+                us.thisness.sovereigndeck.widgets.WidgetRefresher.updateAllWidgets(appCtx)
+            }
+        }
+    }
+
+    /**
      * Master All-Devices Display Off & Mute / Wake & Unmute.
      * Sets DeskBeacon signed BLE flag AND calls zero-RCE mobile/device-control on both hosts in anti-race order
-     * (macOS host first, then Windows host) + optional Sonos Beam mute + optional Pixel audio mute.
+     * (macOS host first, then Windows host) + optional Home Assistant all-lights-off + optional Sonos Beam mute
+     * + optional Pixel audio mute.
      */
     suspend fun setAllDisplayOffAndMute(
         context: Context,
         enable: Boolean,
         includeSonos: Boolean = true,
         includePixelAudio: Boolean = false,
+        includeLights: Boolean = DeskBeaconService.isSleepSyncLightsEnabled(context),
     ): String = withContext(Dispatchers.IO) {
-        DeskBeaconService.setSleepMode(context, enable)
+        DeskBeaconService.setSleepMode(context, enable, true)
         if (includePixelAudio) {
             setPixelMediaMute(context, enable)
+        }
+        val lightsDef = async {
+            if (enable && includeLights) HomeAssistantClient.turnOffAll(context) else null
         }
         val sonosDef = async {
             if (includeSonos) SonosUpnpClient.setMute(enable, context) else false
@@ -546,11 +614,15 @@ object SovereignClient {
             val (lc, lj) = postMobileControl(context, "workstation-win", token, act, readTimeoutMs = 10000)
             if (lc == 200 && (lj?.optBoolean("ok", false) == true)) okHosts++
         }
+        val lightsRes = lightsDef.await()
         val sonosOk = sonosDef.await()
         val parts = buildList {
             add(if (enable) "Display Off & Mute" else "Awake & Unmuted")
             if (okHosts > 0) add("$okHosts/2 PCs")
             if (includeSonos && sonosOk) add(if (enable) "Beam muted" else "Beam live")
+            if (enable && includeLights && lightsRes != null && !lightsRes.contains("unreachable", true)) {
+                add("Lights off")
+            }
         }
         val msg = parts.joinToString(" · ")
         MeshStateStore.update(context) {

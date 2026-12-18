@@ -26,9 +26,13 @@ public class SleepModeTileService extends TileService {
     private void syncTile(boolean sleepOn) {
         Tile tile = getQsTile();
         if (tile == null) return;
+        boolean lightsSync = DeskBeaconService.isSleepSyncLightsEnabled(this);
+        boolean bedtimeSync = DeskBeaconService.isSyncAndroidBedtimeEnabled(this);
         tile.setState(sleepOn ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.setLabel("Display Off & Mute");
-        tile.setSubtitle(sleepOn ? "Displays off · Muted" : "Active");
+        tile.setSubtitle(sleepOn
+                ? (lightsSync ? "Screens/Lights off · Muted" : "Displays off · Muted")
+                : (bedtimeSync ? "Bedtime synced" : "Active"));
         tile.setIcon(Icon.createWithResource(
                 this, sleepOn ? R.drawable.ic_sleep_active : R.drawable.ic_sleep_moon));
         tile.updateTile();

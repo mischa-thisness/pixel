@@ -35,6 +35,8 @@ public class SleepToggleWidgetProvider extends AppWidgetProvider {
 
     private static void updateWidgetInstance(Context context, AppWidgetManager mgr, int appWidgetId) {
         boolean sleepOn = DeskBeaconService.isSleepModeActive(context);
+        boolean lightsSync = DeskBeaconService.isSleepSyncLightsEnabled(context);
+        boolean bedtimeSync = DeskBeaconService.isSyncAndroidBedtimeEnabled(context);
         int peers = DeskBeaconService.getProximalPeerCount(context);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_sleep_toggle);
@@ -42,7 +44,7 @@ public class SleepToggleWidgetProvider extends AppWidgetProvider {
         if (sleepOn) {
             views.setInt(R.id.widget_root, "setBackgroundResource", R.drawable.widget_bg_sleep);
             views.setImageViewResource(R.id.widget_icon, R.drawable.ic_sleep_active);
-            views.setTextViewText(R.id.widget_title, "Displays Off · Muted");
+            views.setTextViewText(R.id.widget_title, lightsSync ? "Bedtime · Off & Muted" : "Displays Off · Muted");
             views.setTextColor(R.id.widget_title, 0xFFFEF3C7);
             views.setTextViewText(R.id.widget_subtitle, "Tap to wake & unmute");
             views.setTextColor(R.id.widget_subtitle, 0xFFC7D2FE);
@@ -51,9 +53,11 @@ public class SleepToggleWidgetProvider extends AppWidgetProvider {
             views.setImageViewResource(R.id.widget_icon, R.drawable.ic_sleep_moon);
             views.setTextViewText(R.id.widget_title, "Display Off & Mute");
             views.setTextColor(R.id.widget_title, 0xFFF1F5F9);
-            String sub = peers > 0
-                    ? (peers == 1 ? "1 PC nearby · Tap to silence" : peers + " PCs nearby · Tap to silence")
-                    : "Tap to turn off displays & mute";
+            String sub = bedtimeSync
+                    ? (lightsSync ? "Bedtime synced · Screens, audio & lights" : "Bedtime synced · Screens & audio")
+                    : (peers > 0
+                            ? (peers == 1 ? "1 PC nearby · Tap to silence" : peers + " PCs nearby · Tap to silence")
+                            : "Tap to turn off displays & mute");
             views.setTextViewText(R.id.widget_subtitle, sub);
             views.setTextColor(R.id.widget_subtitle, 0xFF94A3B8);
         }

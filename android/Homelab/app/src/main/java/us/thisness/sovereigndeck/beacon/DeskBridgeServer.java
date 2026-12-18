@@ -105,7 +105,7 @@ import us.thisness.sovereigndeck.telemetry.TelemetryRingDb;
  */
 public final class DeskBridgeServer {
     private static final String TAG = "DeskBridge";
-    public static final String VERSION = "3.7.0";
+    public static final String VERSION = "3.8.0";
     private static final java.util.Set<String> POLICY_SENSITIVE_PACKAGES = new java.util.HashSet<>(java.util.Arrays.asList(
             "com.onepassword.android",
             "com.robinhood.android",
@@ -132,7 +132,10 @@ public final class DeskBridgeServer {
         JSONObject buildBridgeStatus();
         void setSleepModeFromBridge(boolean active, String reason);
         void toggleSleepModeFromBridge(String reason);
+        void setSleepConfigFromBridge(Boolean syncBedtime, Boolean syncLights);
         boolean isSleepModeActive();
+        boolean isSyncAndroidBedtimeEnabled();
+        boolean isSleepSyncLightsEnabled();
         boolean hasWriteSecureSettings();
         String getConfiguredAirpodsMac();
         String getConfiguredAirpodsName();
@@ -930,6 +933,18 @@ public final class DeskBridgeServer {
             JSONObject resp = new JSONObject();
             resp.put("ok", true);
             resp.put("sleep_mode", active);
+            writeJson(out, 200, resp);
+            return;
+        }
+
+        if ("POST".equals(method) && "/sleep/config".equals(path)) {
+            Boolean syncBedtime = body.has("sync_android_bedtime") ? body.optBoolean("sync_android_bedtime") : null;
+            Boolean syncLights = body.has("sleep_sync_lights") ? body.optBoolean("sleep_sync_lights") : null;
+            callbacks.setSleepConfigFromBridge(syncBedtime, syncLights);
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("android_bedtime_sync_enabled", syncBedtime != null ? syncBedtime : callbacks.isSyncAndroidBedtimeEnabled());
+            resp.put("sleep_sync_lights_enabled", syncLights != null ? syncLights : callbacks.isSleepSyncLightsEnabled());
             writeJson(out, 200, resp);
             return;
         }
